@@ -42,6 +42,9 @@ jobs:
           cargo test --locked --release --test agent_regressions batch_ -- --test-threads=1
           cargo build --locked --release --bin lit
 
+      - name: Reject clean merges that break the example application
+        run: python3 -B tests/merge_interaction_regression.py target/release/lit -v
+
       - name: Run the agent workflow
         run: |
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then

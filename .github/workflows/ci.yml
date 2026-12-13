@@ -89,6 +89,10 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 -B tests/release_smoke.py target/release/lit
 
+      - name: Reject clean merges that break the example application
+        if: runner.os != 'Windows'
+        run: python3 -B tests/merge_interaction_regression.py target/release/lit -v
+
       - name: Generate docs
         run: cargo doc --no-deps
 

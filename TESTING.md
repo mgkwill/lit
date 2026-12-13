@@ -22,6 +22,7 @@ is not a concurrency correctness test.
 
 ```sh
 python3 -B tests/release_smoke.py target/release/lit
+python3 -B tests/merge_interaction_regression.py target/release/lit -v
 cargo test --locked --test git_interop_regressions -- --test-threads=1
 python3 -B tests/remote_regression.py target/release/lit
 python3 -B tests/authenticated_git_remote_regression.py target/release/lit
@@ -34,6 +35,20 @@ requirements before running it; results are distinct from live GitHub access.
 Workspace tests require macOS or Linux. Windows strict sandbox tests require
 refusal before payload launch. Migration tests also take a separate reference
 binary; use the intended observed version and record both hashes.
+
+### Clean merges that break the application
+
+The merge interaction regression runs in Linux and macOS CI and in the agent
+merge gate for pull requests and merge groups. One branch drops an unused
+SQLite column while another starts reading it. Each passes alone. Both native
+merge orders produce clean, valid Lit repositories, but the combined query
+fails. `lit verify` checks repository integrity. The application test must run
+on the combined candidate to catch this failure.
+
+The local Git workflow checks that the failing candidate gets no verdict,
+leaves `main` unchanged and creates no receipts. A compatible pair must publish.
+Separate coordinator tests use a loopback forge to check that a failed job or
+merge-group workflow prevents an integration receipt.
 
 ## Broker and controller
 
