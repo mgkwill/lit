@@ -9,8 +9,13 @@ permissions:
   contents: read
 
 jobs:
-  candidate:
-    name: Agent workflow candidate
+  integration:
+    # PRs already run CI directly. Queue candidates need their own complete run.
+    if: github.event_name == 'merge_group'
+    uses: ./.github/workflows/ci.yml
+
+  agents:
+    name: Agent workflow tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -33,16 +38,20 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Test hosted queue coordinator recovery
+        if: github.event_name == 'pull_request'
         run: |
           python3 tests/github_queue_coordinator_regression.py
           python3 tests/task_broker_regression.py
 
-      - name: Build and test batch rollback
-        run: |
-          cargo test --locked --release --test agent_regressions batch_ -- --test-threads=1
-          cargo build --locked --release --bin lit
+      - name: Test batch rollback
+        if: github.event_name == 'pull_request'
+        run: cargo test --locked --release --test agent_regressions batch_ -- --test-threads=1
+
+      - name: Build the agent workflow binary
+        run: cargo build --locked --release --bin lit
 
       - name: Reject clean merges that break the example application
+        if: github.event_name == 'pull_request'
         run: python3 -B tests/merge_interaction_regression.py target/release/lit -v
 
       - name: Run the agent workflow
@@ -52,3 +61,32 @@ jobs:
           else
             python3 tests/agent_workflow_regression.py "$PWD/target/release/lit" --workers 10
           fi
+
+  candidate:
+    # Keep the protected check name. A skipped dependency must not skip this check.
+    name: Agent workflow candidate
+    needs: [agents, integration]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful checks for this candidate
+        shell: bash
+        env:
+          AGENTS_RESULT: ${{ needs.agents.result }}
+          CI_RESULT: ${{ needs.integration.result }}
+          CI_SHA: ${{ needs.integration.outputs.tested_sha }}
+          MERGE_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          echo "Event $GITHUB_EVENT_NAME at $GITHUB_SHA, agents=$AGENTS_RESULT, CI=$CI_RESULT, tested=$CI_SHA"
+          test "$AGENTS_RESULT" = success
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) test "$CI_RESULT" = skipped ;;
+            merge_group)
+              test "$CI_RESULT" = success
+              test -n "$MERGE_SHA"
+              test "$MERGE_SHA" = "$GITHUB_SHA"
+              test "$CI_SHA" = "$MERGE_SHA"
+              ;;
+            *) exit 1 ;;
+          esac

@@ -50,6 +50,26 @@ leaves `main` unchanged and creates no receipts. A compatible pair must publish.
 Separate coordinator tests use a loopback forge to check that a failed job or
 merge-group workflow prevents an integration receipt.
 
+### Required merge check
+
+On pull requests, CI runs separately from the 10-worker agent preflight.
+For a merge group, [the agent gate](.github/workflows/agent-merge-gate.yml)
+calls [the full CI workflow](.github/workflows/ci.yml) in parallel with the
+10-, 50- and 100-worker scenarios. Each CI job checks its checkout against
+the event SHA. The required `Agent workflow candidate` check waits for both
+workflows and requires the tested SHA to match the merge-group head. A failed,
+cancelled or skipped dependency, or missing SHA, blocks the candidate.
+
+To exercise the gate locally, run these commands in a Python virtual environment.
+The regression runs the final check's Bash script with simulated job results.
+It does not submit a real merge group.
+
+```sh
+python3 -m pip install --only-binary=:all: PyYAML==6.0.3
+python3 -B tests/merge_gate_regression.py
+python3 -B tests/agent_workflow_regression.py target/release/lit
+```
+
 ## Broker and controller
 
 ```sh
