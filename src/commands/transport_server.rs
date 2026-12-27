@@ -1,17 +1,53 @@
-//! Isolated native Lit transport endpoints (`/api/v1/transport/*`).
+//! Isolated native Lit transport endpoints (`/api/v1/transport/*` and `/api/v2/transport/*`).
 //!
 //! Kept strictly separate from the REST command router in `serve.rs` so that
 //! `--daemon` and `--stdio` modes can NEVER expose arbitrary repository commands.
 
+use crate::core::refs::ExpectedRef;
 use crate::core::{Object, ObjectHash};
 use crate::errors::LitError;
+use crate::response::ServeResponse;
 use crate::storage::ObjectStore;
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 use tiny_http::Method;
 
+/// Maximum decompressed object payload accepted by the server (64 MiB).
+const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum total compressed object size accepted so every uploaded object is
+/// guaranteed downloadable within `MAX_BATCH_DOWNLOAD_BYTES` / `MAX_DAEMON_LINE_BYTES` (11 MiB -> ~14.7 MiB base64).
+const MAX_COMPRESSED_OBJECT_BYTES: u64 = 11 * 1024 * 1024;
+/// Maximum decoded bytes allowed in a single upload chunk (512 KiB).
+const MAX_CHUNK_BYTES: usize = 512 * 1024;
+/// Default response budget for batched object downloads (8 MiB JSON data).
+const DEFAULT_BATCH_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+/// Hard cap for batched object downloads (16 MiB).
+const MAX_BATCH_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum line frame accepted by the `lit://` TCP daemon (16 MiB).
+pub const MAX_DAEMON_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum upload identifier length.
+const MAX_UPLOAD_ID_LEN: usize = 64;
+/// TTL for abandoned partial upload files.
+const UPLOAD_TTL_SECS: u64 = 3600;
+/// Daemon per-IP connection rate limit (connections per 60s window).
+const DAEMON_MAX_CONNS_PER_MIN: u32 = 200;
+/// Daemon socket read/write timeout.
+const DAEMON_IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum number of objects returned in a single missing-check batch.
+const MAX_MISSING_CHECK_HASHES: usize = 2048;
+/// Maximum number of hashes accepted in a single batch download request.
+const MAX_BATCH_HASHES: usize = 2048;
+/// Maximum number of LFS objects accepted in a single batch request.
+const MAX_LFS_BATCH_OBJECTS: usize = 512;
+
 /// Route a native transport request. Returns `Some(result)` when `path` belongs
-/// to `/api/v1/transport/*`, or `None` if it is not a transport endpoint.
+/// to `/api/v1/transport/*` or `/api/v2/transport/*`, or `None` otherwise.
 pub fn route_transport_request(
     method: Method,
     url: &str,
@@ -19,14 +55,46 @@ pub fn route_transport_request(
     repo_root: &Path,
 ) -> Option<Result<(u16, String), LitError>> {
     let path = url.split('?').next().unwrap_or(url);
-    if !path.starts_with("/api/v1/transport/") {
-        return None;
+    if path.starts_with("/api/v2/transport/") {
+        Some(handle_v2(method, url, path, body, repo_root))
+    } else if path.starts_with("/api/v1/transport/") {
+        Some(handle_v1(method, url, path, body, repo_root))
+    } else {
+        None
     }
-
-    Some(handle(method, url, path, body, repo_root))
 }
 
-fn handle(
+fn error_json(status: u16, code: &str, message: &str) -> (u16, String) {
+    (
+        status,
+        serde_json::json!({
+            "status": "error",
+            "error": {"code": code, "message": message}
+        })
+        .to_string(),
+    )
+}
+
+fn list_refs_json(repo_root: &Path, kind: &str) -> serde_json::Value {
+    let mut refs = Vec::new();
+    if kind == "all" || kind == "heads" {
+        if let Ok(head_refs) = crate::core::refs::list_refs(repo_root, "heads") {
+            for r in head_refs {
+                refs.push(serde_json::json!({"kind": "heads", "name": r.name, "hash": r.hash}));
+            }
+        }
+    }
+    if kind == "all" || kind == "tags" {
+        if let Ok(tag_refs) = crate::core::refs::list_refs(repo_root, "tags") {
+            for r in tag_refs {
+                refs.push(serde_json::json!({"kind": "tags", "name": r.name, "hash": r.hash}));
+            }
+        }
+    }
+    serde_json::json!({"refs": refs})
+}
+
+fn handle_v1(
     method: Method,
     url: &str,
     path: &str,
@@ -34,45 +102,20 @@ fn handle(
     repo_root: &Path,
 ) -> Result<(u16, String), LitError> {
     match (method, path) {
-        // List refs (branches + tags)
         (Method::Get, "/api/v1/transport/refs") => {
             let kind = parse_query_param(url, "kind").unwrap_or_else(|| "all".to_string());
-            let mut refs = Vec::new();
-            if kind == "all" || kind == "heads" {
-                if let Ok(head_refs) = crate::core::refs::list_refs(repo_root, "heads") {
-                    for r in head_refs {
-                        refs.push(
-                            serde_json::json!({"kind": "heads", "name": r.name, "hash": r.hash}),
-                        );
-                    }
-                }
-            }
-            if kind == "all" || kind == "tags" {
-                if let Ok(tag_refs) = crate::core::refs::list_refs(repo_root, "tags") {
-                    for r in tag_refs {
-                        refs.push(
-                            serde_json::json!({"kind": "tags", "name": r.name, "hash": r.hash}),
-                        );
-                    }
-                }
-            }
-            Ok((200, serde_json::json!({"refs": refs}).to_string()))
+            Ok((200, list_refs_json(repo_root, &kind).to_string()))
         }
 
-        // Read HEAD
         (Method::Get, "/api/v1/transport/head") => {
             let head = crate::network::transport::read_remote_head(repo_root)?;
             Ok((200, serde_json::json!({"head": head.trim()}).to_string()))
         }
 
-        // Read a specific ref
         (Method::Get, p) if p.starts_with("/api/v1/transport/refs/heads/") => {
             let branch = &p["/api/v1/transport/refs/heads/".len()..];
             if !is_valid_ref(branch) {
-                return Ok((
-                    400,
-                    r#"{"status":"error","error":{"message":"Invalid branch name"}}"#.to_string(),
-                ));
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid branch name"));
             }
             let hash = crate::core::refs::read_ref(repo_root, &format!("heads/{}", branch))?;
             Ok((
@@ -81,7 +124,6 @@ fn handle(
             ))
         }
 
-        // Check if object exists
         (Method::Get, p)
             if p.starts_with("/api/v1/transport/objects/") && p.ends_with("/exists") =>
         {
@@ -89,16 +131,10 @@ fn handle(
                 .strip_prefix("/api/v1/transport/objects/")
                 .and_then(|rest| rest.strip_suffix("/exists"))
             else {
-                return Ok((
-                    400,
-                    r#"{"status":"error","error":{"message":"Invalid object hash"}}"#.to_string(),
-                ));
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid object hash"));
             };
             if !is_valid_hex_hash(hash_str) {
-                return Ok((
-                    400,
-                    r#"{"status":"error","error":{"message":"Invalid object hash"}}"#.to_string(),
-                ));
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid object hash"));
             }
             let store = ObjectStore::new(repo_root);
             let exists = store.exists(&ObjectHash::from_hex(hash_str.to_string()));
@@ -108,96 +144,27 @@ fn handle(
             ))
         }
 
-        // Download a single object (serialized bytes, base64 encoded)
         (Method::Get, p) if p.starts_with("/api/v1/transport/objects/") => {
             let hash_str = &p["/api/v1/transport/objects/".len()..];
             if !is_valid_hex_hash(hash_str) {
-                return Ok((
-                    400,
-                    r#"{"status":"error","error":{"message":"Invalid object hash"}}"#.to_string(),
-                ));
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid object hash"));
             }
             let store = ObjectStore::new(repo_root);
             let hash = ObjectHash::from_hex(hash_str.to_string());
-            let obj = store.read(&hash)?;
-            let data = obj.to_bytes();
-            use std::io::Write as _;
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-            encoder
-                .write_all(&data)
-                .map_err(|e| format!("Compress error: {}", e))?;
-            let compressed = encoder
-                .finish()
-                .map_err(|e| format!("Compress error: {}", e))?;
-            let b64 = base64_encode(&compressed);
+            let obj = store.read_verified(&hash)?;
+            let b64 = encode_object_b64(&obj)?;
             Ok((
                 200,
                 serde_json::json!({"hash": hash_str, "data": b64}).to_string(),
             ))
         }
 
-        // Batch upload objects
-        (Method::Post, "/api/v1/transport/objects") => {
-            const MAX_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
-            let store = ObjectStore::new(repo_root);
-            let payload: serde_json::Value =
-                serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-            let objects = payload
-                .get("objects")
-                .and_then(|v| v.as_array())
-                .ok_or("Missing 'objects' array")?;
-            let mut written = 0;
-            for entry in objects {
-                let declared = match entry.get("hash").and_then(|v| v.as_str()) {
-                    Some(h) if is_valid_hex_hash(h) => h,
-                    _ => {
-                        return Ok((
-                            400,
-                            r#"{"status":"error","error":{"message":"Missing or invalid object hash"}}"#.to_string(),
-                        ));
-                    }
-                };
-                let b64_data = entry
-                    .get("data")
-                    .and_then(|v| v.as_str())
-                    .ok_or("Missing 'data' field in object entry")?;
-                let compressed = base64_decode(b64_data)?;
-                use std::io::Read as _;
-                let decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
-                let mut raw = Vec::new();
-                decoder
-                    .take(MAX_DECOMPRESSED_BYTES + 1)
-                    .read_to_end(&mut raw)
-                    .map_err(|e| format!("Decompress error: {}", e))?;
-                if raw.len() as u64 > MAX_DECOMPRESSED_BYTES {
-                    return Ok((
-                        413,
-                        r#"{"status":"error","error":{"message":"Decompressed object exceeds size limit"}}"#.to_string(),
-                    ));
-                }
-                let obj = Object::from_bytes(&raw)?;
-                if obj.hash().as_str() != declared {
-                    return Ok((
-                        400,
-                        r#"{"status":"error","error":{"message":"Uploaded object hash mismatch"}}"#
-                            .to_string(),
-                    ));
-                }
-                store.write(&obj)?;
-                written += 1;
-            }
-            Ok((200, serde_json::json!({"written": written}).to_string()))
-        }
+        (Method::Post, "/api/v1/transport/objects") => handle_upload_objects(body, repo_root),
 
-        // Update a branch ref
         (Method::Put, p) if p.starts_with("/api/v1/transport/refs/heads/") => {
             let branch = &p["/api/v1/transport/refs/heads/".len()..];
             if !is_valid_ref(branch) {
-                return Ok((
-                    400,
-                    r#"{"status":"error","error":{"message":"Invalid branch name"}}"#.to_string(),
-                ));
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid branch name"));
             }
             let payload: serde_json::Value =
                 serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
@@ -205,65 +172,1446 @@ fn handle(
                 .get("hash")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'hash' field")?;
+            if !is_valid_hex_hash(hash) {
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid object hash"));
+            }
             let force = payload
                 .get("force")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            if let Err(error) =
-                crate::network::transport::update_remote_branch_ref(repo_root, branch, hash, force)
-            {
-                if error.contains("non-fast-forward") {
-                    return Ok((
-                        409,
-                        serde_json::json!({
-                            "status": "error",
-                            "error": {"message": error}
-                        })
+            match update_remote_ref_cas(repo_root, "heads", branch, hash, None, force) {
+                Ok(()) => Ok((
+                    200,
+                    serde_json::json!({"branch": branch, "hash": hash, "updated": true})
                         .to_string(),
-                    ));
-                }
-                return Err(error.into());
+                )),
+                Err((status, msg)) => Ok(error_json(
+                    status,
+                    if status == 409 {
+                        "REF_CONFLICT"
+                    } else {
+                        "INVALID_INPUT"
+                    },
+                    &msg,
+                )),
             }
+        }
+
+        (Method::Post, "/api/v1/transport/negotiate") => handle_negotiate(body, repo_root, false),
+
+        _ => Ok(error_json(404, "NOT_FOUND", "Transport endpoint not found")),
+    }
+}
+
+fn handle_v2(
+    method: Method,
+    url: &str,
+    path: &str,
+    body: &str,
+    repo_root: &Path,
+) -> Result<(u16, String), LitError> {
+    match (method, path) {
+        (Method::Get, "/api/v2/transport/capabilities") => Ok((
+            200,
+            serde_json::json!({
+                "protocol_version": 2,
+                "features": [
+                    "batch_download",
+                    "batch_upload",
+                    "chunked_upload",
+                    "frontier_negotiate",
+                    "missing_check",
+                    "cas_refs",
+                    "ref_delete",
+                    "tags",
+                    "lfs_batch",
+                ],
+                "max_chunk_bytes": MAX_CHUNK_BYTES,
+                "max_object_bytes": MAX_DECOMPRESSED_BYTES,
+                "max_batch_download_bytes": MAX_BATCH_DOWNLOAD_BYTES,
+            })
+            .to_string(),
+        )),
+
+        (Method::Get, "/api/v2/transport/refs") => {
+            let kind = parse_query_param(url, "kind").unwrap_or_else(|| "all".to_string());
+            if !matches!(kind.as_str(), "all" | "heads" | "tags") {
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid ref kind"));
+            }
+            Ok((200, list_refs_json(repo_root, &kind).to_string()))
+        }
+
+        (Method::Get, "/api/v2/transport/head") => {
+            let head = crate::network::transport::read_remote_head(repo_root)?;
+            Ok((200, serde_json::json!({"head": head.trim()}).to_string()))
+        }
+
+        (Method::Get, p) if p.starts_with("/api/v2/transport/refs/") => {
+            let Some((kind, name)) = split_ref_path(&p["/api/v2/transport/refs/".len()..]) else {
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid ref path"));
+            };
+            let hash = crate::core::refs::read_ref(repo_root, &format!("{kind}/{name}"))?;
             Ok((
                 200,
-                serde_json::json!({"branch": branch, "hash": hash, "updated": true}).to_string(),
+                serde_json::json!({"kind": kind, "name": name, "hash": hash}).to_string(),
             ))
         }
 
-        // Server-side graph walk (negotiate)
-        (Method::Post, "/api/v1/transport/negotiate") => {
-            let store = ObjectStore::new(repo_root);
+        (Method::Put, p) if p.starts_with("/api/v2/transport/refs/") => {
+            let Some((kind, name)) = split_ref_path(&p["/api/v2/transport/refs/".len()..]) else {
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid ref path"));
+            };
             let payload: serde_json::Value =
                 serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-            let wants: Vec<String> = payload
-                .get("wants")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let haves: Vec<String> = payload
-                .get("haves")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let known: HashSet<String> = haves.into_iter().collect();
-            let mut all_needed = Vec::new();
-            for want in &wants {
-                let hash = ObjectHash::from_hex(want.clone());
-                let needed = crate::network::transport::walk_commit_graph(&store, &hash, &known)?;
-                for h in needed {
-                    let s = h.as_str().to_string();
-                    if !all_needed.contains(&s) {
-                        all_needed.push(s);
+            let hash = match payload.get("hash").and_then(|v| v.as_str()) {
+                Some(h) if is_valid_hex_hash(h) => h,
+                _ => {
+                    return Ok(error_json(
+                        400,
+                        "INVALID_INPUT",
+                        "Missing or invalid 192-hex 'hash' field",
+                    ))
+                }
+            };
+            let force = payload
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let expected = match parse_expected_ref(&payload) {
+                Ok(exp) => exp,
+                Err(msg) => return Ok(error_json(400, "INVALID_INPUT", &msg)),
+            };
+            match update_remote_ref_cas(repo_root, kind, name, hash, expected, force) {
+                Ok(()) => Ok((
+                    200,
+                    serde_json::json!({"kind": kind, "name": name, "hash": hash, "updated": true})
+                        .to_string(),
+                )),
+                Err((status, msg)) => Ok(error_json(
+                    status,
+                    if status == 409 {
+                        "REF_CONFLICT"
+                    } else {
+                        "INVALID_INPUT"
+                    },
+                    &msg,
+                )),
+            }
+        }
+
+        (Method::Delete, p) if p.starts_with("/api/v2/transport/refs/") => {
+            let Some((kind, name)) = split_ref_path(&p["/api/v2/transport/refs/".len()..]) else {
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid ref path"));
+            };
+            // MED-07: Preserve query-string lease unless body explicitly supplies one; reject conflicts.
+            let query_expected = match parse_query_param(url, "expected") {
+                Some(raw) if raw == "any" => Some(ExpectedRef::Any),
+                Some(raw) if is_valid_hex_hash(&raw) => Some(ExpectedRef::Exact(raw)),
+                Some(_) => {
+                    return Ok(error_json(
+                        400,
+                        "INVALID_INPUT",
+                        "Invalid 'expected' hash query parameter",
+                    ));
+                }
+                None => None,
+            };
+            let body_expected = if !body.trim().is_empty() {
+                let payload: serde_json::Value =
+                    serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+                match parse_expected_ref(&payload) {
+                    Ok(exp) => exp,
+                    Err(msg) => return Ok(error_json(400, "INVALID_INPUT", &msg)),
+                }
+            } else {
+                None
+            };
+            let expected = match (body_expected, query_expected) {
+                (Some(b), Some(q)) if b != q => {
+                    return Ok(error_json(
+                        400,
+                        "INVALID_INPUT",
+                        "Conflicting 'expected' values in body and query",
+                    ));
+                }
+                (Some(b), _) => Some(b),
+                (None, Some(q)) => Some(q),
+                (None, None) => None,
+            };
+
+            match delete_remote_ref_cas(repo_root, kind, name, expected) {
+                Ok(()) => Ok((
+                    200,
+                    serde_json::json!({"kind": kind, "name": name, "deleted": true}).to_string(),
+                )),
+                Err((status, msg)) => Ok(error_json(
+                    status,
+                    if status == 409 {
+                        "REF_CONFLICT"
+                    } else if status == 404 {
+                        "NOT_FOUND"
+                    } else {
+                        "INVALID_INPUT"
+                    },
+                    &msg,
+                )),
+            }
+        }
+
+        (Method::Post, "/api/v2/transport/negotiate") => handle_negotiate(body, repo_root, true),
+
+        (Method::Post, "/api/v2/transport/objects/missing") => {
+            let payload: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+            let Some(hashes) = payload.get("hashes").and_then(|v| v.as_array()) else {
+                return Ok(error_json(400, "INVALID_INPUT", "Missing 'hashes' array"));
+            };
+            if hashes.len() > MAX_MISSING_CHECK_HASHES {
+                return Ok(error_json(
+                    413,
+                    "INVALID_INPUT",
+                    "Too many hashes in missing check request",
+                ));
+            }
+            let store = ObjectStore::new(repo_root);
+            let mut missing = Vec::new();
+            for entry in hashes {
+                let Some(h) = entry.as_str().filter(|s| is_valid_hex_hash(s)) else {
+                    return Ok(error_json(400, "INVALID_INPUT", "Invalid object hash"));
+                };
+                if !store.exists(&ObjectHash::from_hex(h.to_string())) {
+                    missing.push(h.to_string());
+                }
+            }
+            Ok((200, serde_json::json!({"missing": missing}).to_string()))
+        }
+
+        (Method::Post, "/api/v2/transport/objects/batch") => {
+            let payload: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+            let Some(hashes) = payload.get("hashes").and_then(|v| v.as_array()) else {
+                return Ok(error_json(400, "INVALID_INPUT", "Missing 'hashes' array"));
+            };
+            if hashes.len() > MAX_BATCH_HASHES {
+                return Ok(error_json(
+                    413,
+                    "INVALID_INPUT",
+                    "Too many hashes in batch download request",
+                ));
+            }
+            let max_bytes = payload
+                .get("max_bytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as usize).clamp(4096, MAX_BATCH_DOWNLOAD_BYTES))
+                .unwrap_or(DEFAULT_BATCH_DOWNLOAD_BYTES);
+
+            let store = ObjectStore::new(repo_root);
+            let mut objects_out = Vec::new();
+            let mut remaining = Vec::new();
+            let mut encoded_bytes = 0usize;
+            let mut overflowed = false;
+
+            for entry in hashes {
+                let Some(h) = entry.as_str().filter(|s| is_valid_hex_hash(s)) else {
+                    return Ok(error_json(400, "INVALID_INPUT", "Invalid object hash"));
+                };
+                if overflowed {
+                    remaining.push(h.to_string());
+                    continue;
+                }
+                let obj_hash = ObjectHash::from_hex(h.to_string());
+                let obj = store.read_verified(&obj_hash)?;
+                let b64 = encode_object_b64(&obj)?;
+                let entry_size = b64.len() + h.len() + 32;
+                if entry_size > MAX_BATCH_DOWNLOAD_BYTES {
+                    return Ok(error_json(
+                        413,
+                        "PAYLOAD_TOO_LARGE",
+                        "Object exceeds maximum batch download frame size",
+                    ));
+                }
+                // Always return at least one object per batch to guarantee progress.
+                if !objects_out.is_empty() && encoded_bytes.saturating_add(entry_size) > max_bytes {
+                    overflowed = true;
+                    remaining.push(h.to_string());
+                    continue;
+                }
+                encoded_bytes = encoded_bytes.saturating_add(entry_size);
+                objects_out.push(serde_json::json!({"hash": h, "data": b64}));
+            }
+
+            Ok((
+                200,
+                serde_json::json!({"objects": objects_out, "remaining": remaining}).to_string(),
+            ))
+        }
+
+        (Method::Post, "/api/v2/transport/objects") => handle_upload_objects(body, repo_root),
+
+        (Method::Post, "/api/v2/transport/objects/chunk") => {
+            handle_upload_object_chunk(body, repo_root)
+        }
+
+        // Single object GET also available in v2 for convenience/interop
+        (Method::Get, p) if p.starts_with("/api/v2/transport/objects/") => {
+            let hash_str = &p["/api/v2/transport/objects/".len()..];
+            if !is_valid_hex_hash(hash_str) {
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid object hash"));
+            }
+            let store = ObjectStore::new(repo_root);
+            let obj = store.read_verified(&ObjectHash::from_hex(hash_str.to_string()))?;
+            let b64 = encode_object_b64(&obj)?;
+            Ok((
+                200,
+                serde_json::json!({"hash": hash_str, "data": b64}).to_string(),
+            ))
+        }
+
+        // LFS v2 endpoints
+        (Method::Post, "/api/v2/transport/lfs/batch") => handle_lfs_batch(body, repo_root),
+        (Method::Post, "/api/v2/transport/lfs/chunk") => handle_lfs_chunk(body, repo_root),
+        (Method::Get, p) if p.starts_with("/api/v2/transport/lfs/objects/") => {
+            let oid = &p["/api/v2/transport/lfs/objects/".len()..];
+            handle_lfs_download(url, oid, repo_root)
+        }
+
+        _ => Ok(error_json(
+            404,
+            "NOT_FOUND",
+            "Transport v2 endpoint not found",
+        )),
+    }
+}
+
+fn handle_negotiate(
+    body: &str,
+    repo_root: &Path,
+    expand_frontier: bool,
+) -> Result<(u16, String), LitError> {
+    let store = ObjectStore::new(repo_root);
+    let payload: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let wants: Vec<String> = payload
+        .get("wants")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let haves: Vec<String> = payload
+        .get("haves")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
+    for h in wants.iter().chain(haves.iter()) {
+        if !is_valid_hex_hash(h) {
+            return Ok(error_json(
+                400,
+                "INVALID_INPUT",
+                "All want/have hashes must be exact 192-character lowercase hex IDs",
+            ));
+        }
+    }
+
+    let mut known = HashSet::new();
+    let mut common = Vec::new();
+    if expand_frontier {
+        let mut to_expand = Vec::new();
+        for have in &haves {
+            let hash = ObjectHash::from_hex(have.clone());
+            if store.exists(&hash) {
+                common.push(have.clone());
+                to_expand.push(hash);
+            }
+        }
+        // Expand ancestor/tree closure of known commits/tags so clients only send a frontier.
+        while let Some(hash) = to_expand.pop() {
+            if !known.insert(hash.as_str().to_string()) {
+                continue;
+            }
+            let Ok(obj) = store.read(&hash) else {
+                continue;
+            };
+            match obj {
+                Object::Commit(commit) => {
+                    to_expand.push(commit.tree);
+                    for parent in commit.parents {
+                        to_expand.push(parent);
+                    }
+                }
+                Object::Tree(tree) => {
+                    for entry in tree.entries {
+                        if entry.mode != "160000" {
+                            to_expand.push(entry.hash);
+                        }
+                    }
+                }
+                Object::Tag(tag) => {
+                    to_expand.push(tag.target);
+                }
+                Object::Blob(_) => {}
+            }
+        }
+    } else {
+        known.extend(haves);
+    }
+
+    let mut seen_needed = HashSet::new();
+    let mut all_needed = Vec::new();
+    for want in &wants {
+        let hash = ObjectHash::from_hex(want.clone());
+        let needed = crate::network::transport::walk_commit_graph(&store, &hash, &known)?;
+        for h in needed {
+            let s = h.as_str().to_string();
+            if seen_needed.insert(s.clone()) {
+                all_needed.push(s);
+            }
+        }
+    }
+    if expand_frontier {
+        Ok((
+            200,
+            serde_json::json!({"needed": all_needed, "common": common}).to_string(),
+        ))
+    } else {
+        Ok((200, serde_json::json!({"needed": all_needed}).to_string()))
+    }
+}
+
+fn handle_upload_objects(body: &str, repo_root: &Path) -> Result<(u16, String), LitError> {
+    let store = ObjectStore::new(repo_root);
+    let payload: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let Some(objects) = payload.get("objects").and_then(|v| v.as_array()) else {
+        return Ok(error_json(400, "INVALID_INPUT", "Missing 'objects' array"));
+    };
+
+    // Verify every object in the batch before persisting any of them.
+    let mut verified = Vec::with_capacity(objects.len());
+    for entry in objects {
+        let declared = match entry.get("hash").and_then(|v| v.as_str()) {
+            Some(h) if is_valid_hex_hash(h) => h,
+            _ => {
+                return Ok(error_json(
+                    400,
+                    "INVALID_INPUT",
+                    "Missing or invalid 192-hex object hash",
+                ));
+            }
+        };
+        let b64_data = entry
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing 'data' field in object entry")?;
+        let compressed = base64_decode(b64_data)?;
+        let raw = match decompress_bounded(&compressed, MAX_DECOMPRESSED_BYTES) {
+            Ok(raw) => raw,
+            Err(DecompressError::TooLarge) => {
+                return Ok(error_json(
+                    413,
+                    "INVALID_INPUT",
+                    "Decompressed object exceeds size limit",
+                ));
+            }
+            Err(DecompressError::Corrupt(msg)) => {
+                return Ok(error_json(400, "INVALID_INPUT", &msg))
+            }
+        };
+        let obj = Object::from_bytes(&raw)?;
+        if obj.hash().as_str() != declared {
+            return Ok(error_json(
+                400,
+                "HASH_MISMATCH",
+                "Uploaded object hash mismatch",
+            ));
+        }
+        verified.push(obj);
+    }
+
+    let mut written = 0usize;
+    for obj in &verified {
+        store.write(obj)?;
+        written += 1;
+    }
+    Ok((200, serde_json::json!({"written": written}).to_string()))
+}
+
+fn handle_upload_object_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitError> {
+    let payload: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let Some(upload_id) = payload
+        .get("upload_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_upload_id(s))
+    else {
+        return Ok(error_json(400, "INVALID_INPUT", "Invalid 'upload_id'"));
+    };
+    let Some(declared) = payload
+        .get("hash")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_hex_hash(s))
+    else {
+        return Ok(error_json(
+            400,
+            "INVALID_INPUT",
+            "Missing or invalid 192-hex object hash",
+        ));
+    };
+    let Some(offset) = payload.get("offset").and_then(|v| v.as_u64()) else {
+        return Ok(error_json(400, "INVALID_INPUT", "Missing 'offset'"));
+    };
+    let Some(total_size) = payload.get("total_size").and_then(|v| v.as_u64()) else {
+        return Ok(error_json(400, "INVALID_INPUT", "Missing 'total_size'"));
+    };
+    if total_size > MAX_COMPRESSED_OBJECT_BYTES {
+        return Ok(error_json(
+            413,
+            "INVALID_INPUT",
+            "Uploaded object exceeds size limit",
+        ));
+    }
+    let finish = payload
+        .get("finish")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let b64_data = payload
+        .get("data")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'data' field")?;
+    let chunk = base64_decode(b64_data)?;
+    if chunk.len() > MAX_CHUNK_BYTES {
+        return Ok(error_json(
+            413,
+            "INVALID_INPUT",
+            "Upload chunk exceeds size limit",
+        ));
+    }
+
+    let staging_dir = repo_root.join(".lit").join("tmp").join("uploads");
+    fs::create_dir_all(&staging_dir).map_err(|e| format!("Create upload staging dir: {e}"))?;
+    cleanup_stale_uploads(&staging_dir);
+
+    let part_path = staging_dir.join(format!("{upload_id}.part"));
+    let current_len = match fs::symlink_metadata(&part_path) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => return Ok(error_json(400, "INVALID_INPUT", "Invalid upload stage")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("Inspect upload stage: {e}").into()),
+    };
+    if offset != current_len {
+        return Ok(error_json(
+            409,
+            "OFFSET_MISMATCH",
+            "Chunk offset does not match received bytes",
+        ));
+    }
+    let new_len = match current_len.checked_add(chunk.len() as u64) {
+        Some(len) if len <= total_size => len,
+        _ => {
+            let _ = fs::remove_file(&part_path);
+            return Ok(error_json(
+                400,
+                "INVALID_INPUT",
+                "Chunk exceeds declared total_size",
+            ));
+        }
+    };
+
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part_path)
+            .map_err(|e| format!("Open upload stage: {e}"))?;
+        file.write_all(&chunk)
+            .map_err(|e| format!("Write upload chunk: {e}"))?;
+    }
+
+    if !finish {
+        return Ok((
+            200,
+            serde_json::json!({
+                "upload_id": upload_id,
+                "received": new_len,
+                "complete": false,
+            })
+            .to_string(),
+        ));
+    }
+
+    let result = (|| -> Result<(u16, String), LitError> {
+        if new_len != total_size {
+            return Ok(error_json(
+                400,
+                "INVALID_INPUT",
+                "Incomplete chunked upload",
+            ));
+        }
+        let compressed = fs::read(&part_path).map_err(|e| format!("Read upload stage: {e}"))?;
+        let raw = match decompress_bounded(&compressed, MAX_DECOMPRESSED_BYTES) {
+            Ok(raw) => raw,
+            Err(DecompressError::TooLarge) => {
+                return Ok(error_json(
+                    413,
+                    "INVALID_INPUT",
+                    "Decompressed object exceeds size limit",
+                ));
+            }
+            Err(DecompressError::Corrupt(msg)) => {
+                return Ok(error_json(400, "INVALID_INPUT", &msg));
+            }
+        };
+        let obj = Object::from_bytes(&raw)?;
+        if obj.hash().as_str() != declared {
+            return Ok(error_json(
+                400,
+                "HASH_MISMATCH",
+                "Uploaded object hash mismatch",
+            ));
+        }
+        let store = ObjectStore::new(repo_root);
+        store.write(&obj)?;
+        Ok((
+            200,
+            serde_json::json!({
+                "hash": declared,
+                "written": 1,
+                "complete": true,
+            })
+            .to_string(),
+        ))
+    })();
+    let _ = fs::remove_file(&part_path);
+    result
+}
+
+fn lfs_object_path(repo_root: &Path, oid: &str) -> Result<PathBuf, (u16, String)> {
+    if !is_valid_hex_hash(oid) {
+        return Err((400, "Invalid 192-hex LFS object ID".to_string()));
+    }
+    let base = repo_root.join(".lit").join("lfs").join("objects");
+    let shard = &oid[..4];
+    let rest = &oid[4..];
+    Ok(base.join(shard).join(rest))
+}
+
+fn handle_lfs_batch(body: &str, repo_root: &Path) -> Result<(u16, String), LitError> {
+    let payload: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let operation = payload
+        .get("operation")
+        .and_then(|v| v.as_str())
+        .unwrap_or("download");
+    if !matches!(operation, "download" | "upload") {
+        return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS operation"));
+    }
+    let Some(objects) = payload.get("objects").and_then(|v| v.as_array()) else {
+        return Ok(error_json(400, "INVALID_INPUT", "Missing 'objects' array"));
+    };
+    if objects.len() > MAX_LFS_BATCH_OBJECTS {
+        return Ok(error_json(413, "INVALID_INPUT", "Too many LFS objects"));
+    }
+
+    let mut results = Vec::with_capacity(objects.len());
+    for entry in objects {
+        let Some(oid) = entry
+            .get("oid")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_valid_hex_hash(s))
+        else {
+            return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS object ID"));
+        };
+        let declared_size = entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let path = match lfs_object_path(repo_root, oid) {
+            Ok(p) => p,
+            Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", &msg)),
+        };
+        let existing_size = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Some(meta.len()),
+            Ok(_) => {
+                return Ok(error_json(
+                    400,
+                    "INVALID_INPUT",
+                    "Invalid LFS storage entry",
+                ));
+            }
+            Err(_) => None,
+        };
+        if operation == "download" {
+            if let Some(size) = existing_size {
+                results.push(serde_json::json!({
+                    "oid": oid,
+                    "size": size,
+                    "exists": true,
+                    "href": format!("/api/v2/transport/lfs/objects/{oid}"),
+                }));
+            } else {
+                results.push(serde_json::json!({
+                    "oid": oid,
+                    "size": declared_size,
+                    "exists": false,
+                }));
+            }
+        } else {
+            results.push(serde_json::json!({
+                "oid": oid,
+                "size": declared_size,
+                "exists": existing_size.is_some(),
+                "href": "/api/v2/transport/lfs/chunk",
+                "max_chunk_bytes": MAX_CHUNK_BYTES,
+            }));
+        }
+    }
+    Ok((
+        200,
+        serde_json::json!({"operation": operation, "objects": results}).to_string(),
+    ))
+}
+
+fn handle_lfs_download(url: &str, oid: &str, repo_root: &Path) -> Result<(u16, String), LitError> {
+    let path = match lfs_object_path(repo_root, oid) {
+        Ok(p) => p,
+        Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", &msg)),
+    };
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            return Ok(error_json(
+                400,
+                "INVALID_INPUT",
+                "Invalid LFS storage entry",
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(error_json(404, "NOT_FOUND", "LFS object not found"));
+        }
+        Err(e) => return Err(format!("Inspect LFS object: {e}").into()),
+    };
+    let data = fs::read(&path).map_err(|e| format!("Read LFS object: {e}"))?;
+    if ObjectHash::from_bytes(&data).as_str() != oid {
+        return Ok(error_json(
+            500,
+            "HASH_MISMATCH",
+            "Stored LFS object failed integrity check",
+        ));
+    }
+    let total_size = meta.len();
+    let offset = parse_query_param(url, "offset")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let len = parse_query_param(url, "len")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(data.len().saturating_sub(offset))
+        .min(MAX_BATCH_DOWNLOAD_BYTES);
+    let end = offset.saturating_add(len).min(data.len());
+    let slice = if offset >= data.len() {
+        &[][..]
+    } else {
+        &data[offset..end]
+    };
+    Ok((
+        200,
+        serde_json::json!({
+            "oid": oid,
+            "size": total_size,
+            "offset": offset,
+            "data": base64_encode(slice),
+        })
+        .to_string(),
+    ))
+}
+
+fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitError> {
+    let payload: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let Some(upload_id) = payload
+        .get("upload_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_upload_id(s))
+    else {
+        return Ok(error_json(400, "INVALID_INPUT", "Invalid 'upload_id'"));
+    };
+    let Some(oid) = payload
+        .get("oid")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_hex_hash(s))
+    else {
+        return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS object ID"));
+    };
+    let Some(offset) = payload.get("offset").and_then(|v| v.as_u64()) else {
+        return Ok(error_json(400, "INVALID_INPUT", "Missing 'offset'"));
+    };
+    let Some(total_size) = payload.get("total_size").and_then(|v| v.as_u64()) else {
+        return Ok(error_json(400, "INVALID_INPUT", "Missing 'total_size'"));
+    };
+    if total_size > MAX_DECOMPRESSED_BYTES {
+        return Ok(error_json(
+            413,
+            "INVALID_INPUT",
+            "LFS object exceeds size limit",
+        ));
+    }
+    let finish = payload
+        .get("finish")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let b64_data = payload
+        .get("data")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'data' field")?;
+    let chunk = base64_decode(b64_data)?;
+    if chunk.len() > MAX_CHUNK_BYTES {
+        return Ok(error_json(
+            413,
+            "INVALID_INPUT",
+            "LFS chunk exceeds size limit",
+        ));
+    }
+
+    let final_path = match lfs_object_path(repo_root, oid) {
+        Ok(p) => p,
+        Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", &msg)),
+    };
+    let staging_dir = repo_root.join(".lit").join("tmp").join("lfs-uploads");
+    fs::create_dir_all(&staging_dir).map_err(|e| format!("Create LFS staging dir: {e}"))?;
+    cleanup_stale_uploads(&staging_dir);
+
+    let part_path = staging_dir.join(format!("{upload_id}.part"));
+    let current_len = match fs::symlink_metadata(&part_path) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS stage")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("Inspect LFS stage: {e}").into()),
+    };
+    if offset != current_len {
+        return Ok(error_json(
+            409,
+            "OFFSET_MISMATCH",
+            "Chunk offset does not match received bytes",
+        ));
+    }
+    let new_len = match current_len.checked_add(chunk.len() as u64) {
+        Some(len) if len <= total_size => len,
+        _ => {
+            let _ = fs::remove_file(&part_path);
+            return Ok(error_json(
+                400,
+                "INVALID_INPUT",
+                "Chunk exceeds declared total_size",
+            ));
+        }
+    };
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part_path)
+            .map_err(|e| format!("Open LFS stage: {e}"))?;
+        file.write_all(&chunk)
+            .map_err(|e| format!("Write LFS chunk: {e}"))?;
+    }
+
+    if !finish {
+        return Ok((
+            200,
+            serde_json::json!({
+                "upload_id": upload_id,
+                "received": new_len,
+                "complete": false,
+            })
+            .to_string(),
+        ));
+    }
+
+    let result = (|| -> Result<(u16, String), LitError> {
+        if new_len != total_size {
+            return Ok(error_json(
+                400,
+                "INVALID_INPUT",
+                "Incomplete LFS chunked upload",
+            ));
+        }
+        let data = fs::read(&part_path).map_err(|e| format!("Read LFS stage: {e}"))?;
+        if ObjectHash::from_bytes(&data).as_str() != oid {
+            return Ok(error_json(
+                400,
+                "HASH_MISMATCH",
+                "Uploaded LFS object hash mismatch",
+            ));
+        }
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create LFS shard dir: {e}"))?;
+        }
+        fs::rename(&part_path, &final_path).map_err(|e| format!("Persist LFS object: {e}"))?;
+        Ok((
+            200,
+            serde_json::json!({
+                "oid": oid,
+                "size": total_size,
+                "complete": true,
+            })
+            .to_string(),
+        ))
+    })();
+    if part_path.exists() {
+        let _ = fs::remove_file(&part_path);
+    }
+    result
+}
+
+fn cleanup_stale_uploads(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("part") {
+            continue;
+        }
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age.as_secs() > UPLOAD_TTL_SECS);
+        if expired {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn split_ref_path(rest: &str) -> Option<(&'static str, &str)> {
+    let (kind, name) = if let Some(n) = rest.strip_prefix("heads/") {
+        ("heads", n)
+    } else {
+        ("tags", rest.strip_prefix("tags/")?)
+    };
+    is_valid_ref(name).then_some((kind, name))
+}
+
+fn parse_expected_ref(payload: &serde_json::Value) -> Result<Option<ExpectedRef>, String> {
+    let Some(obj) = payload.as_object() else {
+        return Err("Expected JSON object".to_string());
+    };
+    let Some(val) = obj.get("expected") else {
+        return Ok(None);
+    };
+    match val {
+        serde_json::Value::Null => Ok(Some(ExpectedRef::Absent)),
+        serde_json::Value::String(s) if s == "absent" => Ok(Some(ExpectedRef::Absent)),
+        serde_json::Value::String(s) if s == "any" => Ok(Some(ExpectedRef::Any)),
+        serde_json::Value::String(s) if is_valid_hex_hash(s) => {
+            Ok(Some(ExpectedRef::Exact(s.clone())))
+        }
+        _ => Err("Invalid 'expected' ref value; use null, 'absent', 'any', or 192-hex".to_string()),
+    }
+}
+
+fn update_remote_ref_cas(
+    repo_root: &Path,
+    kind: &str,
+    name: &str,
+    hash: &str,
+    expected: Option<ExpectedRef>,
+    force: bool,
+) -> Result<(), (u16, String)> {
+    if !matches!(kind, "heads" | "tags") || !is_valid_ref(name) || !is_valid_hex_hash(hash) {
+        return Err((400, "Invalid ref update parameters".to_string()));
+    }
+    let _lock = crate::commands::transaction::lock_writes(repo_root)
+        .map_err(|e| (500, e.user_message().to_string()))?;
+    let store = ObjectStore::new(repo_root);
+    let next = ObjectHash::from_hex(hash.to_owned());
+    let target_obj = store.read_verified(&next).map_err(|_| {
+        (
+            400,
+            "Push rejected: target object missing or corrupt".into(),
+        )
+    })?;
+    match kind {
+        "heads" => {
+            if !matches!(target_obj, Object::Commit(_)) {
+                return Err((
+                    400,
+                    "Push rejected: branch tip must name an existing commit".into(),
+                ));
+            }
+        }
+        "tags" => {
+            if !matches!(target_obj, Object::Commit(_) | Object::Tag(_)) {
+                return Err((
+                    400,
+                    "Push rejected: tag target must name an existing commit or tag".into(),
+                ));
+            }
+        }
+        _ => unreachable!(),
+    }
+    crate::network::transport::verify_object_closure(&store, std::slice::from_ref(&next)).map_err(
+        |e| {
+            (
+                400,
+                format!("Push rejected: incomplete or invalid object graph: {e}"),
+            )
+        },
+    )?;
+
+    let reference = format!("{kind}/{name}");
+    let current = crate::core::refs::read_ref(repo_root, &reference).ok();
+
+    let cas_expectation = match expected {
+        Some(exp) => {
+            // Check fast-forward on non-force branch updates even when CAS lease is supplied.
+            if kind == "heads" && !force {
+                if let Some(ref old) = current {
+                    if !crate::network::transport::is_fast_forward_push(
+                        &store,
+                        &next,
+                        &ObjectHash::from_hex(old.clone()),
+                    )
+                    .map_err(|e| (500, e))?
+                    {
+                        return Err((409, "Push rejected: non-fast-forward update".into()));
                     }
                 }
             }
-            Ok((200, serde_json::json!({"needed": all_needed}).to_string()))
+            exp
+        }
+        None => {
+            if !force {
+                if kind == "heads" {
+                    if let Some(ref old) = current {
+                        if !crate::network::transport::is_fast_forward_push(
+                            &store,
+                            &next,
+                            &ObjectHash::from_hex(old.clone()),
+                        )
+                        .map_err(|e| (500, e))?
+                        {
+                            return Err((409, "Push rejected: non-fast-forward update".into()));
+                        }
+                        ExpectedRef::Exact(old.clone())
+                    } else {
+                        ExpectedRef::Absent
+                    }
+                } else if let Some(ref old) = current {
+                    if old != hash {
+                        return Err((409, "Push rejected: tag already exists".into()));
+                    }
+                    ExpectedRef::Exact(old.clone())
+                } else {
+                    ExpectedRef::Absent
+                }
+            } else {
+                ExpectedRef::Any
+            }
+        }
+    };
+
+    let initialize_head = if kind == "heads" && !repo_root.join(".lit/HEAD").exists() {
+        let branches =
+            crate::network::transport::list_remote_branches(repo_root).map_err(|e| (500, e))?;
+        if branches.is_empty() {
+            Some(format!("ref: refs/heads/{name}"))
+        } else {
+            crate::network::transport::read_remote_head(repo_root).ok()
+        }
+    } else {
+        None
+    };
+
+    crate::core::refs::write_ref_cas_locked(repo_root, &reference, cas_expectation, hash).map_err(
+        |e| {
+            if e.contains("Ref conflict") {
+                (409, e)
+            } else {
+                (400, e)
+            }
+        },
+    )?;
+
+    if let Some(head) = initialize_head {
+        let dir = repo_root.join(".lit");
+        let mut prepared =
+            tempfile::NamedTempFile::new_in(&dir).map_err(|e| (500, e.to_string()))?;
+        writeln!(prepared, "{head}").map_err(|e| (500, e.to_string()))?;
+        if let Err(error) = prepared.persist_noclobber(dir.join("HEAD")) {
+            if error.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err((500, format!("Initialize remote HEAD: {}", error.error)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn delete_remote_ref_cas(
+    repo_root: &Path,
+    kind: &str,
+    name: &str,
+    expected: Option<ExpectedRef>,
+) -> Result<(), (u16, String)> {
+    if !matches!(kind, "heads" | "tags") || !is_valid_ref(name) {
+        return Err((400, "Invalid ref name".to_string()));
+    }
+    let _lock = crate::commands::transaction::lock_writes(repo_root)
+        .map_err(|e| (500, e.user_message().to_string()))?;
+    if kind == "heads" {
+        if let Ok(current_branch) = crate::core::refs::get_current_branch(repo_root) {
+            if current_branch == name {
+                return Err((
+                    409,
+                    format!("Refusing to delete checked-out branch '{name}'"),
+                ));
+            }
+        }
+    }
+    let reference = format!("{kind}/{name}");
+    let current = crate::core::refs::read_ref(repo_root, &reference).ok();
+    match expected {
+        Some(ExpectedRef::Exact(want)) => match current {
+            Some(existing) if existing == want => {}
+            Some(existing) => {
+                return Err((
+                    409,
+                    format!("Ref conflict on '{reference}': expected {want}, found {existing}"),
+                ));
+            }
+            None => {
+                return Err((404, format!("Reference '{reference}' not found")));
+            }
+        },
+        Some(ExpectedRef::Absent) => {
+            return Err((400, "Cannot delete ref expecting it absent".to_string()));
+        }
+        Some(ExpectedRef::Any) | None => {
+            if current.is_none() {
+                return Err((404, format!("Reference '{reference}' not found")));
+            }
+        }
+    }
+    crate::core::refs::delete_ref(repo_root, &reference).map_err(|e| (500, e))
+}
+
+fn encode_object_b64(obj: &Object) -> Result<String, LitError> {
+    let data = obj.to_bytes();
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder
+        .write_all(&data)
+        .map_err(|e| format!("Compress error: {}", e))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("Compress error: {}", e))?;
+    Ok(base64_encode(&compressed))
+}
+
+enum DecompressError {
+    TooLarge,
+    Corrupt(String),
+}
+
+fn decompress_bounded(compressed: &[u8], limit: u64) -> Result<Vec<u8>, DecompressError> {
+    let decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut raw = Vec::new();
+    decoder
+        .take(limit + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| DecompressError::Corrupt(format!("Decompress error: {e}")))?;
+    if raw.len() as u64 > limit {
+        return Err(DecompressError::TooLarge);
+    }
+    Ok(raw)
+}
+
+// ── Hardened `lit://` TCP daemon ──
+
+struct DaemonRateLimiter {
+    clients: HashMap<IpAddr, (Instant, u32)>,
+}
+
+impl DaemonRateLimiter {
+    fn new() -> Self {
+        Self {
+            clients: HashMap::new(),
+        }
+    }
+
+    fn check(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let entry = self.clients.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= window {
+            *entry = (now, 1);
+            true
+        } else if entry.1 < DAEMON_MAX_CONNS_PER_MIN {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Start the hardened `lit://` protocol daemon using the current repository (or multi-repo root).
+pub fn execute_daemon(port: u16, token: Option<String>) -> Result<ServeResponse, LitError> {
+    let cwd = std::env::current_dir().map_err(|e| LitError::io(e.to_string()))?;
+    let root = crate::core::find_repo_root().unwrap_or(cwd);
+    execute_daemon_at(port, token, root)
+}
+
+/// Start the hardened `lit://` TCP daemon rooted at `root`.
+pub fn execute_daemon_at(
+    port: u16,
+    token: Option<String>,
+    root: PathBuf,
+) -> Result<ServeResponse, LitError> {
+    let canonical_root = fs::canonicalize(&root)
+        .map_err(|e| LitError::io(format!("Invalid daemon root '{}': {e}", root.display())))?;
+    let bind_addr = format!("127.0.0.1:{port}");
+    let listener = TcpListener::bind(&bind_addr)
+        .map_err(|e| format!("Failed to bind lit:// daemon on {bind_addr}: {e}"))?;
+
+    eprintln!("Lit daemon listening on lit://127.0.0.1:{port}");
+    eprintln!("Root: {}", canonical_root.display());
+    if token.is_some() {
+        eprintln!("Authentication: Bearer token required");
+    }
+    eprintln!("Press Ctrl+C to stop");
+
+    let rate_limiter = Arc::new(Mutex::new(DaemonRateLimiter::new()));
+    let token = Arc::new(token);
+
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Daemon accept error: {e}");
+                continue;
+            }
+        };
+        if let Ok(addr) = stream.peer_addr() {
+            if let Ok(mut rl) = rate_limiter.lock() {
+                if !rl.check(addr.ip()) {
+                    continue;
+                }
+            }
+        }
+        let repo = canonical_root.clone();
+        let expected_token = Arc::clone(&token);
+        std::thread::spawn(move || {
+            handle_daemon_connection(stream, &repo, expected_token.as_deref());
+        });
+    }
+
+    Ok(ServeResponse {
+        message: "Daemon stopped".to_string(),
+    })
+}
+
+fn handle_daemon_connection(stream: TcpStream, root: &Path, expected_token: Option<&str>) {
+    let _ = stream.set_read_timeout(Some(DAEMON_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DAEMON_IO_TIMEOUT));
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut writer = BufWriter::new(stream);
+
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_DAEMON_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let err_body = error_json(413, "PAYLOAD_TOO_LARGE", "Request frame too large").1;
+                let resp = serde_json::json!({"status": 413, "body": err_body});
+                let _ = writeln!(writer, "{resp}");
+                let _ = writer.flush();
+                break;
+            }
+            Err(_) => break,
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
         }
 
-        _ => Ok((
-            404,
-            r#"{"status":"error","error":{"message":"Transport endpoint not found"}}"#.to_string(),
-        )),
+        let req: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                let err_body = error_json(400, "INVALID_INPUT", "Invalid JSON request").1;
+                let resp = serde_json::json!({"status": 400, "body": err_body});
+                if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        if let Some(expected) = expected_token {
+            let supplied = req.get("token").and_then(|v| v.as_str()).or_else(|| {
+                req.get("headers")
+                    .and_then(|h| h.get("Authorization").or_else(|| h.get("authorization")))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.strip_prefix("Bearer "))
+            });
+            let authorized = supplied.is_some_and(|s| {
+                bool::from(subtle::ConstantTimeEq::ct_eq(
+                    s.as_bytes(),
+                    expected.as_bytes(),
+                ))
+            });
+            if !authorized {
+                let err_body = error_json(401, "AUTH_FAILED", "Unauthorized").1;
+                let resp = serde_json::json!({"status": 401, "body": err_body});
+                if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let repo_param = req.get("repo").and_then(|v| v.as_str());
+        let repo_path = match resolve_daemon_repo(root, repo_param) {
+            Ok(p) => p,
+            Err((status, msg)) => {
+                let err_body = error_json(status, "INVALID_REPO", &msg).1;
+                let resp = serde_json::json!({"status": status, "body": err_body});
+                if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let method_str = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+        let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+        let body = req.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        let method = match method_str.to_ascii_uppercase().as_str() {
+            "GET" => Method::Get,
+            "POST" => Method::Post,
+            "PUT" => Method::Put,
+            "DELETE" => Method::Delete,
+            _ => {
+                let err_body = error_json(405, "INVALID_INPUT", "Unsupported method").1;
+                let resp = serde_json::json!({"status": 405, "body": err_body});
+                if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let (status, response_body) = match route_transport_request(method, path, body, &repo_path)
+        {
+            Some(Ok((s, b))) => (s, b),
+            Some(Err(e)) => {
+                eprintln!("Daemon transport error: {}", e.internal_message());
+                let code = e.error_code();
+                let err_body = serde_json::json!({
+                    "status": "error",
+                    "error": {"code": code, "message": e.user_message()}
+                })
+                .to_string();
+                let http_status = match code {
+                    "AUTH_FAILED" => 401,
+                    "REF_CONFLICT" => 409,
+                    _ => 500,
+                };
+                (http_status, err_body)
+            }
+            None => error_json(404, "NOT_FOUND", "Transport endpoint not found"),
+        };
+
+        let resp = serde_json::json!({"status": status, "body": response_body});
+        if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+            break;
+        }
     }
+}
+
+/// Resolve an optional repository path from a `lit://` request strictly inside `root`.
+fn resolve_daemon_repo(root: &Path, req_repo: Option<&str>) -> Result<PathBuf, (u16, String)> {
+    let root_is_repo = crate::core::refs::is_lit_repo(root);
+    let Some(raw) = req_repo.map(str::trim) else {
+        return if root_is_repo {
+            Ok(root.to_path_buf())
+        } else {
+            Err((400, "Repository path is required".to_string()))
+        };
+    };
+    let trimmed = raw.trim_start_matches('/').trim_end_matches('/');
+    if trimmed.is_empty() {
+        return if root_is_repo {
+            Ok(root.to_path_buf())
+        } else {
+            Err((400, "Repository path is required".to_string()))
+        };
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.contains("//")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err((400, "Invalid repository path".to_string()));
+    }
+    let mut candidate = root.to_path_buf();
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::Normal(part) => candidate.push(part),
+            _ => return Err((400, "Invalid repository path".to_string())),
+        }
+    }
+
+    if candidate.exists() {
+        let canonical =
+            fs::canonicalize(&candidate).map_err(|_| (404, "Repository not found".to_string()))?;
+        if !canonical.starts_with(root) {
+            return Err((403, "Repository path escapes configured root".to_string()));
+        }
+        let canonical_lit = fs::canonicalize(canonical.join(".lit"))
+            .map_err(|_| (403, "Invalid repository metadata directory".to_string()))?;
+        if !canonical_lit.starts_with(root) {
+            return Err((
+                403,
+                "Repository metadata escapes configured root".to_string(),
+            ));
+        }
+        if crate::core::refs::is_lit_repo(&canonical) {
+            return Ok(canonical);
+        }
+        return Err((404, "Repository not found".to_string()));
+    }
+
+    // Backwards compatibility for single-repo daemon mode (e.g., `lit://host:port/<repo_name>`).
+    if root_is_repo {
+        let root_name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let stripped_name = trimmed.strip_suffix(".lit").unwrap_or(trimmed);
+        if trimmed == root_name || stripped_name == root_name {
+            return Ok(root.to_path_buf());
+        }
+    }
+    Err((404, "Repository not found".to_string()))
+}
+
+/// Read a single UTF-8 line from `reader`, failing with `InvalidData` if it exceeds `max_bytes`.
+pub(crate) fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Line exceeds maximum frame size",
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 pub(super) fn url_decode(s: &str) -> String {
@@ -303,22 +1651,40 @@ pub(super) fn parse_query_param(url: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Validate a ref name (branch, tag) — alphanumeric, hyphens, underscores, dots, slashes.
-/// Rejects empty strings, leading/trailing slashes, double dots, and path traversal.
-pub(super) fn is_valid_ref(name: &str) -> bool {
+/// Validate a ref name (branch, tag).
+pub(crate) fn is_valid_ref(name: &str) -> bool {
     if name.is_empty() || name.len() > 256 {
         return false;
     }
-    if name.contains("..") || name.contains("//") || name.starts_with('/') || name.ends_with('/') {
+    if name.contains("..")
+        || name.contains("//")
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.contains("@{")
+    {
+        return false;
+    }
+    if name
+        .split('/')
+        .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+    {
         return false;
     }
     name.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/')
 }
 
-/// Validate a hex-encoded object hash (up to 192 hex characters for SHA3-512+BLAKE3 composite).
+/// Validate a strict 192-character lowercase hex object hash (SHA3-512 + BLAKE3 composite).
 pub(super) fn is_valid_hex_hash(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 192 && s.chars().all(|c| c.is_ascii_hexdigit())
+    ObjectHash::is_full_hex(s) && s.bytes().all(|b| !b.is_ascii_uppercase())
+}
+
+fn is_valid_upload_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_UPLOAD_ID_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Base64 encode bytes (standard alphabet with padding).

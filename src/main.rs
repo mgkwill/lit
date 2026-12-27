@@ -474,9 +474,9 @@ enum Commands {
     // --- Phase 3: API Server & MCP ---
     /// Start the OpenLit REST API server
     Serve {
-        /// Port to listen on
-        #[arg(short, long, default_value = "3000")]
-        port: u16,
+        /// Port to listen on (defaults to 9418 with --daemon, 3000 otherwise)
+        #[arg(short, long)]
+        port: Option<u16>,
 
         /// Bearer token for authentication
         #[arg(long, env = "LIT_API_TOKEN", hide_env_values = true)]
@@ -489,6 +489,12 @@ enum Commands {
         /// Run as lit:// protocol daemon (TCP, port 9418 default)
         #[arg(long)]
         daemon: bool,
+    },
+
+    /// Create, verify, or apply versioned offline airgap bundles
+    Bundle {
+        #[command(subcommand)]
+        command: CliBundleCommands,
     },
 
     /// Start the MCP (Model Context Protocol) tool server
@@ -574,6 +580,30 @@ enum WorkspaceCommands {
     },
     /// Show this workspace's pinned base and current HEAD
     Info,
+}
+
+#[derive(Subcommand)]
+enum CliBundleCommands {
+    /// Create a versioned airgap bundle
+    Create {
+        /// Output bundle file path
+        file: String,
+        /// Optional ref or incremental range (base..tip)
+        range: Option<String>,
+    },
+    /// Verify bundle integrity, checksums, and prerequisites
+    Verify {
+        /// Bundle file path
+        file: String,
+    },
+    /// Unbundle objects and refs offline into the current repository
+    Unbundle {
+        /// Bundle file path
+        file: String,
+        /// Allow non-fast-forward branch or existing tag updates
+        #[arg(short, long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1138,11 +1168,32 @@ fn run() {
             if stdio {
                 run!(commands::serve::execute_stdio())
             } else if daemon {
-                run!(commands::serve::execute_daemon(port))
+                let port = port.unwrap_or(network::lit_protocol::DEFAULT_PORT);
+                run!(commands::transport_server::execute_daemon(port, token))
             } else {
+                let port = port.unwrap_or(3000);
                 run!(commands::serve::execute(port, token))
             }
         }
+        Commands::Bundle { command } => match command {
+            CliBundleCommands::Create { file, range } => {
+                run!(commands::bundle::execute_create(file, range))
+            }
+            CliBundleCommands::Verify { file } => {
+                let mut valid = true;
+                run!(commands::bundle::execute_verify(file).inspect(|resp| {
+                    if let response::BundleResponse::Verify { valid: v, .. } = resp {
+                        valid = *v;
+                    }
+                }));
+                if !valid {
+                    process::exit(1);
+                }
+            }
+            CliBundleCommands::Unbundle { file, force } => {
+                run!(commands::bundle::execute_unbundle(file, force))
+            }
+        },
         Commands::McpServe { stdio, port } => {
             if let Some(p) = port {
                 run!(commands::mcp_serve::execute_http(p))
@@ -1286,6 +1337,7 @@ fn cli_command_name(command: &Commands) -> &'static str {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Commands::Workspace { .. } => "workspace",
         Commands::Serve { .. } => "serve",
+        Commands::Bundle { .. } => "bundle",
         Commands::McpServe { .. } => "mcp-serve",
         Commands::Swarm { .. } => "swarm",
         Commands::ImportGit { .. } => "import-git",
