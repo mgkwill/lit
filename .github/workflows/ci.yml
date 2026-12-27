@@ -30,6 +30,7 @@ jobs:
           python3 tests/task_broker_replica_regression.py
           python3 tests/task_broker_quorum_regression.py
           python3 tests/task_broker_freeze_proposal_regression.py
+          python3 tests/forge_adapter_regression.py
       - name: Test Pi controller without inference
         run: |
           python3 tests/pi_pilot_runner_regression.py
