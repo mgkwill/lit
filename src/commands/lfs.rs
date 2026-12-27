@@ -139,7 +139,7 @@ pub(crate) fn validate_lfs_oid(oid: &str) -> Result<(), String> {
 pub(crate) fn lfs_object_path(repo_root: &Path, oid: &str) -> Result<PathBuf, String> {
     validate_lfs_oid(oid)?;
     let parts = [".lit", "lfs", "objects", &oid[..4], &oid[4..]];
-    let mut path = repo_root.to_path_buf();
+    let mut path = crate::core::refs::win_long_path(repo_root);
     for part in parts {
         path.push(part);
         match fs::symlink_metadata(&path) {

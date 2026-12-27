@@ -216,7 +216,7 @@ fn prepare(
     let key_relative = Path::new(&config.key_file)
         .strip_prefix(".lit")
         .map_err(|e| e.to_string())?;
-    let replacement_key = files.join(key_relative);
+    let replacement_key = refs::win_long_path(&files.join(key_relative));
     fs::create_dir_all(replacement_key.parent().ok_or("Missing key directory")?)?;
     key.save(
         replacement_key
@@ -236,7 +236,7 @@ fn prepare(
         }
         let path = Path::new("objects").join(&id[..4]).join(&id[4..]);
         let source = checked_path(&metadata, &path)?;
-        let bytes = old.decrypt(&fs::read(source)?)?;
+        let bytes = old.decrypt(&fs::read(refs::win_long_path(&source))?)?;
         ObjectStore::validate_compressed(&hash, &bytes)?;
         stage_bytes(&files.join(&path), &new.encrypt(&bytes)?)?;
         paths.push(path);
@@ -289,7 +289,7 @@ fn prepare(
     }
     for path in references {
         let source = checked_path(&metadata, &path)?;
-        let bytes = match fs::read(source) {
+        let bytes = match fs::read(refs::win_long_path(&source)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound && path == Path::new("HEAD") => {
                 continue
@@ -401,7 +401,7 @@ fn prepare(
             let oid = format!("{shard}{rest}");
             super::lfs::validate_lfs_oid(&oid)?;
             let source = checked_path(&metadata, &rel)?;
-            let raw = fs::read(source)?;
+            let raw = fs::read(refs::win_long_path(&source))?;
             let plaintext = match old.decrypt(&raw) {
                 Ok(bytes) => {
                     if crate::core::ObjectHash::from_bytes(&bytes).as_str() != oid {
@@ -453,18 +453,16 @@ fn prepare(
     let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
     stage_bytes(&stage.join("manifest"), &new.encrypt(&bytes)?)?;
     // The staged verifier allows authenticated recovery after the config changes.
-    fs::copy(&replacement_key, stage.join("replacement.key"))?;
+    let stage_verifier = refs::win_long_path(&stage.join("replacement.key"));
+    fs::copy(&replacement_key, &stage_verifier)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            stage.join("replacement.key"),
-            fs::Permissions::from_mode(0o600),
-        )?;
+        fs::set_permissions(&stage_verifier, fs::Permissions::from_mode(0o600))?;
         fs::set_permissions(&replacement_key, fs::Permissions::from_mode(0o600))?;
     }
     // Windows requires write access when flushing a file handle.
-    for path in [stage.join("replacement.key"), replacement_key] {
+    for path in [stage_verifier, replacement_key] {
         fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
     }
     for entry in walkdir::WalkDir::new(stage).contents_first(true) {
@@ -587,13 +585,14 @@ fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf, LitError> {
 }
 
 fn file_digest(path: &Path) -> Result<String, LitError> {
-    let mut file = File::open(path)?;
+    let mut file = File::open(refs::win_long_path(path))?;
     let mut digest = Sha256::new();
     io::copy(&mut file, &mut digest)?;
     Ok(hex::encode(digest.finalize()))
 }
 
 fn stage_bytes(path: &Path, bytes: &[u8]) -> Result<(), LitError> {
+    let path = refs::win_long_path(path);
     let parent = path
         .parent()
         .ok_or("Missing key rotation staging directory")?;
@@ -605,7 +604,7 @@ fn stage_bytes(path: &Path, bytes: &[u8]) -> Result<(), LitError> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path)?;
+    let mut file = opts.open(&path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -617,6 +616,8 @@ fn stage_bytes(path: &Path, bytes: &[u8]) -> Result<(), LitError> {
 }
 
 fn install_file(source: &Path, destination: &Path) -> Result<(), LitError> {
+    let source = refs::win_long_path(source);
+    let destination = refs::win_long_path(destination);
     let parent = destination
         .parent()
         .ok_or("Missing key rotation destination")?;
@@ -629,9 +630,9 @@ fn install_file(source: &Path, destination: &Path) -> Result<(), LitError> {
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    io::copy(&mut File::open(source)?, &mut staged)?;
+    io::copy(&mut File::open(&source)?, &mut staged)?;
     staged.as_file().sync_all()?;
-    staged.persist(destination).map_err(|e| e.error)?;
+    staged.persist(&destination).map_err(|e| e.error)?;
     super::gc::sync_directory(parent)?;
     Ok(())
 }

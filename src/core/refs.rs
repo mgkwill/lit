@@ -19,6 +19,39 @@ pub fn get_lit_dir(repo_path: &Path) -> PathBuf {
     repo_path.join(".lit")
 }
 
+/// On Windows, convert a path to an extended-length (`\\?\`) absolute path with
+/// normalized components so 192-char object/LFS filenames never fail with
+/// `ERROR_PATH_NOT_FOUND` (os error 3) past the 260-char `MAX_PATH` limit.
+#[cfg(windows)]
+pub(crate) fn win_long_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let s = normalized.to_string_lossy();
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        return normalized;
+    }
+    if let Some(unc) = s.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{s}"))
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn win_long_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// Recognize repository metadata without mistaking user logs for a repository.
 pub fn is_lit_repo(path: &Path) -> bool {
     let metadata = get_lit_dir(path);

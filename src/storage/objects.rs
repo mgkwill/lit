@@ -80,7 +80,7 @@ impl ObjectStore {
     fn object_path(&self, hash: &ObjectHash) -> PathBuf {
         let hash_str = hash.as_str();
         let (dir, file) = hash_str.split_at(4);
-        self.objects_dir.join(dir).join(file)
+        crate::core::refs::win_long_path(&self.objects_dir.join(dir).join(file))
     }
 
     /// Write an object to storage
