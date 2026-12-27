@@ -33,7 +33,10 @@ pub fn execute(target: String) -> Result<CherryPickResponse, LitError> {
         HeadState::Attached { branch, target } => {
             (Some(branch.as_str()), ObjectHash::from_hex(target.clone()))
         }
-        HeadState::Detached { target } => (None, ObjectHash::from_hex(target.clone())),
+        HeadState::Detached { target } => {
+            super::transaction::require_inactive(&repo_root, "cherry-picking on a detached HEAD")?;
+            (None, ObjectHash::from_hex(target.clone()))
+        }
         HeadState::Unborn { branch } => {
             return Err(format!("Branch '{branch}' does not have any commits yet").into());
         }

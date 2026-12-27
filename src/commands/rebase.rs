@@ -44,6 +44,12 @@ struct RebaseProgress {
     paused_message: Option<String>,
     #[serde(default)]
     paused_author: Option<String>,
+    /// Tree installed when pausing on a conflict (or after resolving it), so
+    /// continuation and abort diff against the paused tree rather than `orig_head`.
+    #[serde(default)]
+    paused_tree: Option<String>,
+    #[serde(default)]
+    had_conflict: bool,
 }
 
 pub(super) fn require_inactive(root: &Path) -> Result<(), LitError> {
@@ -126,6 +132,58 @@ fn rebase_noninteractive(
     let commits_to_replay = collect_commits_since(&store, &head_hash, fork_point.as_ref())?;
 
     if commits_to_replay.is_empty() {
+        // M3: If HEAD is strictly behind `base`, fast-forward to `onto_hash` instead of
+        // falsely claiming "Already up to date".
+        if head_hash != base_hash
+            && crate::core::merge::is_ancestor(&store, &head_hash, &base_hash)?
+        {
+            super::reflog::validate_head_reflog(
+                repo_root,
+                if detached {
+                    None
+                } else {
+                    Some(current_branch.as_str())
+                },
+            )?;
+            let head_tree = match store.read(&head_hash)? {
+                Object::Commit(c) => c.tree,
+                _ => return Err("HEAD is not a commit".into()),
+            };
+            let onto_tree = match store.read(&onto_hash)? {
+                Object::Commit(c) => c.tree,
+                _ => return Err("Target rebase base is not a commit".into()),
+            };
+            let publication = if detached {
+                RefPublication::Detached {
+                    hash: onto_hash.as_str(),
+                }
+            } else {
+                RefPublication::Branch {
+                    name: &current_branch,
+                    hash: onto_hash.as_str(),
+                }
+            };
+            transition_tree(repo_root, &store, &head_tree, &onto_tree, publication)?;
+            super::reflog::record_head_move(
+                repo_root,
+                if detached {
+                    None
+                } else {
+                    Some(current_branch.as_str())
+                },
+                head_hash.as_str(),
+                onto_hash.as_str(),
+                "rebase",
+                &format!("rebase fast-forward to {}", onto_hash.short()),
+            )?;
+            return Ok(RebaseResponse {
+                rebased_commits: 0,
+                onto: onto_hash.short(),
+                branch: current_branch,
+                message: format!("Fast-forwarded to {}", onto_hash.short()),
+                todo: None,
+            });
+        }
         return Ok(RebaseResponse {
             rebased_commits: 0,
             onto: onto_hash.short(),
@@ -171,7 +229,7 @@ fn rebase_noninteractive(
         &progress,
     )?;
 
-    run_rebase_loop(
+    let result = run_rebase_loop(
         repo_root,
         &store,
         &current_branch,
@@ -179,7 +237,19 @@ fn rebase_noninteractive(
         onto_hash.as_str(),
         &todo,
         progress,
-    )
+    );
+    if result.is_err() {
+        // C1: Clean up rebase metadata if a non-interactive rebase failed BEFORE pausing
+        // on a conflict (e.g. dirty worktree rejection), so no stale checkpoint remains.
+        let paused = fs::read_to_string(repo_root.join(".lit/rebase/progress.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<RebaseProgress>(&s).ok())
+            .is_some_and(|p| !p.conflict_files.is_empty());
+        if !paused {
+            let _ = cleanup_rebase_state(repo_root);
+        }
+    }
+    result
 }
 
 fn rebase_interactive(repo_root: &Path, base: &str) -> Result<RebaseResponse, LitError> {
@@ -344,6 +414,16 @@ fn rebase_continue(repo_root: &Path) -> Result<RebaseResponse, LitError> {
             commit_msg,
         )?;
         progress.conflict_files.clear();
+        progress.paused_tree = Some(
+            build_tree_from_index(
+                &store,
+                index
+                    .sorted_entries()
+                    .into_iter()
+                    .map(|e| (e.path.clone(), e.hash.clone(), e.mode.clone())),
+            )?
+            .to_string(),
+        );
         progress.next_index += 1;
         save_rebase_state(repo_root, &branch, &orig_head, &onto_hash, &todo, &progress)?;
     }
@@ -459,6 +539,8 @@ fn run_rebase_loop(
                     progress.paused_action = Some(action.to_string());
                     progress.paused_message = Some(message);
                     progress.paused_author = Some(commit.author);
+                    progress.paused_tree = Some(planned_tree_hash.to_string());
+                    progress.had_conflict = true;
                     save_rebase_state(repo_root, branch, orig_head, onto_hash, todo, &progress)?;
 
                     return Err(format!(
@@ -496,19 +578,23 @@ fn run_rebase_loop(
         _ => return Err("Original HEAD is not a commit".into()),
     };
 
-    if progress.conflict_files.is_empty() && progress.paused_action.is_none() {
-        let publication = if progress.detached {
-            RefPublication::Detached {
-                hash: final_hash.as_str(),
-            }
-        } else {
-            RefPublication::Branch {
-                name: branch,
-                hash: final_hash.as_str(),
-            }
-        };
-        transition_tree(repo_root, store, &orig_tree, &final_tree, publication)?;
+    let source_tree = match &progress.paused_tree {
+        Some(h) => ObjectHash::from_hex(h.clone()),
+        None => orig_tree,
+    };
+    let publication = if progress.detached {
+        RefPublication::Detached {
+            hash: final_hash.as_str(),
+        }
     } else {
+        RefPublication::Branch {
+            name: branch,
+            hash: final_hash.as_str(),
+        }
+    };
+    if progress.had_conflict {
+        // After resolving conflicts, transition from the resolved/paused tree so H2 never
+        // rejects resolved staged files against `orig_head`!
         let old_tracked = current_tracked_paths(repo_root, store)?;
         force_install_tree(repo_root, store, &old_tracked, &final_tree)?;
         if progress.detached {
@@ -516,6 +602,8 @@ fn run_rebase_loop(
         } else {
             write_ref(repo_root, &format!("heads/{branch}"), final_hash.as_str())?;
         }
+    } else {
+        transition_tree(repo_root, store, &source_tree, &final_tree, publication)?;
     }
 
     if progress.detached {
@@ -622,11 +710,11 @@ fn rebase_abort(repo_root: &Path) -> Result<RebaseResponse, LitError> {
         .map_err(|e| format!("Failed to read rebase state: {}", e))?
         .trim()
         .to_string();
-    let detached = branch == "HEAD"
-        || fs::read_to_string(rebase_dir.join("progress.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<RebaseProgress>(&s).ok())
-            .is_some_and(|p| p.detached);
+    let progress_opt = fs::read_to_string(rebase_dir.join("progress.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<RebaseProgress>(&s).ok());
+    let detached = branch == "HEAD" || progress_opt.as_ref().is_some_and(|p| p.detached);
+    let had_conflict = progress_opt.as_ref().is_some_and(|p| p.had_conflict);
 
     // Verify HEAD still belongs to this rebase before touching worktree or refs.
     verify_rebase_head(repo_root, &branch, &orig_head, detached)?;
@@ -636,8 +724,26 @@ fn rebase_abort(repo_root: &Path) -> Result<RebaseResponse, LitError> {
         Object::Commit(c) => c.tree,
         _ => return Err("Original HEAD is not a commit".into()),
     };
-    let old_tracked = current_tracked_paths(repo_root, &store)?;
-    force_install_tree(repo_root, &store, &old_tracked, &orig_tree)?;
+    if had_conflict {
+        let old_tracked = current_tracked_paths(repo_root, &store)?;
+        force_install_tree(repo_root, &store, &old_tracked, &orig_tree)?;
+    } else {
+        // C1: Non-conflicted/interactive abort never wipes unrelated dirty edits or staged additions.
+        let source_tree = progress_opt
+            .as_ref()
+            .and_then(|p| p.paused_tree.as_deref())
+            .map(|h| ObjectHash::from_hex(h.to_string()))
+            .unwrap_or_else(|| orig_tree.clone());
+        if source_tree != orig_tree {
+            transition_tree(
+                repo_root,
+                &store,
+                &source_tree,
+                &orig_tree,
+                RefPublication::None,
+            )?;
+        }
+    }
 
     if detached {
         set_head_detached(repo_root, &orig_head)?;

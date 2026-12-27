@@ -58,6 +58,12 @@ pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, 
         }
     }
 
+    if mode == "hard" {
+        // Reconcile working tree & index BEFORE moving HEAD/branch so a directory collision
+        // never leaves HEAD advanced with the old index.
+        force_install_tree(&repo_root, &store, &old_tracked, &commit.tree)?;
+    }
+
     // Move HEAD (and active branch ref if attached).
     match active_branch {
         Some(branch) => write_ref(&repo_root, &format!("heads/{branch}"), commit_hash.as_str())?,
@@ -66,8 +72,6 @@ pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, 
 
     if mode == "mixed" {
         reset_index_to_tree(&repo_root, &store, &commit.tree)?;
-    } else if mode == "hard" {
-        force_install_tree(&repo_root, &store, &old_tracked, &commit.tree)?;
     }
 
     super::reflog::record_head_move(

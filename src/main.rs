@@ -361,7 +361,7 @@ enum Commands {
         abort: bool,
 
         /// Continue a paused rebase
-        #[arg(long, name = "continue")]
+        #[arg(long = "continue")]
         cont: bool,
     },
 

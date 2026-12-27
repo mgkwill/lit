@@ -271,7 +271,7 @@ fn collect_merge_entries(
     for entry in &tree.entries {
         let path = format!("{prefix}{}", entry.name);
         match entry.object_type.as_str() {
-            "blob" => {
+            "blob" | "gitlink" => {
                 if entries.insert(path.clone(), entry.clone()).is_some() {
                     return Err(format!("Duplicate merge path {path}"));
                 }

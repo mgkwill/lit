@@ -76,7 +76,7 @@ pub(super) fn execute_locked(
         ),
     };
     for parent in &parents {
-        match store.read(parent)? {
+        match store.read_verified(parent)? {
             Object::Commit(_) => {}
             _ => return Err(format!("HEAD parent '{}' is not a commit object", parent).into()),
         }

@@ -165,9 +165,13 @@ fn restore_commit_files(repo_root: &Path, commit_hash: &ObjectHash) -> Result<()
 
     let mut index = Index::new();
     let staging = tempfile::tempdir_in(repo_root.join(".lit")).map_err(|e| e.to_string())?;
-    let entries = crate::core::diff::collect_tree_entries(&tree, &store, "")?;
+    let entries = crate::core::trees::collect_tree_entries_with_gitlinks(&tree, &store, "")?;
     let mut files = Vec::with_capacity(entries.len());
     for (number, (path, entry)) in entries.into_iter().enumerate() {
+        index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
+        if entry.object_type == "gitlink" || entry.mode == "160000" {
+            continue;
+        }
         let target = safe_path(repo_root, &path)?;
         if target.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
             return Err(format!("Cannot replace checkout directory {path}").into());
@@ -177,8 +181,7 @@ fn restore_commit_files(repo_root: &Path, commit_hash: &ObjectHash) -> Result<()
         };
         let prepared = staging.path().join(number.to_string());
         super::worktree::materialize(&prepared, &entry.mode, &blob.content)?;
-        files.push((path.clone(), prepared));
-        index.add(path, entry.hash.to_string(), entry.mode);
+        files.push((path, prepared));
     }
     for (path, prepared) in files {
         let target = safe_path(repo_root, &path)?;

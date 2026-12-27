@@ -1,5 +1,5 @@
 use super::merge::get_commit_tree;
-use super::worktree::{force_install_tree, remove_empty_parents, safe_path};
+use super::worktree::{remove_empty_parents, safe_path};
 use crate::core::ignore::IgnoreMatcher;
 use crate::core::merge::{is_valid_utf8_text, merge_trees, MergeStrategy};
 use crate::core::refs::HeadState;
@@ -83,16 +83,16 @@ fn build_tree_from_working_dir(
     repo_root: &Path,
     store: &ObjectStore,
     tracked_entries: &TrackedMap,
-) -> Result<(ObjectHash, BTreeSet<String>), LitError> {
+) -> Result<(ObjectHash, TrackedMap), LitError> {
     let mut entries = Vec::new();
-    let mut paths = BTreeSet::new();
+    let mut captured = TrackedMap::new();
     let mut handled = BTreeSet::new();
 
     // 1. Always capture every tracked path even if ignored or hidden.
     for (rel_path, (hash, mode)) in tracked_entries {
         handled.insert(rel_path.clone());
         if mode == "160000" {
-            paths.insert(rel_path.clone());
+            captured.insert(rel_path.clone(), (hash.clone(), mode.clone()));
             entries.push((rel_path.clone(), hash.clone(), mode.clone()));
             continue;
         }
@@ -108,7 +108,10 @@ fn build_tree_from_working_dir(
                         .as_bytes()
                         .to_vec();
                     let blob_hash = store.write(&Object::Blob(Blob::new(bytes)))?;
-                    paths.insert(rel_path.clone());
+                    captured.insert(
+                        rel_path.clone(),
+                        (blob_hash.to_string(), "120000".to_string()),
+                    );
                     entries.push((
                         rel_path.clone(),
                         blob_hash.to_string(),
@@ -121,7 +124,7 @@ fn build_tree_from_working_dir(
                 let bytes = fs::read(&full)
                     .map_err(|e| format!("Failed to read {}: {e}", full.display()))?;
                 let blob_hash = store.write(&Object::Blob(Blob::new(bytes)))?;
-                paths.insert(rel_path.clone());
+                captured.insert(rel_path.clone(), (blob_hash.to_string(), file_mode.clone()));
                 entries.push((rel_path.clone(), blob_hash.to_string(), file_mode));
             }
             Ok(_) => {}
@@ -196,12 +199,157 @@ fn build_tree_from_working_dir(
         };
 
         let blob_hash = store.write(&Object::Blob(Blob::new(bytes)))?;
-        paths.insert(rel_path.clone());
+        captured.insert(rel_path.clone(), (blob_hash.to_string(), mode.clone()));
         entries.push((rel_path, blob_hash.to_string(), mode));
     }
 
     let tree_hash = build_tree_from_index(store, entries)?;
-    Ok((tree_hash, paths))
+    Ok((tree_hash, captured))
+}
+
+/// Restore working tree and index to `head_tree_hash`, verifying each displaced live file
+/// still matches the bytes/mode captured in `captured_worktree`. Rolls back if a concurrent
+/// editor save modified any file during stash capture.
+fn restore_head_verified(
+    repo_root: &Path,
+    store: &ObjectStore,
+    old_tracked: &BTreeSet<String>,
+    captured_worktree: &TrackedMap,
+    head_tree_hash: &ObjectHash,
+) -> Result<(), LitError> {
+    let Object::Tree(head_tree) = store.read(head_tree_hash)? else {
+        return Err("HEAD target is not a tree".into());
+    };
+    let next: BTreeMap<String, TreeEntry> =
+        collect_tree_entries_with_gitlinks(&head_tree, store, "")?
+            .into_iter()
+            .collect();
+
+    let metadata = repo_root.join(".lit");
+    let staging = tempfile::tempdir_in(&metadata).map_err(|e| e.to_string())?;
+    let mut new_index = Index::new();
+    for (path, entry) in &next {
+        new_index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
+    }
+
+    let all_paths: BTreeSet<&String> = old_tracked.iter().chain(next.keys()).collect();
+    let mut ops = Vec::new();
+    for (number, path) in all_paths.into_iter().enumerate() {
+        let cap = captured_worktree.get(path);
+        let head_e = next.get(path);
+        let is_gitlink = cap.is_some_and(|(_, m)| m == "160000")
+            || head_e.is_some_and(|e| e.object_type == "gitlink" || e.mode == "160000");
+        if is_gitlink {
+            continue;
+        }
+        if let (Some((ch, cm)), Some(he)) = (cap, head_e) {
+            if ch.as_str() == he.hash.as_str() && cm == &he.mode {
+                continue;
+            }
+        }
+        let target = safe_path(repo_root, path)?;
+        let incoming = if let Some(he) = head_e {
+            if target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return Err(format!("Cannot replace directory '{path}' with tracked file").into());
+            }
+            let Object::Blob(blob) = store.read(&he.hash)? else {
+                return Err(format!("Expected a blob for {path}").into());
+            };
+            let prepared = staging.path().join(format!("new-{number}"));
+            super::worktree::materialize(&prepared, &he.mode, &blob.content)?;
+            Some(prepared)
+        } else {
+            None
+        };
+        let backup = cap.map(|(h, m)| {
+            (
+                staging.path().join(format!("old-{number}")),
+                h.clone(),
+                m.clone(),
+            )
+        });
+        if backup.is_none() && target.symlink_metadata().is_ok() {
+            return Err(
+                format!("Path '{path}' appeared concurrently during stash push; aborting").into(),
+            );
+        }
+        ops.push((path.clone(), target, incoming, backup));
+    }
+
+    let index_path = metadata.join("index");
+    let old_index_bytes = fs::read(&index_path).ok();
+    let encoded_index = new_index.encode(repo_root, None)?;
+
+    let mut applied: Vec<(&std::path::PathBuf, Option<&std::path::PathBuf>, bool)> = Vec::new();
+    let mut created_dirs = Vec::new();
+    let mut removed_parents = Vec::new();
+    let result = (|| {
+        for (rel_path, target, incoming, backup) in &ops {
+            if let Some(parent) = target.parent() {
+                let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
+                for dir in missing.into_iter().rev() {
+                    fs::create_dir(dir).map_err(|e| e.to_string())?;
+                    created_dirs.push(dir.to_owned());
+                }
+            }
+            if let Some((bpath, exp_hash, exp_mode)) = backup {
+                fs::rename(target, bpath).map_err(|e| e.to_string())?;
+                applied.push((target, Some(bpath), false));
+                let displaced = super::worktree::working_bytes(bpath, exp_mode).map_err(|_| {
+                    format!("Path '{rel_path}' changed concurrently during stash push; aborting")
+                })?;
+                if Object::Blob(Blob::new(displaced)).hash().as_str() != exp_hash.as_str() {
+                    return Err(format!(
+                        "Path '{rel_path}' changed concurrently during stash push; aborting"
+                    )
+                    .into());
+                }
+                if incoming.is_none() {
+                    removed_parents.push(target.clone());
+                }
+            } else {
+                applied.push((target, None, false));
+            }
+            if let Some(incoming) = incoming {
+                fs::hard_link(incoming, target).map_err(|e| e.to_string())?;
+                applied.last_mut().expect("recorded stash restore").2 = true;
+            }
+        }
+        super::worktree::replace(&index_path, &encoded_index)?;
+        Ok::<_, LitError>(())
+    })();
+
+    if let Err(err) = result {
+        let mut restored = match &old_index_bytes {
+            Some(bytes) => super::worktree::replace(&index_path, bytes).is_ok(),
+            None => true,
+        };
+        for (target, backup, installed) in applied.into_iter().rev() {
+            if installed {
+                restored &= fs::remove_file(target).is_ok();
+            }
+            if let Some(backup) = backup {
+                restored &= fs::rename(backup, target).is_ok();
+            }
+        }
+        for dir in created_dirs.into_iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        if !restored {
+            let recovery = staging.keep();
+            return Err(format!(
+                "{err}; stash restore backups retained at {}",
+                recovery.display()
+            )
+            .into());
+        }
+        return Err(err);
+    }
+
+    for removed in removed_parents {
+        remove_empty_parents(repo_root, &removed);
+    }
+    Ok(())
 }
 
 fn build_tree_from_index_file(
@@ -254,11 +402,11 @@ fn stash_push(repo_root: &Path, message: Option<String>) -> Result<StashResponse
         }
     }
 
-    let (worktree_tree_hash, worktree_paths) =
+    let (worktree_tree_hash, worktree_map) =
         build_tree_from_working_dir(repo_root, &store, &tracked_entries)?;
 
     let mut old_tracked: BTreeSet<String> = tracked_entries.into_keys().collect();
-    old_tracked.extend(worktree_paths);
+    old_tracked.extend(worktree_map.keys().cloned());
 
     let msg = message
         .unwrap_or_else(|| format!("WIP on {}", branch.as_deref().unwrap_or("detached HEAD")));
@@ -272,12 +420,19 @@ fn stash_push(repo_root: &Path, message: Option<String>) -> Result<StashResponse
         timestamp: chrono::Utc::now().timestamp(),
     };
 
+    // Restore working tree and index to HEAD while verifying each displaced file still
+    // matches the exact snapshot captured into `worktree_tree` (preventing concurrent-save loss).
+    restore_head_verified(
+        repo_root,
+        &store,
+        &old_tracked,
+        &worktree_map,
+        &head_tree_hash,
+    )?;
+
     let mut stash_list = StashList::load(repo_root)?;
     stash_list.entries.push(entry);
     stash_list.save(repo_root)?;
-
-    // Restore working tree and index to HEAD state (removing newly added files).
-    force_install_tree(repo_root, &store, &old_tracked, &head_tree_hash)?;
 
     let index = stash_list.entries.len() - 1;
     Ok(StashResponse::Push {
@@ -398,6 +553,10 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
         collect_tree_entries_with_gitlinks(&index_tree, &store, "")?
             .into_iter()
             .collect();
+
+    if !base_map.is_empty() && !repo_root.join(".lit").join("index").exists() {
+        return Err("Staging index (.lit/index) is missing; refusing to apply stash".into());
+    }
 
     let mut new_index = Index::load(repo_root)?;
     let all_paths: BTreeSet<String> = base_map
@@ -527,7 +686,8 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
                     .symlink_metadata()
                     .is_ok()
                     .then(|| staging.path().join(format!("old-{number}")));
-                staged_ops.push((target, Some(prepared), backup));
+                let cur_expected = read_disk_state(&target)?;
+                staged_ops.push((path, target, Some(prepared), backup, cur_expected));
             }
             DiskWrite::Remove { path } => {
                 let target = safe_path(repo_root, &path)?;
@@ -536,7 +696,8 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
                     .is_ok()
                     .then(|| staging.path().join(format!("old-{number}")));
                 if backup.is_some() {
-                    staged_ops.push((target, None, backup));
+                    let cur_expected = read_disk_state(&target)?;
+                    staged_ops.push((path, target, None, backup, cur_expected));
                 }
             }
         }
@@ -546,11 +707,11 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
     let old_index_bytes = fs::read(&index_path).ok();
     let encoded_index = new_index.encode(repo_root, None)?;
 
-    let mut applied = Vec::new();
+    let mut applied: Vec<(&std::path::PathBuf, Option<&std::path::PathBuf>, bool)> = Vec::new();
     let mut created_dirs = Vec::new();
     let mut removed_parents = Vec::new();
     let result = (|| {
-        for (target, incoming, backup) in &staged_ops {
+        for (rel_path, target, incoming, backup, cur_expected) in &staged_ops {
             if let Some(parent) = target.parent() {
                 let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
                 for dir in missing.into_iter().rev() {
@@ -558,13 +719,22 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
                     created_dirs.push(dir.to_owned());
                 }
             }
-            if let Some(backup) = backup {
-                fs::rename(target, backup).map_err(|e| e.to_string())?;
+            if let Some(bpath) = backup {
+                fs::rename(target, bpath).map_err(|e| e.to_string())?;
+                applied.push((target, Some(bpath), false));
+                let displaced = read_disk_state(bpath)?;
+                if displaced != *cur_expected {
+                    return Err(format!(
+                        "Path '{rel_path}' changed concurrently during stash apply; rolling back (stash kept)"
+                    )
+                    .into());
+                }
                 if incoming.is_none() {
                     removed_parents.push(target.clone());
                 }
+            } else {
+                applied.push((target, None, false));
             }
-            applied.push((target, backup, false));
             if let Some(incoming) = incoming {
                 fs::hard_link(incoming, target).map_err(|e| e.to_string())?;
                 applied.last_mut().expect("recorded stash write").2 = true;
@@ -575,19 +745,28 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
     })();
 
     if let Err(err) = result {
-        if let Some(bytes) = old_index_bytes {
-            let _ = super::worktree::replace(&index_path, &bytes);
-        }
+        let mut restored = match &old_index_bytes {
+            Some(bytes) => super::worktree::replace(&index_path, bytes).is_ok(),
+            None => true,
+        };
         for (target, backup, installed) in applied.into_iter().rev() {
             if installed {
-                let _ = fs::remove_file(target);
+                restored &= fs::remove_file(target).is_ok();
             }
             if let Some(backup) = backup {
-                let _ = fs::rename(backup, target);
+                restored &= fs::rename(backup, target).is_ok();
             }
         }
         for dir in created_dirs.into_iter().rev() {
             let _ = fs::remove_dir(dir);
+        }
+        if !restored {
+            let recovery = staging.keep();
+            return Err(format!(
+                "{err}; stash worktree backups retained at {}",
+                recovery.display()
+            )
+            .into());
         }
         return Err(err);
     }
@@ -695,7 +874,8 @@ fn try_three_way_stash_file(
     let Object::Tree(merged_tree) = store.read(&merged_tree_hash)? else {
         return Ok(None);
     };
-    let Some(merged_entry) = merged_tree.entries.iter().find(|e| e.name == path) else {
+    let merged_entries = collect_tree_entries_with_gitlinks(&merged_tree, store, "")?;
+    let Some((_, merged_entry)) = merged_entries.into_iter().find(|(p, _)| p == path) else {
         return Ok(None);
     };
     let Object::Blob(blob) = store.read(&merged_entry.hash)? else {

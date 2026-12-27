@@ -30,6 +30,11 @@ pub fn execute(command: Option<crate::BisectCommands>) -> Result<BisectResponse,
     } else {
         Some(super::transaction::lock_writes(&repo_root)?)
     };
+    if command.is_some() {
+        super::merge::require_inactive(&repo_root)?;
+        super::rebase::require_inactive(&repo_root)?;
+        super::transaction::require_inactive(&repo_root, "bisecting")?;
+    }
 
     match command {
         Some(crate::BisectCommands::Start) => bisect_start(&repo_root),

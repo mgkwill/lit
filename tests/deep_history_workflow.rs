@@ -537,19 +537,88 @@ fn astra_recovery_and_safety_regressions() {
         );
     }
 
-    // 7. H8: active transaction rejects branch rename and detached commit.
+    // 7. H8: active transaction rejects branch rename, detached commit, detached revert, and bisect.
     {
         let h = Harness::new();
         h.write("x.txt", "x\n");
         h.ok(&["add", "x.txt"]);
-        h.ok(&["commit", "-m", "first"]);
+        let c1 = h.ok(&["commit", "-m", "first"])["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
         h.ok(&["tx", "begin"]);
         let rename_err = h.err(&["branch", "-m", "main", "other"]);
         assert!(
             rename_err.contains("transaction"),
             "unexpected rename error: {rename_err}"
         );
+        let bisect_err = h.err(&["bisect", "start"]);
+        assert!(
+            bisect_err.contains("transaction"),
+            "unexpected bisect error: {bisect_err}"
+        );
+        h.ok(&["tx", "rollback"]);
+
+        // Detached commit inside a transaction must be rejected.
+        h.ok(&["checkout", &c1]);
+        h.ok(&["tx", "begin"]);
+        h.write("d.txt", "detached\n");
+        h.ok(&["add", "d.txt"]);
+        let det_err = h.err(&["commit", "-m", "detached in tx"]);
+        assert!(
+            det_err.contains("transaction"),
+            "unexpected detached commit error: {det_err}"
+        );
         h.ok(&["tx", "rollback"]);
         h.assert_verified("H8 transaction rollback safety");
+    }
+
+    // 8. Empty-tree commit after explicitly deleting the last tracked file.
+    {
+        let h = Harness::new();
+        h.write("solo.txt", "only file\n");
+        h.ok(&["add", "solo.txt"]);
+        h.ok(&["commit", "-m", "add solo"]);
+        fs::remove_file(h.repo.join("solo.txt")).unwrap();
+        h.ok(&["add", "solo.txt"]);
+        let empty_c = h.ok(&["commit", "-m", "delete last file"]);
+        assert!(empty_c["hash"].as_str().is_some());
+        h.assert_verified("empty-tree commit");
+    }
+
+    // 9. H1/H2/M3: rebase --continue after conflict resolution, behind-base fast-forward,
+    //    and rejected rebase cleans up checkpoint.
+    {
+        let h = Harness::new();
+        h.write("f.txt", "base\n");
+        h.ok(&["add", "f.txt"]);
+        h.ok(&["commit", "-m", "base"]);
+        h.ok(&["branch", "topic"]);
+        h.ok(&["checkout", "topic"]);
+        h.write("f.txt", "topic\n");
+        h.ok(&["add", "f.txt"]);
+        h.ok(&["commit", "-m", "topic edit"]);
+        h.ok(&["checkout", "main"]);
+        h.write("f.txt", "main\n");
+        h.ok(&["add", "f.txt"]);
+        h.ok(&["commit", "-m", "main edit"]);
+
+        h.ok(&["checkout", "topic"]);
+        let c_err = h.err(&["rebase", "main"]);
+        assert!(c_err.contains("CONFLICT"), "expected conflict: {c_err}");
+        h.write("f.txt", "resolved\n");
+        h.ok(&["rebase", "--continue"]);
+        assert_eq!(h.read("f.txt"), "resolved\n");
+        h.assert_verified("H2 rebase conflict continue");
+
+        // Behind-base fast-forward.
+        h.ok(&["checkout", "main"]);
+        let ff = h.ok(&["rebase", "topic"]);
+        assert!(
+            ff["message"].as_str().unwrap().contains("Fast-forward"),
+            "expected fast-forward, got: {ff}"
+        );
+        assert_eq!(h.read("f.txt"), "resolved\n");
+        h.assert_verified("M3 rebase fast-forward");
     }
 }

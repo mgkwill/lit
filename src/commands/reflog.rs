@@ -35,10 +35,19 @@ fn encode_ref_filename(ref_name: &str) -> String {
             out.push_str(&format!("{byte:02X}"));
         }
     }
-    if out.is_empty() || out == "." || out == ".." {
+    let normalized = if out.is_empty() || out == "." || out == ".." {
         out.replace('.', "%2E")
     } else {
         out
+    };
+    // Keep filenames safely below common 255-byte filesystem limits even for
+    // valid ref names containing many percent-encoded characters (e.g. 90 underscores).
+    if normalized.len() > 200 {
+        let digest = blake3::hash(ref_name.as_bytes()).to_hex();
+        let prefix: String = normalized.bytes().take(32).map(|b| b as char).collect();
+        format!("h-{prefix}-{digest}")
+    } else {
+        normalized
     }
 }
 

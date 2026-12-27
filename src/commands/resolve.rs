@@ -472,6 +472,12 @@ fn finalize_merge(
     let result = match state.result {
         Some(hash) => hash,
         None => {
+            if !root.join(".lit").join("index").exists() {
+                return Err(
+                    "Staging index (.lit/index) is missing; refusing to finalize an empty merge"
+                        .into(),
+                );
+            }
             let index = Index::load(root)?;
             let tree = build_tree_from_index(
                 store,
@@ -505,16 +511,31 @@ fn finalize_merge(
             "merge",
             &message,
         )?;
-    } else if super::reflog::latest_new_hash(root, "HEAD")?.as_deref() != Some(result.as_str()) {
+    } else {
         // Retry path: HEAD was published before a previous attempt failed/crashed prior to reflog.
-        super::reflog::record_head_move(
-            root,
-            active_branch.as_deref(),
-            old_head.as_str(),
-            result.as_str(),
-            "merge",
-            &message,
-        )?;
+        // Record each ref independently so retries never duplicate an already-written branch entry.
+        if let Some(branch) = active_branch.as_deref() {
+            if super::reflog::latest_new_hash(root, branch)?.as_deref() != Some(result.as_str()) {
+                super::reflog::append_reflog(
+                    root,
+                    branch,
+                    old_head.as_str(),
+                    result.as_str(),
+                    "merge",
+                    &message,
+                )?;
+            }
+        }
+        if super::reflog::latest_new_hash(root, "HEAD")?.as_deref() != Some(result.as_str()) {
+            super::reflog::append_reflog(
+                root,
+                "HEAD",
+                old_head.as_str(),
+                result.as_str(),
+                "merge",
+                &message,
+            )?;
+        }
     }
     retire_state(root, "lit resolve --continue")?;
     Ok(ResolveResponse {

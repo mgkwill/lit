@@ -153,7 +153,7 @@ pub(super) fn switch_commit(
         } else {
             None
         };
-        let backup = old_entry.map(|_| staging.path().join(format!("old-{number}")));
+        let backup = old_entry.map(|e| (staging.path().join(format!("old-{number}")), e.clone()));
         changes.push((target, incoming, backup));
     }
 
@@ -169,7 +169,7 @@ pub(super) fn switch_commit(
     };
     let head_bytes = crate::core::refs::encode_ref_file(root, &head_path, &head_text)?;
 
-    let mut applied = Vec::new();
+    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, bool)> = Vec::new();
     let mut created_dirs = Vec::new();
     let mut removed_parents = Vec::new();
     let result = (|| {
@@ -180,13 +180,30 @@ pub(super) fn switch_commit(
                 fs::create_dir(dir).map_err(io_error)?;
                 created_dirs.push(dir.to_owned());
             }
-            if let Some(backup) = backup {
-                fs::rename(target, backup).map_err(io_error)?;
+            let backup_path = backup.as_ref().map(|(p, _)| p);
+            if let Some((bpath, expected)) = backup {
+                fs::rename(target, bpath).map_err(io_error)?;
+                applied.push((target, Some(bpath), false));
+                // Verify the displaced file still matches preflight to catch concurrent editor saves.
+                let displaced = working_bytes(bpath, &expected.mode).map_err(|_| {
+                    format!(
+                        "Path '{}' changed concurrently during update; rolling back",
+                        target.display()
+                    )
+                })?;
+                if Object::Blob(Blob::new(displaced)).hash() != expected.hash {
+                    return Err(format!(
+                        "Path '{}' changed concurrently during update; rolling back",
+                        target.display()
+                    )
+                    .into());
+                }
                 if incoming.is_none() {
                     removed_parents.push(target.clone());
                 }
+            } else {
+                applied.push((target, backup_path, false));
             }
-            applied.push((target, backup, false));
             if let Some(incoming) = incoming {
                 fs::hard_link(incoming, target).map_err(io_error)?;
                 applied.last_mut().expect("recorded worktree update").2 = true;
@@ -386,7 +403,7 @@ pub(super) fn transition_tree(
         };
         let backup = old_entry
             .filter(|_| !is_old_gitlink)
-            .map(|_| staging.path().join(format!("old-{number}")));
+            .map(|e| (staging.path().join(format!("old-{number}")), e.clone()));
         changes.push((target, incoming, backup));
     }
 
@@ -416,7 +433,7 @@ pub(super) fn transition_tree(
         RefPublication::None => None,
     };
 
-    let mut applied = Vec::new();
+    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, bool)> = Vec::new();
     let mut created_dirs = Vec::new();
     let mut removed_parents = Vec::new();
     let result = (|| {
@@ -427,13 +444,30 @@ pub(super) fn transition_tree(
                 fs::create_dir(dir).map_err(io_error)?;
                 created_dirs.push(dir.to_owned());
             }
-            if let Some(backup) = backup {
-                fs::rename(target, backup).map_err(io_error)?;
+            let backup_path = backup.as_ref().map(|(p, _)| p);
+            if let Some((bpath, expected)) = backup {
+                fs::rename(target, bpath).map_err(io_error)?;
+                applied.push((target, Some(bpath), false));
+                // Verify the displaced file still matches preflight to catch concurrent editor saves.
+                let displaced = working_bytes(bpath, &expected.mode).map_err(|_| {
+                    format!(
+                        "Path '{}' changed concurrently during update; rolling back",
+                        target.display()
+                    )
+                })?;
+                if Object::Blob(Blob::new(displaced)).hash() != expected.hash {
+                    return Err(format!(
+                        "Path '{}' changed concurrently during update; rolling back",
+                        target.display()
+                    )
+                    .into());
+                }
                 if incoming.is_none() {
                     removed_parents.push(target.clone());
                 }
+            } else {
+                applied.push((target, backup_path, false));
             }
-            applied.push((target, backup, false));
             if let Some(incoming) = incoming {
                 fs::hard_link(incoming, target).map_err(io_error)?;
                 applied.last_mut().expect("recorded worktree update").2 = true;

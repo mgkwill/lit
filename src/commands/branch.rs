@@ -29,6 +29,7 @@ pub fn execute_with_options(
 
     if rename {
         super::transaction::require_inactive(&repo_root, "renaming a branch")?;
+        super::rebase::require_inactive(&repo_root)?;
         let (old_branch, target_branch) = match (name, new_name) {
             (Some(old_b), Some(new_b)) => (old_b, new_b),
             (Some(new_b), None) => (get_current_branch(&repo_root)?, new_b),

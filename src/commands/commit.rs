@@ -91,9 +91,9 @@ pub(super) fn execute_locked(
         ),
     };
 
-    // Verify parent commit actually exists and is a commit object before writing anything.
+    // Verify parent commit exists, matches its content hash, and is a commit object.
     for parent in &parents {
-        match store.read(parent)? {
+        match store.read_verified(parent)? {
             Object::Commit(_) => {}
             _ => return Err(format!("HEAD parent '{}' is not a commit object", parent).into()),
         }
