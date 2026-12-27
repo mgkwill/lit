@@ -279,6 +279,18 @@ fn rebase_interactive(repo_root: &Path, base: &str) -> Result<RebaseResponse, Li
         }
     };
 
+    // H8: If HEAD is already an ancestor of `base` (even when `onto != base`),
+    // there are no unique commits on this branch to replay.
+    if is_ancestor(&store, &head_hash, &base_hash)? {
+        return Ok(RebaseResponse {
+            rebased_commits: 0,
+            onto: base_hash.short(),
+            branch: current_branch,
+            message: "Nothing to rebase".to_string(),
+            todo: None,
+        });
+    }
+
     let fork_point = find_merge_base(&store, &head_hash, &base_hash)?;
     let commits = collect_commits_since(&store, &head_hash, fork_point.as_ref())?;
 
@@ -370,6 +382,9 @@ fn rebase_continue(repo_root: &Path) -> Result<RebaseResponse, LitError> {
 
     // Guard against intervening branch switches or commits made after pausing.
     verify_rebase_head(repo_root, &branch, &orig_head, progress.detached)?;
+    if progress.detached {
+        super::transaction::require_inactive(repo_root, "continuing rebase on a detached HEAD")?;
+    }
     super::reflog::validate_head_reflog(
         repo_root,
         if progress.detached {
@@ -387,6 +402,22 @@ fn rebase_continue(repo_root: &Path) -> Result<RebaseResponse, LitError> {
             );
         }
         let mut index = Index::load(repo_root)?;
+        // H1: Build the resolved commit tree from `paused_tree` updated ONLY with
+        // `progress.conflict_files`, so unrelated staged changes are never swept into it!
+        let base_paused_tree_hash = match &progress.paused_tree {
+            Some(h) => ObjectHash::from_hex(h.clone()),
+            None => match store.read(&ObjectHash::from_hex(orig_head.clone()))? {
+                Object::Commit(c) => c.tree,
+                _ => return Err("Original HEAD is not a commit".into()),
+            },
+        };
+        let base_paused_tree = read_tree(&store, &base_paused_tree_hash)?;
+        let mut resolved_entries: std::collections::BTreeMap<String, (String, String)> =
+            crate::core::trees::collect_tree_entries_with_gitlinks(&base_paused_tree, &store, "")?
+                .into_iter()
+                .map(|(p, e)| (p, (e.hash.to_string(), e.mode)))
+                .collect();
+
         for path in &progress.conflict_files {
             let full = safe_path(repo_root, path)?;
             let meta = full
@@ -404,17 +435,15 @@ fn rebase_continue(repo_root: &Path) -> Result<RebaseResponse, LitError> {
                 }
                 let blob_hash = store.write(&Object::Blob(Blob::new(bytes)))?;
                 let mode = super::status::regular_file_mode(&meta).to_string();
-                index.add(path.clone(), blob_hash.to_string(), mode);
+                index.add(path.clone(), blob_hash.to_string(), mode.clone());
+                resolved_entries.insert(path.clone(), (blob_hash.to_string(), mode));
             }
         }
         index.save(repo_root)?;
 
         let tree_hash = build_tree_from_index(
             &store,
-            index
-                .sorted_entries()
-                .into_iter()
-                .map(|e| (e.path.clone(), e.hash.clone(), e.mode.clone())),
+            resolved_entries.into_iter().map(|(p, (h, m))| (p, h, m)),
         )?;
 
         let action = progress
@@ -428,21 +457,12 @@ fn rebase_continue(repo_root: &Path) -> Result<RebaseResponse, LitError> {
             &store,
             &mut progress,
             &action,
-            tree_hash,
+            tree_hash.clone(),
             author,
             commit_msg,
         )?;
         progress.conflict_files.clear();
-        progress.paused_tree = Some(
-            build_tree_from_index(
-                &store,
-                index
-                    .sorted_entries()
-                    .into_iter()
-                    .map(|e| (e.path.clone(), e.hash.clone(), e.mode.clone())),
-            )?
-            .to_string(),
-        );
+        progress.paused_tree = Some(tree_hash.to_string());
         progress.next_index += 1;
         save_rebase_state(repo_root, &branch, &orig_head, &onto_hash, &todo, &progress)?;
     }
@@ -726,6 +746,9 @@ fn rebase_abort(repo_root: &Path) -> Result<RebaseResponse, LitError> {
 
     // Verify HEAD still belongs to this rebase before touching worktree or refs.
     verify_rebase_head(repo_root, &branch, &orig_head, detached)?;
+    if detached {
+        super::transaction::require_inactive(repo_root, "aborting rebase on a detached HEAD")?;
+    }
 
     let orig_obj = ObjectHash::from_hex(orig_head.clone());
     let orig_tree = match store.read(&orig_obj)? {

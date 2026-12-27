@@ -280,7 +280,11 @@ fn restore_head_verified(
     let old_index_bytes = fs::read(&index_path).ok();
     let encoded_index = new_index.encode(repo_root, None)?;
 
-    let mut applied: Vec<(&std::path::PathBuf, Option<&std::path::PathBuf>, bool)> = Vec::new();
+    let mut applied: Vec<(
+        &std::path::PathBuf,
+        Option<&std::path::PathBuf>,
+        Option<&std::path::PathBuf>,
+    )> = Vec::new();
     let mut created_dirs = Vec::new();
     let mut removed_parents = Vec::new();
     let result = (|| {
@@ -294,7 +298,7 @@ fn restore_head_verified(
             }
             if let Some((bpath, exp_hash, exp_mode)) = backup {
                 fs::rename(target, bpath).map_err(|e| e.to_string())?;
-                applied.push((target, Some(bpath), false));
+                applied.push((target, Some(bpath), None));
                 let displaced = super::worktree::working_bytes(bpath, exp_mode).map_err(|_| {
                     format!("Path '{rel_path}' changed concurrently during stash push; aborting")
                 })?;
@@ -308,11 +312,11 @@ fn restore_head_verified(
                     removed_parents.push(target.clone());
                 }
             } else {
-                applied.push((target, None, false));
+                applied.push((target, None, None));
             }
             if let Some(incoming) = incoming {
                 fs::hard_link(incoming, target).map_err(|e| e.to_string())?;
-                applied.last_mut().expect("recorded stash restore").2 = true;
+                applied.last_mut().expect("recorded stash restore").2 = Some(incoming);
             }
         }
         super::worktree::replace(&index_path, &encoded_index)?;
@@ -324,9 +328,9 @@ fn restore_head_verified(
             Some(bytes) => super::worktree::replace(&index_path, bytes).is_ok(),
             None => true,
         };
-        for (target, backup, installed) in applied.into_iter().rev() {
-            if installed {
-                restored &= fs::remove_file(target).is_ok();
+        for (target, backup, installed_from) in applied.into_iter().rev() {
+            if let Some(src) = installed_from {
+                restored &= super::worktree::remove_if_installed(target, src);
             }
             if let Some(backup) = backup {
                 // H5: Never overwrite a target recreated concurrently after displacement.
@@ -731,7 +735,11 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
     let old_index_bytes = fs::read(&index_path).ok();
     let encoded_index = new_index.encode(repo_root, None)?;
 
-    let mut applied: Vec<(&std::path::PathBuf, Option<&std::path::PathBuf>, bool)> = Vec::new();
+    let mut applied: Vec<(
+        &std::path::PathBuf,
+        Option<&std::path::PathBuf>,
+        Option<&std::path::PathBuf>,
+    )> = Vec::new();
     let mut created_dirs = Vec::new();
     let mut removed_parents = Vec::new();
     let result = (|| {
@@ -745,7 +753,7 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
             }
             if let Some(bpath) = backup {
                 fs::rename(target, bpath).map_err(|e| e.to_string())?;
-                applied.push((target, Some(bpath), false));
+                applied.push((target, Some(bpath), None));
                 let displaced = read_disk_state(bpath)?;
                 if displaced != *cur_expected {
                     return Err(format!(
@@ -757,11 +765,11 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
                     removed_parents.push(target.clone());
                 }
             } else {
-                applied.push((target, None, false));
+                applied.push((target, None, None));
             }
             if let Some(incoming) = incoming {
                 fs::hard_link(incoming, target).map_err(|e| e.to_string())?;
-                applied.last_mut().expect("recorded stash write").2 = true;
+                applied.last_mut().expect("recorded stash write").2 = Some(incoming);
             }
         }
         super::worktree::replace(&index_path, &encoded_index)?;
@@ -773,9 +781,9 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
             Some(bytes) => super::worktree::replace(&index_path, bytes).is_ok(),
             None => true,
         };
-        for (target, backup, installed) in applied.into_iter().rev() {
-            if installed {
-                restored &= fs::remove_file(target).is_ok();
+        for (target, backup, installed_from) in applied.into_iter().rev() {
+            if let Some(src) = installed_from {
+                restored &= super::worktree::remove_if_installed(target, src);
             }
             if let Some(backup) = backup {
                 // H5: Never overwrite a target recreated concurrently after displacement.

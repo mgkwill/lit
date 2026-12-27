@@ -169,7 +169,7 @@ pub(super) fn switch_commit(
     };
     let head_bytes = crate::core::refs::encode_ref_file(root, &head_path, &head_text)?;
 
-    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, bool)> = Vec::new();
+    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, Option<&PathBuf>)> = Vec::new();
     let mut created_dirs = Vec::new();
     let mut removed_parents = Vec::new();
     let result = (|| {
@@ -183,7 +183,7 @@ pub(super) fn switch_commit(
             let backup_path = backup.as_ref().map(|(p, _)| p);
             if let Some((bpath, expected)) = backup {
                 fs::rename(target, bpath).map_err(io_error)?;
-                applied.push((target, Some(bpath), false));
+                applied.push((target, Some(bpath), None));
                 // Verify the displaced file still matches preflight to catch concurrent editor saves.
                 let displaced = working_bytes(bpath, &expected.mode).map_err(|_| {
                     format!(
@@ -202,11 +202,11 @@ pub(super) fn switch_commit(
                     removed_parents.push(target.clone());
                 }
             } else {
-                applied.push((target, backup_path, false));
+                applied.push((target, backup_path, None));
             }
             if let Some(incoming) = incoming {
                 fs::hard_link(incoming, target).map_err(io_error)?;
-                applied.last_mut().expect("recorded worktree update").2 = true;
+                applied.last_mut().expect("recorded worktree update").2 = Some(incoming);
             }
         }
         replace(&index_path, &new_index.encode(root, None)?)?;
@@ -215,9 +215,9 @@ pub(super) fn switch_commit(
     })();
     if let Err(error) = result {
         let mut restored = replace(&index_path, &old_index).is_ok();
-        for (target, backup, installed) in applied.into_iter().rev() {
-            if installed {
-                restored &= fs::remove_file(target).is_ok();
+        for (target, backup, installed_from) in applied.into_iter().rev() {
+            if let Some(src) = installed_from {
+                restored &= remove_if_installed(target, src);
             }
             if let Some(backup) = backup {
                 // H5: Never overwrite a target recreated concurrently after displacement.
@@ -438,7 +438,7 @@ pub(super) fn transition_tree(
         RefPublication::None => None,
     };
 
-    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, bool)> = Vec::new();
+    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, Option<&PathBuf>)> = Vec::new();
     let mut created_dirs = Vec::new();
     let mut removed_parents = Vec::new();
     let result = (|| {
@@ -452,7 +452,7 @@ pub(super) fn transition_tree(
             let backup_path = backup.as_ref().map(|(p, _)| p);
             if let Some((bpath, expected)) = backup {
                 fs::rename(target, bpath).map_err(io_error)?;
-                applied.push((target, Some(bpath), false));
+                applied.push((target, Some(bpath), None));
                 // Verify the displaced file still matches preflight to catch concurrent editor saves.
                 let displaced = working_bytes(bpath, &expected.mode).map_err(|_| {
                     format!(
@@ -471,11 +471,11 @@ pub(super) fn transition_tree(
                     removed_parents.push(target.clone());
                 }
             } else {
-                applied.push((target, backup_path, false));
+                applied.push((target, backup_path, None));
             }
             if let Some(incoming) = incoming {
                 fs::hard_link(incoming, target).map_err(io_error)?;
-                applied.last_mut().expect("recorded worktree update").2 = true;
+                applied.last_mut().expect("recorded worktree update").2 = Some(incoming);
             }
         }
         replace(&index_path, &encoded_index)?;
@@ -490,9 +490,9 @@ pub(super) fn transition_tree(
             Some(bytes) => replace(&index_path, bytes).is_ok(),
             None => true,
         };
-        for (target, backup, installed) in applied.into_iter().rev() {
-            if installed {
-                restored &= fs::remove_file(target).is_ok();
+        for (target, backup, installed_from) in applied.into_iter().rev() {
+            if let Some(src) = installed_from {
+                restored &= remove_if_installed(target, src);
             }
             if let Some(backup) = backup {
                 // H5: Never overwrite a target recreated concurrently after displacement.
@@ -670,7 +670,7 @@ fn install_checkout(
 
     let index_path = metadata.join("index");
     let old_index = fs::read(&index_path).map_err(io_error)?;
-    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, bool)> = Vec::new();
+    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, Option<&PathBuf>)> = Vec::new();
     let mut created_dirs = Vec::new();
     let result = (|| {
         for (target, incoming, backup) in &changes {
@@ -682,7 +682,7 @@ fn install_checkout(
             }
             if let Some((bpath, expected)) = backup {
                 fs::rename(target, bpath).map_err(io_error)?;
-                applied.push((target, Some(bpath), false));
+                applied.push((target, Some(bpath), None));
                 let displaced = working_bytes(bpath, &expected.mode).map_err(|_| {
                     format!(
                         "Path '{}' changed concurrently during update; rolling back",
@@ -697,12 +697,12 @@ fn install_checkout(
                     .into());
                 }
             } else {
-                applied.push((target, None, false));
+                applied.push((target, None, None));
             }
             if let Some(incoming) = incoming {
                 // Do not overwrite a path created since preflight.
                 fs::hard_link(incoming, target).map_err(io_error)?;
-                applied.last_mut().expect("recorded worktree update").2 = true;
+                applied.last_mut().expect("recorded worktree update").2 = Some(incoming);
             }
         }
         replace(&index_path, &new_index.encode(root, None)?)?;
@@ -716,9 +716,9 @@ fn install_checkout(
     })();
     if let Err(error) = result {
         let mut restored = replace(&index_path, &old_index).is_ok();
-        for (target, backup, installed) in applied.into_iter().rev() {
-            if installed {
-                restored &= fs::remove_file(target).is_ok();
+        for (target, backup, installed_from) in applied.into_iter().rev() {
+            if let Some(src) = installed_from {
+                restored &= remove_if_installed(target, src);
             }
             if let Some(backup) = backup {
                 // H5: Never overwrite a target recreated concurrently after displacement.
@@ -810,6 +810,24 @@ pub(super) fn materialize(path: &Path, mode: &str, bytes: &[u8]) -> Result<(), L
         fs::set_permissions(path, perms).map_err(io_error)?;
     }
     Ok(())
+}
+
+/// Remove `target` during rollback ONLY if it still references the exact inode hard-linked
+/// from `installed_from`, so a concurrent replacement at `target` is never deleted.
+pub(super) fn remove_if_installed(target: &Path, installed_from: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(t_meta), Ok(i_meta)) =
+            (target.symlink_metadata(), installed_from.symlink_metadata())
+        else {
+            return false;
+        };
+        if t_meta.dev() != i_meta.dev() || t_meta.ino() != i_meta.ino() {
+            return false;
+        }
+    }
+    fs::remove_file(target).is_ok()
 }
 
 pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), LitError> {
