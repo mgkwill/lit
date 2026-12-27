@@ -460,8 +460,8 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
         assert res.returncode != 0
         assert not (dest_sym_outside / 'lit').exists()
 
-        # Literal glob-character symlink root must NOT expand to a sibling directory!
-        (root / 'globdir').mkdir()
+        # Literal glob-character symlink root must NOT expand against cwd (outside)!
+        (outside / 'globdir').mkdir()
         glob_sym = root / 'glob[d]ir'
         glob_sym.symlink_to(dest_sym_outside)
         res = run_release_install(
