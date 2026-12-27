@@ -876,6 +876,15 @@ pub struct EffectivePolicy {
     pub airgap_audit_log: bool,
 }
 
+/// Return `true` only if `path` refers to the actual legacy unsigned
+/// `~/.lit/airgap_audit.log` file (never matching unrelated custom paths).
+pub(crate) fn is_legacy_airgap_log_path(path: &str) -> bool {
+    let Ok(legacy) = AuditLog::legacy_airgap_log_path() else {
+        return false;
+    };
+    Path::new(shellexpand::tilde(path).as_ref()) == legacy
+}
+
 impl EffectivePolicy {
     /// Load effective transport policy from all config layers (monotonically tightened).
     pub fn load(repo_root: Option<&Path>) -> Result<Self, LitError> {
@@ -922,7 +931,7 @@ impl EffectivePolicy {
         let airgap_custom_path = airgap
             .audit_log_path
             .as_deref()
-            .filter(|p| !p.ends_with("airgap_audit.log"));
+            .filter(|p| !is_legacy_airgap_log_path(p));
         let network_is_default = matches!(
             network.audit_log_path.as_deref(),
             None | Some("~/.lit/audit.log")
@@ -1029,6 +1038,28 @@ pub fn enforce_endpoint_policy(
     };
 
     if policy.airgap_enabled {
+        // Defense-in-depth across ALL endpoint variants (including RemovableMedia,
+        // NetworkShare, and FileUrl): fail closed if the legacy transport dispatcher
+        // would classify this raw string as a network transport (e.g. SSH/HTTPS/lit://).
+        if crate::network::transport::detect_transport(endpoint.raw())
+            != crate::network::transport::TransportKind::Local
+        {
+            let msg =
+                "AIRGAP MODE: Endpoint could be dispatched over a network transport and is blocked. \
+                 Disable airgap mode with 'lit config set airgap.enabled false' or omit --airgapped."
+                    .to_string();
+            audit_event(
+                "AIRGAP_DENIED",
+                "blocked ambiguous network-dispatchable endpoint",
+            );
+            return Err(LitError::structured(
+                ErrorCode::TransportDenied,
+                msg.clone(),
+                msg,
+                false,
+            ));
+        }
+
         // Check transport allowlist first.
         if !policy.allowed_transports.contains(&transport_type) {
             let msg = format!(
@@ -1162,20 +1193,7 @@ pub fn enforce_endpoint_policy(
                     }
                 }
             }
-            TypedEndpoint::LocalPath { path } => {
-                // Fail closed if an endpoint could be interpreted as SSH by legacy dispatchers.
-                if crate::network::ssh::is_ssh_url(path) {
-                    let msg = "AIRGAP MODE: Ambiguous SSH-like endpoint is blocked in airgap mode."
-                        .to_string();
-                    audit_event("AIRGAP_DENIED", "blocked ambiguous SSH-like endpoint");
-                    return Err(LitError::structured(
-                        ErrorCode::TransportDenied,
-                        msg.clone(),
-                        msg,
-                        false,
-                    ));
-                }
-            }
+            TypedEndpoint::LocalPath { .. } => {}
         }
 
         // Write sanitized airgap access event to the hardened audit log (only if configured).
@@ -1207,7 +1225,11 @@ pub fn enforce_endpoint_policy(
         // Non-airgap: lit:// URLs are always constrained by NetworkValidator.
         let validator = NetworkValidator::from_config(policy.network_config());
         validator.validate_endpoint(endpoint).map_err(|e| {
-            if e.starts_with("Failed to ") || e.starts_with("Audit ") {
+            let is_audit_or_io = e.starts_with("Failed to ")
+                || e.starts_with("Audit ")
+                || e.starts_with("Ambiguous audit ")
+                || e.starts_with("Timed out waiting for audit ");
+            if is_audit_or_io {
                 LitError::structured(
                     ErrorCode::IoError,
                     "Failed to record network audit log entry",
@@ -1456,6 +1478,8 @@ mod tests {
         for url in [
             "git@github.com:org/repo.git",
             "user@host:a@b/repo.git",
+            "/Volumes/user@host:repo",
+            "//server/user@host:repo",
             "git@evil.com:file:///local/path",
             "ssh://git@github.com/org/repo.git",
             "git+https://github.com/org/repo.git",
@@ -1468,5 +1492,9 @@ mod tests {
             assert_eq!(err.error_code(), "TRANSPORT_DENIED", "for {url}");
             assert!(err.user_message().contains("AIRGAP"), "for {url}");
         }
+        // `file://` URLs with `@` in the path are local file URLs (never dispatched as SSH).
+        let local_file = TypedEndpoint::parse("file:///user@host:repo").unwrap();
+        let decision = enforce_endpoint_policy(&local_file, &policy).unwrap();
+        assert_eq!(decision.transport_type, TransportType::FileProtocol);
     }
 }

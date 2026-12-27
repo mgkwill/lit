@@ -740,15 +740,33 @@ fn test_cli_audit_verify_detects_tamper_delete_reorder_and_legacy() {
     let custom_audit =
         lit::network::audit::AuditLog::with_key_path(&custom_log, &custom_key).unwrap();
     custom_audit.log("TEST", "custom ok").unwrap();
+    let escaped_path = toml::Value::String(custom_log.display().to_string()).to_string();
     fs::write(
         custom_home.path().join(".lit/airgap.toml"),
-        format!(
-            "enabled = false\naudit_log = true\naudit_log_path = \"{}\"\n",
-            custom_log.display()
-        ),
+        format!("enabled = false\naudit_log = true\naudit_log_path = {escaped_path}\n"),
     )
     .unwrap();
-    // Tamper with custom log; default `lit audit verify` must inspect it and fail!
+    // Confirm valid verification points at the custom log BEFORE tampering.
+    let custom_ok = std::process::Command::new(env!("CARGO_BIN_EXE_lit"))
+        .args(["audit", "verify"])
+        .current_dir(repo.path())
+        .env("HOME", custom_home.path())
+        .env("USERPROFILE", custom_home.path())
+        .env("LIT_OUTPUT", "json")
+        .output()
+        .unwrap();
+    assert!(
+        custom_ok.status.success(),
+        "Expected valid custom audit verify: {}",
+        String::from_utf8_lossy(&custom_ok.stderr)
+    );
+    let custom_ok_json: serde_json::Value = serde_json::from_slice(&custom_ok.stdout).unwrap();
+    assert_eq!(custom_ok_json["valid"], true);
+    assert_eq!(
+        custom_ok_json["log_path"].as_str().unwrap(),
+        custom_log.display().to_string()
+    );
+    // Tamper with custom log; default `lit audit verify` must inspect it and fail.
     fs::write(
         &custom_log,
         fs::read_to_string(&custom_log)
@@ -767,5 +785,35 @@ fn test_cli_audit_verify_detects_tamper_delete_reorder_and_legacy() {
     assert!(
         !custom_verify.status.success(),
         "Default audit verify must catch tampering in custom configured airgap audit_log_path"
+    );
+    let custom_bad_json: serde_json::Value = serde_json::from_slice(&custom_verify.stdout).unwrap();
+    assert_eq!(custom_bad_json["valid"], false);
+    assert_eq!(
+        custom_bad_json["log_path"].as_str().unwrap(),
+        custom_log.display().to_string()
+    );
+
+    // 10. Existing default history alongside a custom airgap path must fail closed (H-B).
+    let default_log_in_custom_home = custom_home.path().join(".lit/audit.log");
+    let def_audit =
+        lit::network::audit::AuditLog::with_key_path(&default_log_in_custom_home, &custom_key)
+            .unwrap();
+    def_audit.log("TEST", "pre-fix history").unwrap();
+    let ambiguous = std::process::Command::new(env!("CARGO_BIN_EXE_lit"))
+        .args(["audit", "verify"])
+        .current_dir(repo.path())
+        .env("HOME", custom_home.path())
+        .env("USERPROFILE", custom_home.path())
+        .env("LIT_OUTPUT", "json")
+        .output()
+        .unwrap();
+    assert!(
+        !ambiguous.status.success(),
+        "Ambiguous default + custom audit history must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr).contains("Ambiguous audit history"),
+        "Expected ambiguous history error, got: {}",
+        String::from_utf8_lossy(&ambiguous.stderr)
     );
 }

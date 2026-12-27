@@ -238,28 +238,46 @@ impl AuditLog {
                         .to_string(),
                 );
             }
-            let last_line = content
-                .lines()
-                .last()
-                .ok_or_else(|| "Audit log is unreadable".to_string())?;
-            let last_entry: AuditEntry = serde_json::from_str(last_line).map_err(|_| {
-                "Audit log tail is not a valid v2 entry; refusing to append".to_string()
-            })?;
-            if last_entry.version != AUDIT_VERSION {
-                return Err(format!(
-                    "Audit log tail has unsupported version {}; refusing to append",
-                    last_entry.version
-                ));
+            // Validate full chain continuity under the exclusive lock before extending.
+            let mut expected_seq = 1u64;
+            let mut expected_prev_mac = GENESIS_PREV_MAC.to_string();
+            for (idx, line) in content.lines().enumerate() {
+                let line_num = idx + 1;
+                let entry: AuditEntry = serde_json::from_str(line).map_err(|_| {
+                    format!("Audit log line {line_num} is not a valid v2 entry; refusing to append")
+                })?;
+                if entry.version != AUDIT_VERSION {
+                    return Err(format!(
+                        "Audit log line {line_num} has unsupported version {}; refusing to append",
+                        entry.version
+                    ));
+                }
+                if entry.seq != expected_seq {
+                    return Err(format!(
+                        "Audit log chain broken at line {line_num}: expected seq {expected_seq}, found {}; refusing to append",
+                        entry.seq
+                    ));
+                }
+                if entry.prev_mac != expected_prev_mac {
+                    return Err(format!(
+                        "Audit log chain broken at line {line_num}: prev_mac mismatch; refusing to append"
+                    ));
+                }
+                let stored_mac = hex::decode(&entry.entry_mac).map_err(|_| {
+                    format!("Audit log line {line_num} has invalid entry_mac encoding; refusing to append")
+                })?;
+                if !verify_entry_mac(&self.signing_key, &entry, &stored_mac)? {
+                    return Err(format!(
+                        "Audit log line {line_num} failed HMAC verification; refusing to append"
+                    ));
+                }
+                expected_seq = entry
+                    .seq
+                    .checked_add(1)
+                    .ok_or_else(|| "Audit log sequence overflow".to_string())?;
+                expected_prev_mac = entry.entry_mac;
             }
-            let stored_mac = hex::decode(&last_entry.entry_mac).map_err(|_| {
-                "Audit log tail has invalid entry_mac encoding; refusing to append".to_string()
-            })?;
-            if !verify_entry_mac(&self.signing_key, &last_entry, &stored_mac)? {
-                return Err(
-                    "Audit log tail failed HMAC verification; refusing to append".to_string(),
-                );
-            }
-            (last_entry.seq, last_entry.entry_mac)
+            (expected_seq - 1, expected_prev_mac)
         };
 
         let seq = prev_seq
@@ -469,7 +487,7 @@ impl AuditLog {
         let net_path = crate::network::NetworkConfig::load()?.audit_log_path;
         let airgap_custom = crate::network::AirgapConfig::load()?
             .audit_log_path
-            .filter(|p| !p.ends_with("airgap_audit.log"));
+            .filter(|p| !crate::network::endpoint::is_legacy_airgap_log_path(p));
         let selected = match net_path.as_deref() {
             None | Some("~/.lit/audit.log") => airgap_custom.or(net_path),
             Some(_) => net_path,
@@ -835,6 +853,12 @@ fn get_or_create_signing_key(key_path: &Path) -> Result<Zeroizing<Vec<u8>>, Stri
 }
 
 fn read_signing_key(key_path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    if !matches!(inspect_regular_file(key_path)?, FileInspection::Exists(_)) {
+        return Err(format!(
+            "Audit signing key '{}' is missing or not a regular file",
+            key_path.display()
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

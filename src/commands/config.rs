@@ -56,9 +56,14 @@ impl LoadedConfigView {
             "network.allowed_networks" => Some(self.network.allowed_networks.join(", ")),
             "network.allowed_hosts" => Some(self.network.allowed_hosts.join(", ")),
             "security.network_audit_log" => Some(self.network.audit_log.to_string()),
-            "security.network_audit_log_path" | "security.audit_log_path" => {
+            "security.network_audit_log_path" => {
                 Some(self.network.audit_log_path.clone().unwrap_or_default())
             }
+            "security.audit_log_path" => Some(
+                crate::network::audit::AuditLog::configured_log_path(None)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| self.network.audit_log_path.clone().unwrap_or_default()),
+            ),
             "security.airgap_audit_log" => Some(self.airgap.audit_log.to_string()),
             "security.airgap_audit_log_path" => {
                 Some(self.airgap.audit_log_path.clone().unwrap_or_default())
