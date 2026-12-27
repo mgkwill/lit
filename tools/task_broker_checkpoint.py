@@ -30,6 +30,12 @@ def verify_database(db, manifest):
     binding=db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
     if not binding or json.loads(binding[0])!=manifest:
         raise ValueError('checkpoint repository or ruleset binding differs')
+    if 'artifact_manifests' in tables:
+        external=db.execute(
+            "SELECT count(*) FROM artifact_manifests WHERE phase NOT IN ('expired','pruned','rejected','done')"
+        ).fetchone()[0]
+        if external:
+            raise ValueError('checkpoint contains external artifact references incompatible with SQLite-only checkpoints')
 
 
 def verify_checkpoint(path, manifest):

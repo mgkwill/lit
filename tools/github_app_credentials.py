@@ -7,13 +7,16 @@ import subprocess
 import threading
 import time
 from urllib.request import Request, build_opener
+import forge_adapter
 from github_queue_coordinator import NoRedirect
 
 
 class InstallationToken:
-    def __init__(self, app_id, installation_id, key, repo, permissions=None):
+    def __init__(self, app_id, installation_id, key, repo, permissions=None,
+                 api_base_url='https://api.github.com'):
         self.app_id=app_id;self.installation_id=installation_id
         self.key=Path(key);self.repo=repo
+        self.api_base_url=forge_adapter.validate_github_api_url(api_base_url)
         self.permissions=permissions or {'contents':'write','pull_requests':'write','administration':'read','actions':'read','checks':'read'}
         self.current=None;self.expires=0
         self.lock=threading.Lock()
@@ -21,7 +24,7 @@ class InstallationToken:
         self.opener=build_opener(NoRedirect())
 
     def api(self,path,jwt,payload=None):
-        request=Request('https://api.github.com/'+path,
+        request=Request(forge_adapter.github_rest_url(self.api_base_url,path),
             None if payload is None else json.dumps(payload).encode(),
             {'Authorization':'Bearer '+jwt,'Accept':'application/vnd.github+json',
              'Content-Type':'application/json','User-Agent':'lit-task-broker'})

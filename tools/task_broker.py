@@ -798,7 +798,8 @@ def recover_removed(server,number,event_id):
             queue.policies(github,manifest,queue.required_frozen_specs(db))
             pr=github.snapshot(manifest['repo'],number)['pullRequest']
             events=pr.get('queueEvents',{}).get('nodes',[])
-            if (not queue.identity(manifest['repo'],spec,pr) or pr['closed'] or pr['merged']
+            target_branch=queue.manifest_target_branch(manifest)
+            if (not queue.identity(manifest['repo'],spec,pr,target_branch) or pr['closed'] or pr['merged']
                     or pr['mergeQueueEntry'] or len(events)!=1):
                 raise ValueError('proposal is not safely recoverable')
             event=events[0]
@@ -1084,9 +1085,10 @@ def main():
             if config.get('require_policy_observer') is False:
                 raise ValueError('production requires a policy observer')
             token_source=InstallationToken(config['broker_app_id'],config['installation_id'],
-                private_file(config['app_key']),manifest['repo'])
+                private_file(config['app_key']),manifest['repo'],api_base_url=api_url)
             read_credentials=InstallationToken(config['broker_app_id'],config['installation_id'],
-                private_file(config['app_key']),manifest['repo'],permissions={'contents':'read','pull_requests':'read'}).credentials
+                private_file(config['app_key']),manifest['repo'],
+                permissions={'contents':'read','pull_requests':'read'},api_base_url=api_url).credentials
         server.api_url=api_url;server.token_source=token_source;server.read_credentials=read_credentials
         pending_signals={'stop':False,'reload':False}
 

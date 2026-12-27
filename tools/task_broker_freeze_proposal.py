@@ -39,8 +39,9 @@ def main():
             if result.returncode:raise RuntimeError('GitHub freeze policy request failed')
             return json.loads(result.stdout)
         repo=config['repo'];pr=gh(f"repos/{repo}/pulls/{receipt['number']}")
+        target_branch=config.get('target_branch','main')
         if (pr['head']['sha']!=receipt['head'] or pr['head']['ref']!=receipt['branch']
-                or pr['user']['login']!=config['broker_author'] or pr['base']['ref']!='main'
+                or pr['user']['login']!=config['broker_author'] or pr['base']['ref']!=target_branch
                 or pr['base']['repo']['full_name']!=repo or pr['state']!='open' or pr['merged']):
             raise ValueError('proposal identity differs')
         rule=gh(f"repos/{repo}/rulesets/{config['freeze_ruleset']}")

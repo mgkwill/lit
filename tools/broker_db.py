@@ -348,11 +348,10 @@ def initialize_admission(db):
         db.executescript(_ARTIFACT_DDL)
         if existing_schema is None and _table_exists(db, 'metadata'):
             db.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('mutation_revision', '0')")
-        tracked = ('publications',) + ADMISSION_TABLES + ARTIFACT_TABLES
-        preexisting = tuple(t for t in tracked if t in existing_tables)
-        fresh = tuple(t for t in tracked if t not in existing_tables)
+        preexisting = tuple(t for t in ('publications',) + ADMISSION_TABLES + ARTIFACT_TABLES if t in existing_tables)
+        fresh = tuple(t for t in ('publications',) + ADMISSION_TABLES + ARTIFACT_TABLES if t not in existing_tables)
         repaired_old = _install_triggers(db, preexisting, treat_missing_as_repair=(existing_schema is not None))
-        repaired_new = _install_triggers(db, fresh, treat_missing_as_repair=False)
+        repaired_new = _install_triggers(db, fresh, treat_missing_as_repair=(existing_schema is not None))
         if (repaired_old or repaired_new) and _table_exists(db, 'metadata'):
             bump_mutation_revision(db)
 
@@ -381,9 +380,9 @@ def initialize_broker(db):
         preexisting = tuple(t for t in BROKER_TABLES if t in existing_tables)
         fresh = tuple(t for t in BROKER_TABLES if t not in existing_tables)
         repaired_old = _install_triggers(db, preexisting, treat_missing_as_repair=(previous_version is not None))
-        repaired_new = _install_triggers(db, fresh, treat_missing_as_repair=False)
+        repaired_new = _install_triggers(db, fresh, treat_missing_as_repair=(previous_version is not None))
         # Advance mutation_revision when upgrading schema or repairing drifted/missing triggers
-        # so the next replica sync persists the repaired authority state.
+        # or recreating dropped tables so the next replica sync persists the repaired state.
         if repaired_old or repaired_new or (previous_version is not None and previous_version < SCHEMA_VERSION):
             bump_mutation_revision(db)
         if read_user_version(db) < SCHEMA_VERSION:

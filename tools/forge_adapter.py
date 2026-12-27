@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -24,6 +25,12 @@ RECEIPT_SCHEMA_VERSION = 1
 GITHUB_RECEIPT_KIND = "github_verified_integration"
 LOCAL_SANDBOX_RECEIPT_KIND = "local_sandbox_integration"
 GITHUB_ACTIONS_APP_ID = 15368
+REQUIRED_STRICT_CONTROLS = frozenset((
+    "environment-scrub",
+    "filesystem-isolation",
+    "network-deny",
+))
+SANDBOX_SKIP_DIRS = frozenset((".lit", ".git", ".hg", "node_modules", "target"))
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -282,15 +289,29 @@ def sign_local_receipt(receipt_dict, hmac_key):
     return signed
 
 
+def attest_github_receipt(receipt_dict, authority_hmac_key):
+    """Attach a broker authority HMAC-SHA256 attestation to a verified GitHub receipt."""
+    key = _check_hmac_key(authority_hmac_key)
+    unsigned = dict(receipt_dict)
+    unsigned.pop("authority_attestation", None)
+    if unsigned.get("provider") != "github" or unsigned.get("receipt_kind") != GITHUB_RECEIPT_KIND:
+        raise ReceiptVerificationError("refusing to attest non-GitHub receipt as GitHub")
+    sig = hmac.new(key, canonical_bytes(unsigned), hashlib.sha256).hexdigest()
+    attested = dict(unsigned)
+    attested["authority_attestation"] = {"alg": "hmac-sha256", "signature": sig}
+    return attested
+
+
 def verify_integration_receipt(receipt, *, expected_provider, hmac_key=None,
+                               github_verifier=None, authority_hmac_key=None,
                                expected_target_branch=None, expected_repo=None,
                                expected_api_base_url=None, expected_policy_id=None,
                                require_strict_sandbox=True):
     """Strictly verify a VerifiedIntegrationReceipt and enforce proof boundaries.
 
     Guarantees a local_sandbox receipt can NEVER satisfy expected_provider='github'
-    (and vice versa), rejects forged/tampered fields, and checks provider-specific
-    cryptographic or policy bindings.
+    (and vice versa), rejects forged/tampered fields, and requires independent
+    provider revalidation or trusted authority attestation for GitHub receipts.
     """
     if expected_provider not in ("github", "local_sandbox"):
         raise ReceiptVerificationError("unknown expected provider")
@@ -358,6 +379,31 @@ def verify_integration_receipt(receipt, *, expected_provider, hmac_key=None,
             raise ReceiptVerificationError("GitHub receipt candidate/integration merge commit mismatch")
         if not evidence.get("merge_event_id"):
             raise ReceiptVerificationError("GitHub receipt missing merge_event_id")
+        # Never trust unauthenticated caller-supplied GitHub receipt assertions.
+        if github_verifier is None and authority_hmac_key is None:
+            raise ReceiptVerificationError(
+                "GitHub receipt requires independent provider revalidation (github_verifier) "
+                "or trusted broker attestation (authority_hmac_key)"
+            )
+        if authority_hmac_key is not None:
+            att = data.get("authority_attestation")
+            if not isinstance(att, dict) or att.get("alg") != "hmac-sha256":
+                raise ReceiptVerificationError("GitHub receipt missing valid authority_attestation")
+            sig = att.get("signature")
+            if not isinstance(sig, str) or not _HEX64_RE.fullmatch(sig):
+                raise ReceiptVerificationError("GitHub receipt authority_attestation signature is malformed")
+            body_without_att = dict(data)
+            body_without_att.pop("authority_attestation", None)
+            expected_sig = hmac.new(
+                _check_hmac_key(authority_hmac_key),
+                canonical_bytes(body_without_att),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(sig, expected_sig):
+                raise ReceiptVerificationError("GitHub receipt authority_attestation verification failed")
+        if github_verifier is not None:
+            if not callable(github_verifier) or github_verifier(data) is not True:
+                raise ReceiptVerificationError("GitHub receipt failed independent provider revalidation")
         return True
 
     # local_sandbox proof verification
@@ -377,8 +423,16 @@ def verify_integration_receipt(receipt, *, expected_provider, hmac_key=None,
     sandbox_mode = policy.get("sandbox_mode")
     if sandbox_mode not in ("strict", "test_hook") or tested.get("sandbox_mode") != sandbox_mode:
         raise ReceiptVerificationError("local sandbox receipt has invalid sandbox_mode")
-    if require_strict_sandbox and sandbox_mode != "strict":
-        raise ReceiptVerificationError("local sandbox receipt was not produced in strict sandbox mode")
+    if require_strict_sandbox:
+        if sandbox_mode != "strict":
+            raise ReceiptVerificationError("local sandbox receipt was not produced in strict sandbox mode")
+        if type(tested.get("exit_code")) is not int or tested.get("exit_code") != 0:
+            raise ReceiptVerificationError("local sandbox receipt lacks verified zero exit code")
+        enforced = evidence.get("controls_enforced")
+        if not isinstance(enforced, list) or not REQUIRED_STRICT_CONTROLS <= set(enforced):
+            raise ReceiptVerificationError(
+                "local sandbox receipt lacks affirmative strict isolation controls"
+            )
     if not _HEX64_RE.fullmatch(str(candidate.get("digest", ""))):
         raise ReceiptVerificationError("local sandbox receipt missing valid candidate digest")
     if evidence.get("candidate_digest") != candidate.get("digest"):
@@ -488,6 +542,73 @@ def _run_git(cwd, *args, check=True, timeout=90):
     if check and result.returncode != 0:
         raise ForgeError(f"git {args[0]} failed (exit {result.returncode}): {result.stderr.strip()[:400]}")
     return result
+
+
+def _candidate_tree_entries(repo_dir, candidate_tree, *, strict_sandbox=False):
+    listing = _run_git(repo_dir, "ls-tree", "-r", "-z", candidate_tree).stdout
+    entries = []
+    for raw in listing.split("\0"):
+        if not raw:
+            continue
+        header, _, rel_path = raw.partition("\t")
+        parts = header.split()
+        if len(parts) != 3 or parts[1] != "blob":
+            raise ForgeError(f"unsupported non-blob candidate tree entry: {rel_path}")
+        mode, _, oid = parts
+        if mode not in ("100644", "100755"):
+            raise ForgeError(f"unsupported candidate tree entry mode {mode} for {rel_path}")
+        if not _HEX40_RE.fullmatch(oid):
+            raise ForgeError("invalid blob OID in candidate tree")
+        if not rel_path or rel_path.startswith("/") or "\\" in rel_path or "\0" in rel_path:
+            raise ForgeError(f"unsafe candidate path: {rel_path}")
+        segments = rel_path.split("/")
+        if any(seg in ("", ".", "..") for seg in segments):
+            raise ForgeError(f"unsafe candidate path component: {rel_path}")
+        if strict_sandbox and any(seg in SANDBOX_SKIP_DIRS for seg in segments):
+            raise ForgeError(
+                f"candidate path {rel_path} uses a directory skipped by strict sandbox initialization"
+            )
+        entries.append((rel_path, mode, oid))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _materialize_verified_tree(clone_dir, entries, dest_dir):
+    expected_digests = {}
+    for rel_path, mode, oid in entries:
+        blob = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", oid],
+            cwd=str(clone_dir), env=_clean_git_env(),
+            capture_output=True, timeout=60, check=False,
+        )
+        if blob.returncode != 0:
+            raise ForgeError(f"failed to read candidate blob {oid}")
+        target = dest_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+        fd = os.open(target, flags, 0o755 if mode == "100755" else 0o644)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(blob.stdout)
+        except BaseException:
+            raise
+        expected_digests[rel_path] = sha256_hex(blob.stdout)
+    return expected_digests
+
+
+def _verify_tree_digests(root_dir, expected_digests):
+    actual = {}
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d != ".lit"]
+        for name in filenames:
+            full = Path(dirpath) / name
+            info = full.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise VerificationFailedError(f"unexpected non-regular file in verification tree: {full}")
+            rel = full.relative_to(root_dir).as_posix()
+            actual[rel] = sha256_hex(full.read_bytes())
+    if actual != expected_digests:
+        raise VerificationFailedError("verification tree bytes do not match candidate commit tree")
 
 
 def _candidate_tree_digest(repo_dir, base_oid, proposal_oid, candidate_commit, candidate_tree):
@@ -625,15 +746,21 @@ class LocalSandboxForgeAdapter(ForgeAdapter):
                 raise VerificationFailedError("strict sandbox returned invalid JSON") from error
             if body.get("status") != "ok":
                 raise VerificationFailedError("strict sandbox reported non-ok status")
-            if body.get("exit_code") != 0:
+            if type(body.get("exit_code")) is not int or body.get("exit_code") != 0:
                 raise VerificationFailedError(f"verification command exited with {body.get('exit_code')}")
-            if body.get("controls_unenforced"):
+            unenforced = body.get("controls_unenforced")
+            if unenforced not in (None, []):
                 raise VerificationFailedError("strict sandbox reported unenforced controls")
+            enforced = body.get("controls_enforced")
+            if not isinstance(enforced, list) or not REQUIRED_STRICT_CONTROLS <= set(enforced):
+                raise VerificationFailedError(
+                    "strict sandbox did not affirmatively report all required isolation controls"
+                )
             output_text = body.get("output") or ""
             return {
                 "exit_code": 0,
                 "output_sha256": sha256_hex(output_text),
-                "controls_enforced": list(body.get("controls_enforced") or []),
+                "controls_enforced": list(enforced),
             }
         finally:
             lit_cmd("sandbox", "destroy", sandbox_name, allow_fail=True)
@@ -696,30 +823,22 @@ class LocalSandboxForgeAdapter(ForgeAdapter):
                 if parents != [base_oid, proposal_oid]:
                     raise ForgeError("materialized merge candidate has unexpected parents")
 
+                # Materialize exact Git blob bytes directly (no git archive export-ignore/export-subst)
+                # and reject unsupported entries or directories skipped by `lit sandbox init`.
+                entries = _candidate_tree_entries(
+                    clone_dir, candidate_tree, strict_sandbox=(self.sandbox_mode == "strict")
+                )
                 digest_before = _candidate_tree_digest(
                     clone_dir, base_oid, proposal_oid, candidate_commit, candidate_tree
                 )
-                # Extract the candidate tree into a separate directory without .git
-                # so verification can never tamper with the merge commit or objects.
                 verify_dir = Path(tmp) / "verify-tree"
                 verify_dir.mkdir(mode=0o700)
-                archive = subprocess.run(
-                    ["git", "-c", "core.hooksPath=/dev/null", "archive", "--format=tar", candidate_tree],
-                    cwd=str(clone_dir), env=_clean_git_env(),
-                    capture_output=True, timeout=self.timeout_seconds, check=False,
-                )
-                if archive.returncode != 0:
-                    raise ForgeError("failed to export candidate tree for verification")
-                extract = subprocess.run(
-                    ["tar", "-xf", "-", "-C", str(verify_dir)],
-                    input=archive.stdout, capture_output=True,
-                    timeout=self.timeout_seconds, check=False,
-                )
-                if extract.returncode != 0:
-                    raise ForgeError("failed to unpack candidate tree for verification")
+                expected_digests = _materialize_verified_tree(clone_dir, entries, verify_dir)
+                _verify_tree_digests(verify_dir, expected_digests)
                 verify_meta = self._verify_candidate(
                     verify_dir, candidate_commit, candidate_tree, digest_before
                 )
+                _verify_tree_digests(verify_dir, expected_digests)
 
                 # Confirm the candidate commit/tree objects were not mutated during verification.
                 post_commit = _run_git(clone_dir, "rev-parse", "HEAD").stdout.strip()

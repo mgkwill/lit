@@ -729,7 +729,7 @@ def open_lab(state, plan, journal, controller=None, *, workload_adapter=None):
     adapter = resolve_workload_adapter(data, explicit=workload_adapter)
     tools = Path(__file__).parent
     files = [tools / name for name in ("pi_pilot_lab.py", "pi_pilot_forge.py", "pi_pilot.py", "pi_pilot_runner.py",
-                                      "pi_pilot_control.py",
+                                      "pi_pilot_control.py", "forge_adapter.py",
                                       "github_queue_coordinator.py", "task_broker_client.py", "task_broker_workspace.py",
                                       "task_ownership.py")]
     files += list(adapter.source_files())

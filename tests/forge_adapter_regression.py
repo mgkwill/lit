@@ -18,8 +18,11 @@ sys.path.insert(0, str(ROOT / "tools"))
 import broker_admission as admission
 import broker_db
 import forge_adapter as fa
+import github_app_credentials as gh_creds
 import github_queue_coordinator as queue
 import pi_pilot_lab
+import task_broker_checkpoint as checkpoint
+import task_broker_quorum as quorum
 import task_broker_replica as replica
 
 
@@ -40,8 +43,8 @@ def _git(cwd, *args):
 def _init_local_forge_repo(root, branch="main"):
     work = root / "work"
     bare = root / "origin.git"
-    work.mkdir()
-    bare.mkdir()
+    work.mkdir(parents=True)
+    bare.mkdir(parents=True)
     _git(bare, "init", "--bare", "--template=", "--object-format=sha1", "-b", branch)
     _git(work, "init", "--template=", "--object-format=sha1", "-b", branch)
     (work / "shared.txt").write_text("line-1\nline-2\n")
@@ -159,6 +162,61 @@ class ForgeAdapterTests(unittest.TestCase):
                     FakeGitHub, lambda: ("r", 999), lambda: ("b", 999),
                 )
 
+            # H5: Queue mutations with target-check enabled reject wrong base branch or repo
+            class QueueCheckGitHub:
+                require_queue_target_check = True
+
+                def __init__(self, base_ref, repo_name="alice/service", branch=claim_branch, oid="c" * 40):
+                    self.base_ref = base_ref
+                    self.repo_name = repo_name
+                    self.branch = branch
+                    self.oid = oid
+                    self.mutated = False
+
+                def api(self, path, payload=None, writer=False):
+                    return {"data": {"node": {
+                        "id": "PR_1", "headRefOid": self.oid, "headRefName": self.branch,
+                        "baseRefName": self.base_ref,
+                        "repository": {"nameWithOwner": self.repo_name},
+                        "headRepository": {"nameWithOwner": self.repo_name},
+                    }}}
+
+                def mutate(self, kind, node, head):
+                    self.mutated = True
+                    return {"ok": True}
+
+            bad_branch_gh = QueueCheckGitHub(base_ref="main")
+            with self.assertRaises(replica.Rejected):
+                auth.provider({"operation": "queue", "kind": "enqueue", "node": "PR_1", "head": "c" * 40}, github=bad_branch_gh)
+            self.assertFalse(bad_branch_gh.mutated)
+            good_gh = QueueCheckGitHub(base_ref="develop")
+            self.assertEqual(
+                auth.provider({"operation": "queue", "kind": "enqueue", "node": "PR_1", "head": "c" * 40}, github=good_gh),
+                {"ok": True},
+            )
+            self.assertTrue(good_gh.mutated)
+
+            # H4: GHES origin flows into InstallationToken and QuorumAuthority
+            tok = gh_creds.InstallationToken(1, 2, root / "k.pem", "alice/service", api_base_url="https://ghes.example.test/api/v3")
+            self.assertEqual(tok.api_base_url, "https://ghes.example.test/api/v3")
+            qa = quorum.QuorumAuthority(root / "q", manifest, object(), lambda: "t", lambda: ("r", 1), lambda: ("b", 1), lambda t: None)
+            self.assertEqual(qa.api_base_url, "https://ghes.example.test/api/v3")
+
+            # H2: Tree validation rejects symlinks and sandbox-skipped dirs (target/, node_modules/)
+            work, bare, base = _init_local_forge_repo(root / "h2repo", branch="main")
+            _git(work, "checkout", "-b", "skipdir")
+            (work / "target").mkdir()
+            (work / "target/artifact.bin").write_text("hidden")
+            _git(work, "add", "target/artifact.bin")
+            _git(work, "commit", "-m", "skipdir")
+            skip_tree = _git(work, "rev-parse", "HEAD^{tree}")
+            with self.assertRaises(fa.ForgeError):
+                fa._candidate_tree_entries(work, skip_tree, strict_sandbox=True)
+
+            # H8: Packaging manifests include forge_adapter
+            self.assertIn('"forge_adapter"', (ROOT / "pyproject.toml").read_text())
+            self.assertIn("tools/forge_adapter.py", (ROOT / "tools/deployment/Dockerfile").read_text())
+
     def test_local_sandbox_adapter_merges_sequentially_rejects_stale_and_conflict(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -207,20 +265,60 @@ class ForgeAdapterTests(unittest.TestCase):
                     r1, expected_provider="local_sandbox", hmac_key=key,
                     require_strict_sandbox=True,
                 )
-            # Proof boundary: local receipt MUST NOT satisfy expected_provider="github"
+            # Proof boundary (H1): local receipt MUST NOT satisfy expected_provider="github"
             with self.assertRaises(fa.ReceiptVerificationError):
                 fa.verify_integration_receipt(r1, expected_provider="github")
-            # Even if attacker mutates provider/receipt_kind/app_id fields
+            # Even fully relabeled dict MUST fail closed without provider revalidation or attestation
             forged = json.loads(json.dumps(r1))
             forged["provider"] = "github"
             forged["receipt_kind"] = fa.GITHUB_RECEIPT_KIND
             forged["policy_identity"]["provider"] = "github"
             forged["evidence"]["provider"] = "github"
+            forged["evidence"].pop("signature", None)
+            forged["evidence"].pop("signature_alg", None)
+            forged["evidence"]["merge_event_id"] = "fake-evt"
+            forged["evidence"]["actions"] = {"app_id": fa.GITHUB_ACTIONS_APP_ID, "event": "merge_group", "check_run_id": 1}
             forged["tested_identity"]["app_id"] = fa.GITHUB_ACTIONS_APP_ID
             forged["tested_identity"]["kind"] = "github_actions_merge_group"
             forged["tested_identity"]["event"] = "merge_group"
+            forged["integration_identity"]["merge_commit"] = forged["candidate"]["oid"]
             with self.assertRaises(fa.ReceiptVerificationError):
                 fa.verify_integration_receipt(forged, expected_provider="github")
+            # Even with a verifier callback returning False, forged receipt is rejected
+            with self.assertRaises(fa.ReceiptVerificationError):
+                fa.verify_integration_receipt(forged, expected_provider="github", github_verifier=lambda _: False)
+            # Trusted authority attestation succeeds ONLY for genuinely attested GitHub receipts
+            att_key = b"authority-attestation-key-0123456"
+            attested = fa.attest_github_receipt(forged, att_key)
+            self.assertTrue(fa.verify_integration_receipt(
+                attested, expected_provider="github", authority_hmac_key=att_key
+            ))
+            tampered_att = json.loads(json.dumps(attested))
+            tampered_att["candidate"]["oid"] = "1" * 40
+            with self.assertRaises(fa.ReceiptVerificationError):
+                fa.verify_integration_receipt(
+                    tampered_att, expected_provider="github", authority_hmac_key=att_key
+                )
+            # Strict sandbox receipt MUST carry affirmative isolation controls (H3)
+            incomplete_strict = json.loads(json.dumps(r1))
+            incomplete_strict["policy_identity"]["sandbox_mode"] = "strict"
+            incomplete_strict["tested_identity"]["sandbox_mode"] = "strict"
+            incomplete_strict["evidence"]["controls_enforced"] = ["environment-scrub"]
+            incomplete_strict = fa.sign_local_receipt(incomplete_strict, key)
+            with self.assertRaises(fa.ReceiptVerificationError):
+                fa.verify_integration_receipt(
+                    incomplete_strict, expected_provider="local_sandbox", hmac_key=key,
+                    require_strict_sandbox=True,
+                )
+            full_strict = json.loads(json.dumps(r1))
+            full_strict["policy_identity"]["sandbox_mode"] = "strict"
+            full_strict["tested_identity"]["sandbox_mode"] = "strict"
+            full_strict["evidence"]["controls_enforced"] = sorted(fa.REQUIRED_STRICT_CONTROLS)
+            full_strict = fa.sign_local_receipt(full_strict, key)
+            self.assertTrue(fa.verify_integration_receipt(
+                full_strict, expected_provider="local_sandbox", hmac_key=key,
+                require_strict_sandbox=True,
+            ))
             # Tampering with candidate digest breaks HMAC verification
             tampered = json.loads(json.dumps(r1))
             tampered["candidate"]["digest"] = "0" * 64
@@ -276,7 +374,7 @@ class ForgeAdapterTests(unittest.TestCase):
 
 
 class V4ArtifactProposalTests(unittest.TestCase):
-    def _make_server(self, state_dir, replica_obj=None):
+    def _make_server(self, state_dir, replica_obj=None, v4_publisher=None):
         return SimpleNamespace(
             config={
                 "state": str(state_dir),
@@ -284,7 +382,9 @@ class V4ArtifactProposalTests(unittest.TestCase):
                 "admission_per_owner": 4,
                 "max_artifact_bytes": 1024 * 1024,
             },
+            owners=frozenset(("worker[bot]",)),
             replica=replica_obj,
+            v4_publisher=v4_publisher,
         )
 
     def test_v4_stores_large_payload_outside_sqlite_and_bumps_mutation_revision(self):
@@ -316,9 +416,26 @@ class V4ArtifactProposalTests(unittest.TestCase):
                 large_payload = json.dumps({
                     "api_version": 4,
                     "kind": "patchset",
-                    "commits": [{"id": i, "data": "x" * 1024} for i in range(256)],
+                    "commits": [
+                        {"id": i, "files": [{"path": f"pkg/f{i}.txt", "content": "x" * 1024}]}
+                        for i in range(256)
+                    ],
                 }).encode("utf-8")
                 self.assertGreater(len(large_payload), 256 * 1024)
+
+                # M4: Semantic validation rejects commit count mismatch and unsafe paths
+                with self.assertRaises(admission.Rejected):
+                    admission.register_artifact_manifest(
+                        db, state, "worker[bot]", large_payload, kind="patchset", commit_count=120,
+                    )
+                bad_path_payload = json.dumps({
+                    "api_version": 4,
+                    "commits": [{"files": [{"path": ".github/workflows/pwn.yml", "content": "x"}]}],
+                }).encode("utf-8")
+                with self.assertRaises(admission.Rejected):
+                    admission.register_artifact_manifest(
+                        db, state, "worker[bot]", bad_path_payload, kind="patchset", commit_count=1,
+                    )
 
                 expected_sha = hashlib.sha256(large_payload).hexdigest()
                 with patch.object(admission.ownership, "token", return_value=cap):
@@ -343,8 +460,28 @@ class V4ArtifactProposalTests(unittest.TestCase):
                     self.assertLess(db_size - db_size_before, 16 * 1024)
                     self.assertLess(db_size, len(large_payload))
 
-                    # Submit v4 proposal referencing content-addressed artifact
-                    server = self._make_server(state)
+                    # H6: Without v4_publisher, submission MUST fail closed (501) without creating zombie jobs
+                    unconfigured = self._make_server(state, v4_publisher=None)
+                    with self.assertRaises(admission.Rejected) as ctx:
+                        admission.submit_v4_proposal(
+                            unconfigured,
+                            {"owner": "worker[bot]"},
+                            {
+                                "task": "t1", "generation": 1, "claim": claim_id,
+                                "base": base, "capability": cap, "request": "v4-req-1",
+                                "kind": "patchset", "artifact_sha256": expected_sha,
+                                "commit_count": 256, "head": head, "files_count": 256,
+                            },
+                        )
+                    self.assertEqual(ctx.exception.status, 501)
+                    self.assertEqual(db.execute("SELECT count(*) FROM publication_jobs").fetchone()[0], 0)
+
+                    # Submit v4 proposal referencing content-addressed artifact with v4_publisher configured
+                    published_v4 = []
+                    def fake_v4_pub(srv, principal, body, db=None):
+                        published_v4.append(body["artifact_sha256"])
+
+                    server = self._make_server(state, v4_publisher=fake_v4_pub)
                     code, resp = admission.submit_v4_proposal(
                         server,
                         {"owner": "worker[bot]"},
@@ -357,15 +494,21 @@ class V4ArtifactProposalTests(unittest.TestCase):
                             "request": "v4-req-1",
                             "kind": "patchset",
                             "artifact_sha256": expected_sha,
-                            "commit_count": 120,
+                            "commit_count": 256,
                             "head": head,
-                            "files_count": 48,
+                            "files_count": 256,
                         },
                     )
                     self.assertEqual(code, 202)
                     self.assertEqual(resp["api_version"], 4)
                     self.assertEqual(resp["artifact_sha256"], expected_sha)
                     self.assertGreater(broker_db.read_mutation_revision(db), rev_after_upload)
+
+                    # H7: Checkpoint verifier rejects DB containing un-replicated external artifacts
+                    with db:
+                        db.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('manifest', ?)", (json.dumps({"repo": "o/r", "main_ruleset": 1, "freeze_ruleset": 2}),))
+                    with self.assertRaises(ValueError):
+                        checkpoint.verify_database(db, {"repo": "o/r", "main_ruleset": 1, "freeze_ruleset": 2})
 
                     # Wrong owner cannot reference artifact
                     with self.assertRaises(admission.Rejected) as ctx:
@@ -376,7 +519,7 @@ class V4ArtifactProposalTests(unittest.TestCase):
                                 "task": "t1", "generation": 1, "claim": claim_id,
                                 "base": base, "capability": cap, "request": "v4-req-2",
                                 "kind": "patchset", "artifact_sha256": expected_sha,
-                                "commit_count": 120, "head": head, "files_count": 48,
+                                "commit_count": 256, "head": head, "files_count": 256,
                             },
                         )
                     self.assertEqual(ctx.exception.status, 403)
@@ -384,16 +527,25 @@ class V4ArtifactProposalTests(unittest.TestCase):
                     # Replica attached MUST fail closed on v4 proposals
                     with self.assertRaises(admission.Rejected) as ctx:
                         admission.submit_v4_proposal(
-                            self._make_server(state, replica_obj=object()),
+                            self._make_server(state, replica_obj=object(), v4_publisher=fake_v4_pub),
                             {"owner": "worker[bot]"},
                             {
                                 "task": "t1", "generation": 1, "claim": claim_id,
                                 "base": base, "capability": cap, "request": "v4-req-1",
                                 "kind": "patchset", "artifact_sha256": expected_sha,
-                                "commit_count": 120, "head": head, "files_count": 48,
+                                "commit_count": 256, "head": head, "files_count": 256,
                             },
                         )
                     self.assertEqual(ctx.exception.code, "artifact_replication_unsupported")
+
+                    # Execute queued v4 job via run_one() and confirm v4_publisher ran (H6)
+                    self.assertTrue(admission.run_one(server, lambda *a, **kw: None))
+                    self.assertEqual(published_v4, [expected_sha])
+                    job_phase = db.execute("SELECT phase FROM publication_jobs WHERE claim=?", (claim_id,)).fetchone()[0]
+                    self.assertEqual(job_phase, "done")
+
+                # M7: Dropping artifact_manifests and re-running initialize_broker bumps mutation_revision
+                # (checked after prune assertions so the live manifest pins obj_path first)
 
                 # Path traversal digests rejected
                 for bad_digest in ("../etc/passwd", "a" * 63, "A" * 64, "g" * 64):
@@ -419,6 +571,12 @@ class V4ArtifactProposalTests(unittest.TestCase):
                         "base": base, "capability": cap, "request": "v3-too-many",
                         "files": [{"path": f"f{i}.txt", "content": "x"} for i in range(33)],
                     })
+                # M7: Dropping artifact_manifests and re-running initialize_broker bumps mutation_revision
+                rev_before_repair = broker_db.read_mutation_revision(db)
+                with db:
+                    db.execute("DROP TABLE artifact_manifests")
+                broker_db.initialize_broker(db)
+                self.assertGreater(broker_db.read_mutation_revision(db), rev_before_repair)
             finally:
                 db.close()
 

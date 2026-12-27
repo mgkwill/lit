@@ -518,31 +518,52 @@ fn read_capability(opts: &ProposeOptions) -> Result<String, LitError> {
     Ok(token)
 }
 
+fn is_safe_helper_file(path: &Path, label: &str) -> Result<PathBuf, LitError> {
+    let meta = path
+        .symlink_metadata()
+        .map_err(|e| LitError::repository(format!("Cannot inspect {label}: {e}")))?;
+    if !meta.is_file() {
+        return Err(LitError::repository(format!(
+            "{label} must be a regular non-symlink file"
+        )));
+    }
+    if meta.permissions().mode() & 0o022 != 0 {
+        return Err(LitError::repository(format!(
+            "{label} must not be group- or world-writable"
+        )));
+    }
+    Ok(path.canonicalize()?)
+}
+
 fn locate_broker_client(workspace: &Path) -> Result<PathBuf, LitError> {
+    let ws_canon = workspace.canonicalize()?;
     if let Ok(explicit) = std::env::var("LIT_BROKER_CLIENT") {
         let path = PathBuf::from(explicit);
-        return validate_existing_file(&path, "LIT_BROKER_CLIENT helper");
+        let safe = is_safe_helper_file(&path, "LIT_BROKER_CLIENT helper")?;
+        if safe.starts_with(&ws_canon) {
+            return Err(LitError::repository(
+                "LIT_BROKER_CLIENT must not reside inside the proposal workspace",
+            ));
+        }
+        return Ok(safe);
     }
+    // Never discover helper scripts inside the proposal workspace or cwd.
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("../tools/task_broker_client.py"));
             candidates.push(dir.join("../../tools/task_broker_client.py"));
         }
     }
-    candidates.push(workspace.join("tools/task_broker_client.py"));
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("tools/task_broker_client.py"));
-    }
     for candidate in candidates {
-        if let Ok(meta) = candidate.symlink_metadata() {
-            if meta.is_file() {
-                return Ok(candidate.canonicalize()?);
+        if let Ok(safe) = is_safe_helper_file(&candidate, "broker client helper") {
+            if !safe.starts_with(&ws_canon) {
+                return Ok(safe);
             }
         }
     }
     Err(LitError::repository(
-        "Broker client helper tools/task_broker_client.py not found (set LIT_BROKER_CLIENT)",
+        "Installed broker client helper tools/task_broker_client.py not found (set LIT_BROKER_CLIENT)",
     ))
 }
 
@@ -589,10 +610,19 @@ pub fn propose(opts: ProposeOptions) -> Result<WorkspaceProposeResponse, LitErro
     let key = validate_private_file(&opts.key, "client private key")?;
     let ca = validate_existing_file(&opts.ca, "CA certificate")?;
 
-    let ws_path = match opts.workspace {
-        Some(ref p) => p.canonicalize()?,
-        None => find_repo_root()?.canonicalize()?,
+    let ws_raw = match opts.workspace {
+        Some(ref p) => p.clone(),
+        None => find_repo_root()?,
     };
+    let ws_meta = ws_raw
+        .symlink_metadata()
+        .map_err(|e| LitError::repository(format!("Cannot inspect workspace path: {e}")))?;
+    if !ws_meta.is_dir() {
+        return Err(LitError::repository(
+            "Workspace path must be a real non-symlink directory",
+        ));
+    }
+    let ws_path = ws_raw.canonicalize()?;
     let ws_base = read_ref(&ws_path, WORKSPACE_BASE_REF)
         .map_err(|_| LitError::repository("Workspace base ref not found"))?;
     if !ObjectHash::is_full_hex(&ws_base) {
@@ -615,7 +645,22 @@ pub fn propose(opts: ProposeOptions) -> Result<WorkspaceProposeResponse, LitErro
         .map_err(|e| LitError::repository(format!("Failed to encode proposal payload: {e}")))?;
 
     let mut cmd = Command::new("python3");
-    cmd.arg("-B")
+    cmd.env_clear();
+    for var in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            cmd.env(var, val);
+        }
+    }
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg("-B")
         .arg(&helper)
         .arg("--url")
         .arg(&opts.broker_url)
@@ -711,5 +756,27 @@ mod tests {
         assert!(destroy(&link, true).is_err());
         assert!(destroy(&plain, true).is_err());
         assert!(plain.exists());
+    }
+
+    #[test]
+    fn locate_broker_client_refuses_workspace_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let tools = ws.join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        let helper = tools.join("task_broker_client.py");
+        fs::write(&helper, "raise SystemExit(0)\n").unwrap();
+        let mut perms = fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&helper, perms).unwrap();
+        let err = is_safe_helper_file(&helper, "helper").unwrap();
+        assert!(err.starts_with(ws.canonicalize().unwrap()));
+        // Verify direct call rejects workspace-embedded helper when set via env check.
+        assert!(
+            locate_broker_client(&ws).is_err()
+                || !locate_broker_client(&ws)
+                    .unwrap()
+                    .starts_with(ws.canonicalize().unwrap())
+        );
     }
 }

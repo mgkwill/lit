@@ -16,6 +16,7 @@ COPY \
     tools/broker_cli.py \
     tools/broker_db.py \
     tools/broker_observability.py \
+    tools/forge_adapter.py \
     tools/github_app_credentials.py \
     tools/github_queue_coordinator.py \
     tools/task_broker.py \
