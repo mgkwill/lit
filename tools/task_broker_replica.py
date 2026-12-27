@@ -72,13 +72,18 @@ class Authority:
             path.write_bytes(data)
             verify_checkpoint(path, self.manifest)
             incoming_rev = broker_db.read_mutation_revision_path(path)
-        if previous_data is not None:
-            with staging_file(self.root) as prev_path:
-                prev_path.write_bytes(previous_data)
-                previous_rev = broker_db.read_mutation_revision_path(prev_path)
-            if previous_rev is not None:
-                if incoming_rev is None or incoming_rev < previous_rev:
-                    raise Rejected('checkpoint mutation revision regressed')
+            if previous_data is not None:
+                with staging_file(self.root) as prev_path:
+                    prev_path.write_bytes(previous_data)
+                    previous_rev = broker_db.read_mutation_revision_path(prev_path)
+                    if previous_rev is not None:
+                        if incoming_rev is None or incoming_rev < previous_rev:
+                            raise Rejected('checkpoint mutation revision regressed')
+                        if incoming_rev == previous_rev:
+                            if broker_db.logical_digest(path) != broker_db.logical_digest(prev_path):
+                                raise Rejected('checkpoint diverged at equal mutation revision')
+                            return 'identical'
+        return 'advance'
 
     def head(self, row):
         return {name: row[name] for name in ('holder', 'epoch', 'revision', 'sha256')} | {
@@ -129,7 +134,9 @@ class Authority:
                     raise Rejected('checkpoint revision differs')
                 if checksum != row['sha256']:
                     previous = bytes(db.execute('SELECT snapshot FROM authority WHERE id=1').fetchone()[0])
-                    self.validate(data, previous_data=previous)
+                    status = self.validate(data, previous_data=previous)
+                    if status == 'identical':
+                        return self.head(row)
                     db.execute('UPDATE authority SET revision=revision+1,sha256=?,snapshot=? WHERE id=1',
                                (checksum, data))
                     return self.head(row) | {'revision':row['revision']+1,'sha256':checksum}
@@ -269,6 +276,15 @@ class BrokerReplica:
     def confirm(self):
         if self.pending is not None:
             self.flush()
+        db_path = self.root / 'queue.sqlite'
+        if self._last_synced_revision is not None and db_path.is_file():
+            if broker_db.has_sidecars(db_path):
+                self.sync_errors += 1
+                raise ReplicaUnavailable('local SQLite sidecar requires offline recovery')
+            local_rev = broker_db.read_mutation_revision_path(db_path)
+            if local_rev is None or local_rev < self._last_synced_revision:
+                self.sync_errors += 1
+                raise ReplicaUnavailable('local mutation revision regressed')
         if self.client.call('/head') != self.state:
             raise ReplicaUnavailable('broker no longer holds replicated authority')
 
@@ -281,9 +297,12 @@ class BrokerReplica:
             self.sync_errors += 1
             raise
         if (result['epoch'] != self.state['epoch'] or result['holder'] != self.actor
-                or result['sha256'] != digest(self.pending)):
+                or (result['sha256'] != digest(self.pending)
+                    and not (result['revision'] == self.state['revision']
+                             and result['sha256'] == self.state['sha256']))):
             self.sync_errors += 1
             raise ReplicaUnavailable('replica acknowledged different authority')
+        uploaded = result['sha256'] == digest(self.pending)
         self.state = result
         meta = self._pending_meta
         self.pending = None
@@ -293,7 +312,8 @@ class BrokerReplica:
             if rev is not None and (self._last_synced_revision is None or rev >= self._last_synced_revision):
                 self._last_synced_revision = rev
                 self._last_synced_stat = sig
-        self.sync_uploads += 1
+        if uploaded:
+            self.sync_uploads += 1
 
     def _file_signature(self, path):
         info = path.stat()

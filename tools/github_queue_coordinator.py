@@ -216,14 +216,14 @@ def record(db, number, phase, **details):
             db.execute("UPDATE proposals SET phase=? WHERE number=?", (phase, number))
         db.execute("INSERT INTO events(number,kind,data,created) VALUES (?,?,?,?)",
                    (number, phase, encoded(details), time.time()))
-    output(event=phase, number=number, **details)
+    output(event=phase, number=number, ts=utc_timestamp(), **details)
 
 
 def action(db, github, number, kind, pr):
     with db:
         cursor = db.execute("INSERT INTO actions(number,kind,status,entry_id,created) VALUES (?,?,'pending',?,?)",
                             (number, kind, (pr["mergeQueueEntry"] or {}).get("id"), time.time()))
-    output(event="intent", number=number, kind=kind, action=cursor.lastrowid)
+    output(event="intent", number=number, kind=kind, action=cursor.lastrowid, ts=utc_timestamp())
     try:
         github.mutate(kind, pr["id"], pr["headRefOid"])
     except ApiError as error:
@@ -565,6 +565,11 @@ def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def utc_timestamp():
+    import broker_observability as obs
+    return obs.utc_timestamp()
+
+
 def output(**record):
     print(json.dumps(record), flush=True)
 
@@ -593,7 +598,7 @@ def register(db, path, capabilities):
     with db:
         db.execute('BEGIN IMMEDIATE')
         register_specs(db, manifest, specs, capabilities)
-    output(event="registered", proposals=len(specs))
+    output(event="registered", proposals=len(specs), ts=utc_timestamp())
 
 
 def validate_registration(manifest, specs):

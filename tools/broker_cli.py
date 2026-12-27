@@ -60,17 +60,32 @@ def _fsync_dir(path):
 
 def _atomic_write_private(path, data):
     path = Path(path)
+    orig_stat = path.lstat()
     fd, tmp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
         os.fchmod(fd, 0o600)
+        cur_stat = os.fstat(fd)
+        if cur_stat.st_uid != orig_stat.st_uid or cur_stat.st_gid != orig_stat.st_gid:
+            os.fchown(fd, orig_stat.st_uid, orig_stat.st_gid)
+            cur_stat = os.fstat(fd)
+        if (cur_stat.st_uid != orig_stat.st_uid
+                or cur_stat.st_gid != orig_stat.st_gid
+                or (stat.S_IMODE(cur_stat.st_mode) & 0o077)):
+            raise PermissionError('failed to preserve private config ownership')
         with os.fdopen(fd, 'wb') as handle:
+            fd = None
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
         _fsync_dir(path.parent)
     except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -194,7 +209,10 @@ def cmd_init_pki(args):
         for idx, owner in enumerate(workers, start=1):
             stem = _worker_file_stem(owner, idx)
             if stem in used_stems:
-                stem = f'worker-{idx}'
+                suffix = idx
+                while f'worker-{suffix}' in used_stems:
+                    suffix += 1
+                stem = f'worker-{suffix}'
             used_stems.add(stem)
             wcrt, wkey, wfp = issue_leaf(stem, owner, server=False)
             principals[wfp] = {'role': 'worker', 'owner': owner}

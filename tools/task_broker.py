@@ -291,16 +291,15 @@ class Handler(BaseHTTPRequestHandler):
         self._response_status = None
         self._error_code = None
         self._role = 'anonymous'
-        # Capture one immutable AuthState snapshot so principals and derived
-        # owners are always mutually consistent across a concurrent SIGHUP.
-        self._auth = self.server.auth
         route = urlsplit(self.path).path
         try:
             if not self.server.replica:
+                self._auth = self.server.auth
                 return self.dispatch_request()
             with self.server.replica_lock:
                 try:
                     self.server.replica.confirm()
+                    self._auth = self.server.auth
                     return self.dispatch_request()
                 except OSError:
                     return self.reply(503,{'error':'authority_unavailable','retryable':True})
@@ -783,9 +782,15 @@ class PolicyGitHub(queue.GitHub):
                     raise ValueError('unexpected writer read')
                 actual=replica.send('/provider',{'operation':'installation'})
             else:
+                if self.server.stopping.is_set():
+                    raise RuntimeError('broker stopping before provider mutation')
                 replica.sync(force=True)
+                if self.server.stopping.is_set():
+                    raise RuntimeError('broker stopping before provider mutation')
                 actual=replica.send('/provider',{'operation':'publish','path':path,'payload':payload})
         else:
+            if writer and payload is not None and self.server.stopping.is_set():
+                raise RuntimeError('broker stopping before provider mutation')
             actual=super().api(path,payload,writer)
         if '/rulesets/' in path and 'bypass_actors' not in actual:
             observed=self.observation()['rules'].get(path.rsplit('/',1)[-1])
@@ -797,8 +802,12 @@ class PolicyGitHub(queue.GitHub):
     def mutate(self,kind,node,head):
         if self.server.config.get('require_policy_observer',True):
             self.observation()
+        if self.server.stopping.is_set():
+            raise RuntimeError('broker stopping before provider mutation')
         if self.server.replica:
             self.server.replica.sync(force=True)
+            if self.server.stopping.is_set():
+                raise RuntimeError('broker stopping before provider mutation')
             return self.server.replica.send('/provider',{'operation':'queue','kind':kind,'node':node,'head':head})
         return super().mutate(kind,node,head)
 
@@ -827,7 +836,7 @@ def coordinate(server, token_source, api_url):
         except Exception as error:
             # No provider errors, URLs, payloads, credentials or private paths in logs/API.
             server.last_error=type(error).__name__
-            print(json.dumps({'event':'cycle_blocked','error':server.last_error}),flush=True)
+            obs.log_event('cycle_blocked', error=server.last_error)
             server.stopping.wait(min(1,config.get('poll_seconds',5)))
 
 
@@ -964,6 +973,8 @@ def main():
             return 0
         # Initialize schema, triggers, and recover interrupted running jobs ONCE
         # under the exclusive authority lock instead of per-request DDL.
+        if broker_db.has_sidecars(root/'queue.sqlite'):
+            raise ValueError('local SQLite sidecar requires offline recovery')
         with queue.writer(root) as db:
             broker_db.initialize_broker(db)
             admission.classify_inflight(db)
@@ -1064,22 +1075,22 @@ def main():
             classified=0
             classified_ok=False
             synced=False
-            if drained_worker:
+            if drained_http and drained_worker:
                 try:
                     with queue.writer(root) as db:
                         classified=admission.classify_inflight(db)
                     classified_ok=True
                 except (ownership.AuthorityBusy, OSError, sqlite3.Error) as error:
                     obs.log_event('shutdown_classify_failed', error=type(error).__name__)
-            if replica and drained_worker:
-                with server.replica_lock:
-                    try:
-                        replica.sync()
-                        synced=True
-                    except (OSError, sqlite3.Error) as error:
-                        obs.log_event('shutdown_sync_failed', error=type(error).__name__)
-            elif not replica:
-                synced=True
+                if replica:
+                    with server.replica_lock:
+                        try:
+                            replica.sync()
+                            synced=True
+                        except (OSError, sqlite3.Error) as error:
+                            obs.log_event('shutdown_sync_failed', error=type(error).__name__)
+                else:
+                    synced=True
             try:
                 server.server_close()
             except OSError:

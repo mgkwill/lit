@@ -68,7 +68,10 @@ def install_new(staged, destination):
 
 
 def export_checkpoint(root, path, manifest):
+    import broker_db
     source=private_file(root/'queue.sqlite')
+    if broker_db.has_sidecars(source):
+        raise ValueError('export requires a checkpoint database without SQLite sidecars')
     with staging_file(path.parent) as staged:
         with database_readonly(source) as db, closing(sqlite3.connect(staged)) as copy:
             db.backup(copy)
@@ -79,8 +82,9 @@ def export_checkpoint(root, path, manifest):
 
 
 def restore_checkpoint(root, path, manifest, expected):
+    import broker_db
     destination=root/'queue.sqlite'
-    if any(destination.with_name(destination.name+suffix).exists() for suffix in ('','-wal','-shm','-journal')):
+    if os.path.lexists(destination) or broker_db.has_sidecars(destination):
         raise ValueError('restore requires an unused authority database path')
     with staging_file(root) as staged:
         shutil.copyfile(private_file(path),staged)

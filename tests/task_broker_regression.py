@@ -1204,6 +1204,13 @@ class BrokerTests(unittest.TestCase):
         self.assertNotIn('ghp_secretvalue123', buf.getvalue())
         req_id = obs.normalize_request_id('x-lit_claim_v1_abcdef')
         self.assertNotIn('lit_claim_v1_', req_id)
+        for prefix in ('gho_', 'ghu_', 'ghr_', 'ghp_', 'ghs_'):
+            self.assertNotIn(prefix, obs.normalize_request_id(prefix + 'tokenvalue123'))
+        metrics = obs.BrokerMetrics()
+        metrics.record_request('GET', '/status', 500, 0.01, error_code='ghp_secretvalue123')
+        rendered = metrics.render()
+        self.assertNotIn('ghp_secretvalue123', rendered)
+        self.assertIn('code="other_error"', rendered)
         self.assertEqual(obs.normalize_replica_route('/head'), '/head')
         self.assertEqual(obs.normalize_replica_route('/unknown/ghp_secretvalue'), '/other')
 

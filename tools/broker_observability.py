@@ -39,9 +39,11 @@ REPLICA_ROUTES = frozenset((
 ))
 
 _SECRET_MARKER_RE = re.compile(
-    r'(lit_claim_v1_|ghs_|ghp_|github_pat_|BEGIN\s+[A-Z ]+PRIVATE\s+KEY|Bearer\s+)',
+    r'(lit_claim_v1_|gh[spour]_|github_pat_|BEGIN\s+[A-Z ]+PRIVATE\s+KEY|Bearer\s+)',
     re.IGNORECASE,
 )
+
+_SAFE_ERROR_CODE_RE = re.compile(r'^[a-z0-9_]{1,64}$')
 
 FORBIDDEN_LOG_KEYS = frozenset((
     'app_key',
@@ -164,7 +166,12 @@ class BrokerMetrics:
             key = (norm_method, norm_route, status_str)
             self._requests[key] = self._requests.get(key, 0) + 1
             if error_code:
-                ekey = (norm_route, str(error_code)[:64])
+                raw_code = str(error_code)
+                if _SECRET_MARKER_RE.search(raw_code) or not _SAFE_ERROR_CODE_RE.fullmatch(raw_code):
+                    safe_code = 'other_error'
+                else:
+                    safe_code = raw_code
+                ekey = (norm_route, safe_code)
                 self._errors[ekey] = self._errors.get(ekey, 0) + 1
             bkey = (norm_method, norm_route)
             counts = self._latency_buckets.get(bkey)

@@ -5,9 +5,14 @@ journal mode with synchronous=FULL so sidecars (-wal, -shm, -journal) remain
 detectable and rejected by checkpoint, replica, and failover invariants.
 """
 from contextlib import closing
+import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+
+_ASCII_UINT_RE = re.compile(r'^[0-9]+$')
 
 SCHEMA_VERSION = 2
 CORE_SCHEMA_VERSION = 1
@@ -166,10 +171,9 @@ def read_mutation_revision(db):
         row = db.execute("SELECT value FROM metadata WHERE key='mutation_revision'").fetchone()
     except sqlite3.OperationalError:
         return None
-    if not row or not isinstance(row[0], str) or not row[0].isdigit():
+    if not row or not isinstance(row[0], str) or not _ASCII_UINT_RE.fullmatch(row[0]):
         return None
-    value = int(row[0])
-    return value if value >= 0 else None
+    return int(row[0])
 
 
 def read_mutation_revision_path(db_path):
@@ -181,11 +185,51 @@ def read_mutation_revision_path(db_path):
         return read_mutation_revision(db)
 
 
+def logical_digest(db_path):
+    """Compute a deterministic SHA-256 over SQLite schema and table rows.
+
+    Ignores physical page/header differences produced by sqlite3.backup() so
+    equal-revision checkpoints can distinguish harmless rewrites from divergence.
+    """
+    path = Path(db_path)
+    hasher = hashlib.sha256()
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute(f'PRAGMA busy_timeout={BUSY_TIMEOUT_MS}')
+        schema_rows = db.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        ).fetchall()
+        hasher.update(json.dumps(schema_rows, separators=(',', ':')).encode('utf-8'))
+        hasher.update(b'\n')
+        tables = [
+            name for (name,) in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        for table in tables:
+            quoted = '"' + table.replace('"', '""') + '"'
+            hasher.update(table.encode('utf-8'))
+            hasher.update(b'\n')
+            rows = []
+            for row in db.execute(f'SELECT * FROM {quoted}'):
+                encoded = []
+                for col in row:
+                    if isinstance(col, bytes):
+                        encoded.append({'b': col.hex()})
+                    else:
+                        encoded.append(col)
+                rows.append(json.dumps(encoded, sort_keys=True, separators=(',', ':')))
+            for line in sorted(rows):
+                hasher.update(line.encode('utf-8'))
+                hasher.update(b'\n')
+    return hasher.hexdigest()
+
+
 def bump_mutation_revision(db):
     db.execute(_BUMP_SQL)
 
 
-def _install_triggers(db, tables):
+def _install_triggers(db, tables, *, treat_missing_as_repair=False):
     existing_tables = {
         name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
@@ -202,7 +246,7 @@ def _install_triggers(db, tables):
             if actual_sql is None or _normalize_sql(actual_sql) != _normalize_sql(expected_sql):
                 db.execute(f'DROP TRIGGER IF EXISTS {tname}')
                 db.execute(expected_sql)
-                if actual_sql is not None:
+                if actual_sql is not None or treat_missing_as_repair:
                     repaired = True
     return repaired
 
@@ -248,7 +292,9 @@ def initialize_core(db):
     with db:
         db.executescript(_CORE_DDL)
         _ensure_metadata_defaults(db, CORE_SCHEMA_VERSION)
-        repaired = _install_triggers(db, CORE_TABLES)
+        repaired = _install_triggers(
+            db, CORE_TABLES, treat_missing_as_repair=(current_schema_ver is not None)
+        )
         if repaired:
             bump_mutation_revision(db)
         if current_user_ver < CORE_SCHEMA_VERSION:
@@ -259,12 +305,19 @@ def initialize_admission(db):
     """Initialize admission tables and attach mutation triggers to existing broker tables."""
     if read_journal_mode(db) == 'wal':
         raise ValueError('SQLite WAL mode is not permitted for broker authority state')
+    existing_schema = read_schema_version(db)
+    existing_tables = {
+        name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
     with db:
         db.executescript(_ADMISSION_DDL)
-        if read_schema_version(db) is None and _table_exists(db, 'metadata'):
+        if existing_schema is None and _table_exists(db, 'metadata'):
             db.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('mutation_revision', '0')")
-        repaired = _install_triggers(db, ('publications',) + ADMISSION_TABLES)
-        if repaired and _table_exists(db, 'metadata'):
+        preexisting = tuple(t for t in ('publications',) + ADMISSION_TABLES if t in existing_tables)
+        fresh = tuple(t for t in ('publications',) + ADMISSION_TABLES if t not in existing_tables)
+        repaired_old = _install_triggers(db, preexisting, treat_missing_as_repair=(existing_schema is not None))
+        repaired_new = _install_triggers(db, fresh, treat_missing_as_repair=False)
+        if (repaired_old or repaired_new) and _table_exists(db, 'metadata'):
             bump_mutation_revision(db)
 
 
@@ -280,15 +333,21 @@ def initialize_broker(db):
     if read_journal_mode(db) == 'wal':
         raise ValueError('SQLite WAL mode is not permitted for broker authority state')
     previous_version = read_schema_version(db)
+    existing_tables = {
+        name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
     with db:
         db.executescript(_CORE_DDL)
         db.executescript(_PUBLICATION_DDL)
         db.executescript(_ADMISSION_DDL)
         _ensure_metadata_defaults(db, SCHEMA_VERSION)
-        repaired = _install_triggers(db, BROKER_TABLES)
-        # Advance mutation_revision when upgrading schema or repairing drifted triggers
+        preexisting = tuple(t for t in BROKER_TABLES if t in existing_tables)
+        fresh = tuple(t for t in BROKER_TABLES if t not in existing_tables)
+        repaired_old = _install_triggers(db, preexisting, treat_missing_as_repair=(previous_version is not None))
+        repaired_new = _install_triggers(db, fresh, treat_missing_as_repair=False)
+        # Advance mutation_revision when upgrading schema or repairing drifted/missing triggers
         # so the next replica sync persists the repaired authority state.
-        if repaired or (previous_version is not None and previous_version < SCHEMA_VERSION):
+        if repaired_old or repaired_new or (previous_version is not None and previous_version < SCHEMA_VERSION):
             bump_mutation_revision(db)
         if read_user_version(db) < SCHEMA_VERSION:
             db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')

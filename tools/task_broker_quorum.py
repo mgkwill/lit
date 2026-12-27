@@ -189,7 +189,9 @@ class QuorumAuthority(Authority):
             raise ReplicaUnavailable('quorum state changed during the request')
 
     def checkpoint(self, data, previous_data=None):
-        self.validate(data, previous_data=previous_data)
+        status = self.validate(data, previous_data=previous_data)
+        if status == 'identical':
+            return None
         result = zlib.compress(data,level=1)
         if len(result)>MAX_COMPRESSED:
             raise Rejected('checkpoint exceeds quorum storage limit')
@@ -297,9 +299,18 @@ class QuorumAuthority(Authority):
                 raise Rejected('checkpoint revision differs')
             if checksum!=row['sha256']:
                 self.require_free_writer(linear)
-                previous_data = snapshot_bytes(records['snapshot'].data) if 'snapshot' in records else None
+                prev_record = records.get('snapshot')
+                if prev_record is None:
+                    raise Rejected('quorum previous snapshot is missing')
+                previous_data = snapshot_bytes(prev_record.data)
+                if digest(previous_data) != row['sha256']:
+                    raise Rejected('quorum previous snapshot digest differs')
+                linear['snapshot'] = prev_record
+                compressed = self.checkpoint(data, previous_data=previous_data)
+                if compressed is None:
+                    return self.head(row)
                 row.update(revision=row['revision']+1,sha256=checksum)
-                self.commit(linear,{'head':queue.encoded(row).encode(),'snapshot':self.checkpoint(data, previous_data=previous_data)})
+                self.commit(linear,{'head':queue.encoded(row).encode(),'snapshot':compressed})
             return self.head(row)
         if revision!=row['revision']:
             raise Rejected('provider or snapshot revision differs')

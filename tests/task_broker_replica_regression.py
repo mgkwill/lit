@@ -325,10 +325,17 @@ class ReplicaTests(unittest.TestCase):
         auth.request('manager', '/bootstrap', b'{"holder":"primary"}\n' + snap1, 0, -1)
         head = auth.request('primary', '/checkpoint', snap2, 1, 0)
         self.assertEqual(head['revision'], 1)
-        # Authority itself MUST reject a snapshot with a lower mutation_revision
-        # even if epoch and revision match.
+        # Authority itself MUST reject a snapshot with a lower OR equal
+        # mutation_revision (different bytes) even if epoch and revision match.
         with self.assertRaises(replica.Rejected):
             auth.request('primary', '/checkpoint', snap1, 1, 1)
+        with queue.database(broker_root) as db, db:
+            db.execute("INSERT INTO metadata VALUES ('divergent', 'x')")
+            # Force revision back down to high_rev to simulate divergent branch catching up numerically.
+            db.execute("UPDATE metadata SET value=? WHERE key='mutation_revision'", (str(high_rev),))
+        divergent_snap = db_path.read_bytes()
+        with self.assertRaises(replica.Rejected):
+            auth.request('primary', '/checkpoint', divergent_snap, 1, 1)
 
         # Pending flush MUST advance _last_synced_revision watermark.
         class LocalClient:
@@ -370,7 +377,17 @@ class ReplicaTests(unittest.TestCase):
             self.assertGreater(repaired_rev, before)
             with db:
                 db.execute("INSERT INTO tasks VALUES ('repaired', 1)")
-            self.assertGreater(broker_db.read_mutation_revision(db), repaired_rev)
+            after_insert = broker_db.read_mutation_revision(db)
+            self.assertGreater(after_insert, repaired_rev)
+            # Dropping a trigger completely must also repair and advance revision.
+            with db:
+                db.execute('DROP TRIGGER tr_mutrev_tasks_ins')
+            repaired_missing = broker_db.initialize_broker(db)
+            self.assertGreater(repaired_missing, after_insert)
+            # Unicode non-ASCII digits must be rejected as malformed.
+            with db:
+                db.execute("UPDATE metadata SET value='١٢' WHERE key='mutation_revision'")
+            self.assertIsNone(broker_db.read_mutation_revision(db))
 
     def test_mutation_revision_triggers_cover_every_broker_table(self):
         import broker_db

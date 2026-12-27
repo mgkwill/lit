@@ -315,5 +315,5 @@ def run_registration(server):
                            (code, job['id']))
                 save_turn(db, cursor, owner)
         else:
-            queue.output(event='registration_completed', number=spec['number'])
+            queue.output(event='registration_completed', number=spec['number'], ts=queue.utc_timestamp())
         return True
