@@ -73,14 +73,14 @@ class Authority:
             verify_checkpoint(path, self.manifest)
             try:
                 incoming_rev = broker_db.read_mutation_revision_path_strict(path)
-            except ValueError as error:
+            except (ValueError, sqlite3.Error) as error:
                 raise Rejected('malformed incoming mutation revision') from error
             if previous_data is not None:
                 with staging_file(self.root) as prev_path:
                     prev_path.write_bytes(previous_data)
                     try:
                         previous_rev = broker_db.read_mutation_revision_path_strict(prev_path)
-                    except ValueError as error:
+                    except (ValueError, sqlite3.Error) as error:
                         raise Rejected('malformed stored mutation revision') from error
                     if previous_rev is not None:
                         if incoming_rev is None or incoming_rev < previous_rev:

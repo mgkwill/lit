@@ -1305,6 +1305,37 @@ class BrokerTests(unittest.TestCase):
         finally:
             sidecar.unlink()
 
+    def test_shutdown_between_mutate_and_api_marks_cancelled_before_send(self):
+        if str(CLI.parent) not in sys.path:
+            sys.path.insert(0, str(CLI.parent))
+        import github_queue_coordinator as queue
+        import task_broker
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        calls = {'idx': 0, 'sent': 0}
+
+        class FlippingStop:
+            def is_set(self):
+                calls['idx'] += 1
+                return calls['idx'] >= 2
+
+        server = SimpleNamespace(
+            config={'require_policy_observer': False},
+            replica=None,
+            stopping=FlippingStop(),
+        )
+        gh = task_broker.PolicyGitHub(server, self.forge.url, 'fixture-token')
+        with queue.database(self.root / 'cancel-state') as db:
+            with db:
+                db.execute("INSERT INTO proposals VALUES (1, '{}', 'registered', NULL, NULL)")
+            with patch.object(queue.GitHub, 'api', side_effect=lambda *a, **kw: calls.__setitem__('sent', calls['sent'] + 1)):
+                with self.assertRaises(queue.ShutdownCancelled):
+                    queue.action(db, gh, 1, 'enqueue', {'id': 'PR_1', 'headRefOid': 'a' * 40, 'mergeQueueEntry': None})
+            row = db.execute('SELECT status FROM actions WHERE number=1').fetchone()
+            self.assertEqual(row['status'], 'cancelled_before_send')
+            self.assertEqual(calls['sent'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -177,11 +177,10 @@ def read_mutation_revision(db):
 
 
 def read_mutation_revision_strict(db):
-    """Return int revision, None ONLY if the row is absent, or raise ValueError if malformed."""
-    try:
-        row = db.execute("SELECT value FROM metadata WHERE key='mutation_revision'").fetchone()
-    except sqlite3.OperationalError:
+    """Return int revision, None ONLY if table/row is absent, or raise on malformed/unreadable data."""
+    if not _table_exists(db, 'metadata'):
         return None
+    row = db.execute("SELECT value FROM metadata WHERE key='mutation_revision'").fetchone()
     if not row:
         return None
     if not isinstance(row[0], str) or not _ASCII_UINT_RE.fullmatch(row[0]):

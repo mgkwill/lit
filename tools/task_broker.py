@@ -783,14 +783,14 @@ class PolicyGitHub(queue.GitHub):
                 actual=replica.send('/provider',{'operation':'installation'})
             else:
                 if self.server.stopping.is_set():
-                    raise RuntimeError('broker stopping before provider mutation')
+                    raise queue.ShutdownCancelled('broker stopping before provider mutation')
                 replica.sync(force=True)
                 if self.server.stopping.is_set():
-                    raise RuntimeError('broker stopping before provider mutation')
+                    raise queue.ShutdownCancelled('broker stopping before provider mutation')
                 actual=replica.send('/provider',{'operation':'publish','path':path,'payload':payload})
         else:
             if writer and payload is not None and self.server.stopping.is_set():
-                raise RuntimeError('broker stopping before provider mutation')
+                raise queue.ShutdownCancelled('broker stopping before provider mutation')
             actual=super().api(path,payload,writer)
         if '/rulesets/' in path and 'bypass_actors' not in actual:
             observed=self.observation()['rules'].get(path.rsplit('/',1)[-1])

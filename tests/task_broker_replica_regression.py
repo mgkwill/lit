@@ -369,23 +369,38 @@ class ReplicaTests(unittest.TestCase):
         with self.assertRaises(replica.Rejected):
             malformed_auth.validate(snap2, previous_data=bad_snap)
 
+        # Invalid UTF-8 TEXT mutation_revision must also fail closed (never downgrade to None).
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE metadata SET value=CAST(X'ff' AS TEXT) WHERE key='mutation_revision'")
+        utf8_bad_snap = db_path.read_bytes()
+        with self.assertRaises(replica.Rejected):
+            malformed_auth.request('manager', '/bootstrap', b'{"holder":"primary"}\n' + utf8_bad_snap, 0, -1)
+        with self.assertRaises(replica.Rejected):
+            malformed_auth.validate(snap2, previous_data=utf8_bad_snap)
+
         # flush() MUST reject a stale authority reply without explicit unchanged=True.
         stale_reply = dict(br.state)
         class StaleClient:
             def call(inner, route, data=None, epoch=None, revision=None, binary=False):
                 return stale_reply
+        real_client = br.client
         br.client = StaleClient()
         br.pending = snap1
         br._pending_meta = (1, br._file_signature(db_path), '0' * 64)
         with self.assertRaises(replica.ReplicaUnavailable):
             br.flush()
         self.assertEqual(br.pending, snap1)
+        br.client = real_client
+        br.pending = None
+        br._pending_meta = None
 
         # Broken symlink sidecar MUST fail closed (lexists, not exists).
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE metadata SET value=? WHERE key='mutation_revision'", (str(high_rev),))
         sidecar = db_path.with_name('queue.sqlite-wal')
         sidecar.symlink_to(self.root / 'nonexistent-target')
         try:
-            with self.assertRaises(replica.ReplicaUnavailable):
+            with self.assertRaisesRegex(replica.ReplicaUnavailable, 'sidecar'):
                 br.sync()
         finally:
             sidecar.unlink()
@@ -393,7 +408,7 @@ class ReplicaTests(unittest.TestCase):
         # Missing/malformed mutation_revision MUST fail closed.
         with closing(sqlite3.connect(db_path)) as db, db:
             db.execute("UPDATE metadata SET value='not-an-int' WHERE key='mutation_revision'")
-        with self.assertRaises(replica.ReplicaUnavailable):
+        with self.assertRaisesRegex(replica.ReplicaUnavailable, 'revision unavailable'):
             br.sync()
 
     def test_drifted_mutation_trigger_is_repaired_and_advances_revision(self):
