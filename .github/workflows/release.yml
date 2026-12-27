@@ -2,6 +2,12 @@ name: Minisign candidate qualification (disposable keys)
 
 on:
   workflow_call:
+    inputs:
+      include_static_musl:
+        description: Build optional static Linux musl artifacts
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
   # Qualification only. Publishing requires a separately approved workflow.
   push:
@@ -73,7 +79,7 @@ jobs:
           import os, re, tomllib
           with open("Cargo.toml", "rb") as f:
               version = tomllib.load(f)["package"]["version"]
-          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?", version):
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", version):
               raise SystemExit(f"Invalid package version: {version!r}")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               env.write(f"RELEASE_TAG={version}\n")
@@ -135,6 +141,7 @@ jobs:
   # the five primary qualification targets.
   build-static-musl:
     name: Build static musl (optional) ${{ matrix.target }}
+    if: ${{ github.event_name != 'workflow_call' || inputs.include_static_musl }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -184,7 +191,7 @@ jobs:
           import os, re, tomllib
           with open("Cargo.toml", "rb") as f:
               version = tomllib.load(f)["package"]["version"]
-          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?", version):
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", version):
               raise SystemExit(f"Invalid package version: {version!r}")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               env.write(f"RELEASE_TAG={version}\n")

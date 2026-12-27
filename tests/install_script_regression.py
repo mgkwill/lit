@@ -2,7 +2,7 @@
 
 from functools import partial
 import hashlib
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -18,9 +18,21 @@ import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+FIXTURE_COMMIT = 'a' * 40
+WRONG_COMMIT = 'b' * 40
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+class RedirectHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header('Location', 'http://127.0.0.1:1/redirected')
+        self.end_headers()
+
     def log_message(self, format, *args):
         pass
 
@@ -119,7 +131,10 @@ def test_local_checkout_install(checkout, home, fake, outside, root, windows, sc
             assert not (home / '.config/lit').exists()
 
 
-def run_release_install(command, outside, env, windows, install_root, *, version=None, base_url=None, pubkey=None, target=None):
+def run_release_install(
+    command, outside, env, windows, install_root,
+    *, version=None, base_url=None, pubkey=None, source_commit=None, target=None,
+):
     args = list(command)
     if windows:
         args.append('-FromRelease')
@@ -131,6 +146,8 @@ def run_release_install(command, outside, env, windows, install_root, *, version
             args.extend(['-ReleaseBaseUrl', base_url])
         if pubkey is not None:
             args.extend(['-MinisignPubkey', str(pubkey)])
+        if source_commit is not None:
+            args.extend(['-SourceCommit', source_commit])
         if target is not None:
             args.extend(['-Target', target])
     else:
@@ -143,9 +160,50 @@ def run_release_install(command, outside, env, windows, install_root, *, version
             args.extend(['--release-base-url', base_url])
         if pubkey is not None:
             args.extend(['--minisign-pubkey', str(pubkey)])
+        if source_commit is not None:
+            args.extend(['--source-commit', source_commit])
         if target is not None:
             args.extend(['--target', target])
     return subprocess.run(args, cwd=outside, env=env, capture_output=True, text=True, timeout=30)
+
+
+def test_unix_curl_redirect_and_hardening_flags(checkout, outside, root, env):
+    """Verify install.sh invokes curl with -q, --globoff, and HTTPS-only --location."""
+    stub_bin = root / 'curl-stub-bin'
+    stub_bin.mkdir()
+    curl_log = root / 'curl-calls.jsonl'
+    helper = stub_bin / 'curl_stub.py'
+    helper.write_text(
+        'import json, os, sys\n'
+        'from pathlib import Path\n'
+        'args = sys.argv[1:]\n'
+        'with open(os.environ["CURL_LOG"], "a", encoding="utf-8") as fh:\n'
+        '    fh.write(json.dumps(args) + "\\n")\n'
+        'out = args[args.index("--output") + 1]\n'
+        'Path(out).write_bytes(b"stub")\n'
+        'sys.exit(0)\n',
+        encoding='utf-8',
+    )
+    stub_curl = stub_bin / 'curl'
+    stub_curl.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "$@"\n', encoding='utf-8')
+    stub_curl.chmod(0o755)
+    stub_env = dict(env, PATH=str(stub_bin) + os.pathsep + env['PATH'], CURL_LOG=str(curl_log))
+    res = subprocess.run(
+        ['bash', str(checkout / 'install.sh'), '--from-release', '0.1.1',
+         '--root', str(root / 'curl-stub-dest')],
+        cwd=outside, env=stub_env, capture_output=True, text=True, timeout=20,
+    )
+    # Fails at minisign verification because stub payload is not signed — expected!
+    assert res.returncode != 0
+    lines = [json.loads(line) for line in curl_log.read_text(encoding='utf-8').splitlines()]
+    assert len(lines) == 6, len(lines)
+    for args in lines:
+        assert args[0] == '-q', args
+        assert '--globoff' in args, args
+        assert '--location' in args, args
+        assert '--proto' in args and args[args.index('--proto') + 1] == '=https', args
+        assert '--proto-redir' in args and args[args.index('--proto-redir') + 1] == '=https', args
+        assert '--max-redirs' in args and args[args.index('--max-redirs') + 1] == '5', args
 
 
 def test_from_release_install(checkout, home, outside, root, windows, command, env, original):
@@ -176,8 +234,12 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
     _, wrong_pub = make_keypair(key_dir, 'wrong')
     shutil.copyfile(good_pub, checkout / 'keys' / 'openlit.pub')
 
-    def make_release_dir(label, entries=None, *, write_sig=True, write_sums=True,
-                         tamper_archive=False, sums_text=None):
+    def make_release_dir(
+        label, entries=None, *, write_sig=True, write_sums=True, write_sums_sig=True,
+        write_meta=True, write_meta_sig=True, tamper_archive=False, tamper_sums_sig=False,
+        tamper_meta_sig=False, sums_text=None, meta_override=None, meta_version=None,
+        meta_purpose='release-candidate', meta_commit=FIXTURE_COMMIT,
+    ):
         release_dir = root / label
         release_dir.mkdir(exist_ok=True)
         archive_path = release_dir / archive_name
@@ -192,9 +254,34 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
             archive_path.write_bytes(archive_path.read_bytes() + b'tampered')
         if not write_sig:
             (release_dir / f'{archive_name}.minisig').unlink()
+
+        sums_path = release_dir / 'SHA256SUMS'
         if write_sums:
             text = f'{digest}  {archive_name}\n' if sums_text is None else sums_text
-            (release_dir / 'SHA256SUMS').write_bytes(text.encode('utf-8'))
+            sums_path.write_bytes(text.encode('utf-8'))
+            sign_file(good_key, sums_path)
+            if tamper_sums_sig:
+                sig_p = release_dir / 'SHA256SUMS.minisig'
+                sig_p.write_bytes(b'invalid signature\n')
+            if not write_sums_sig:
+                (release_dir / 'SHA256SUMS.minisig').unlink()
+
+        meta_path = release_dir / 'RELEASE.json'
+        if write_meta:
+            meta = meta_override if meta_override is not None else {
+                'product': 'OpenLit',
+                'version': version if meta_version is None else meta_version,
+                'source_commit': meta_commit,
+                'purpose': meta_purpose,
+                'archives': {archive_name: digest},
+            }
+            meta_path.write_bytes((json.dumps(meta, indent=2, sort_keys=True) + '\n').encode('utf-8'))
+            sign_file(good_key, meta_path)
+            if tamper_meta_sig:
+                sig_p = release_dir / 'RELEASE.json.minisig'
+                sig_p.write_bytes(b'invalid signature\n')
+            if not write_meta_sig:
+                (release_dir / 'RELEASE.json.minisig').unlink()
         return release_dir, digest
 
     def serve(folder):
@@ -216,14 +303,15 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
     def assert_not_installed(dest_root):
         assert not (dest_root / 'bin' / bin_name).exists()
 
-    # 1. Valid release fixture over loopback HTTP (explicit version & implicit Cargo.toml version).
+    # 1. Valid release fixture over loopback HTTP (explicit version, commit pin, implicit version).
     valid_dir, valid_digest = make_release_dir('valid-release')
     server, base_url = serve(valid_dir)
     try:
         dest_explicit = root / 'dest-http-explicit'
         res = run_release_install(
             command, outside, env, windows, dest_explicit,
-            version=version, base_url=base_url, pubkey=good_pub, target=target,
+            version=version, base_url=base_url, pubkey=good_pub,
+            source_commit=FIXTURE_COMMIT, target=target,
         )
         assert res.returncode == 0, (res.returncode, res.stdout, res.stderr)
         assert_installed(dest_explicit)
@@ -245,11 +333,38 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
         )
         assert res.returncode != 0
         assert_not_installed(dest_wrong_key)
+
+        # Wrong --source-commit pin must fail closed.
+        dest_wrong_commit = root / 'dest-wrong-commit'
+        res = run_release_install(
+            command, outside, env, windows, dest_wrong_commit,
+            version=version, base_url=base_url, pubkey=good_pub,
+            source_commit=WRONG_COMMIT, target=target,
+        )
+        assert res.returncode != 0
+        assert_not_installed(dest_wrong_commit)
     finally:
         server.shutdown()
         server.server_close()
 
-    # 2. Valid release fixture over file:/// URL.
+    # 2. Loopback HTTP redirects must be rejected.
+    redir_server = ThreadingHTTPServer(('127.0.0.1', 0), RedirectHandler)
+    redir_thread = threading.Thread(target=redir_server.serve_forever, daemon=True)
+    redir_thread.start()
+    try:
+        dest_redir = root / 'dest-redirect'
+        res = run_release_install(
+            command, outside, env, windows, dest_redir,
+            version=version, base_url=f'http://127.0.0.1:{redir_server.server_port}',
+            pubkey=good_pub, target=target,
+        )
+        assert res.returncode != 0
+        assert_not_installed(dest_redir)
+    finally:
+        redir_server.shutdown()
+        redir_server.server_close()
+
+    # 3. Valid release fixture over file:/// URL.
     dest_file = root / 'dest-file'
     res = run_release_install(
         command, outside, env, windows, dest_file,
@@ -258,11 +373,18 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
     assert res.returncode == 0, (res.returncode, res.stdout, res.stderr)
     assert_installed(dest_file)
 
-    # 3. Negative security cases: every single one must fail closed without installing.
+    # 4. Negative security cases: every single one must fail closed without installing.
     bad_cases = [
         ('tampered-archive', dict(tamper_archive=True)),
         ('missing-sig', dict(write_sig=False)),
         ('missing-sums', dict(write_sums=False)),
+        ('missing-sums-sig', dict(write_sums_sig=False)),
+        ('tampered-sums-sig', dict(tamper_sums_sig=True)),
+        ('missing-meta', dict(write_meta=False)),
+        ('missing-meta-sig', dict(write_meta_sig=False)),
+        ('tampered-meta-sig', dict(tamper_meta_sig=True)),
+        ('version-swap', dict(meta_version='0.0.1')),
+        ('qualification-purpose', dict(meta_purpose='qualification')),
         ('checksum-mismatch', dict(sums_text=f'{"0" * 64}  {archive_name}\n')),
         ('duplicate-sums', dict(sums_text=f'{valid_digest}  {archive_name}\n{valid_digest}  {archive_name}\n')),
         ('crlf-sums', dict(sums_text=f'{valid_digest}  {archive_name}\r\n')),
@@ -284,12 +406,28 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
         assert res.returncode != 0, f'Expected rejection for {label}, got exit 0'
         assert_not_installed(dest_bad)
 
-    # 4. Unsafe URL schemes / query / userinfo / traversal must be rejected.
+    # 5. Symlinked destination directory must be refused (M1).
+    if not windows:
+        dest_sym_root = root / 'dest-sym-root'
+        dest_sym_target = root / 'dest-sym-outside'
+        dest_sym_root.mkdir()
+        dest_sym_target.mkdir()
+        (dest_sym_root / 'bin').symlink_to(dest_sym_target)
+        res = run_release_install(
+            command, outside, env, windows, dest_sym_root,
+            version=version, base_url=valid_dir.as_uri(), pubkey=good_pub, target=target,
+        )
+        assert res.returncode != 0
+        assert not (dest_sym_target / 'lit').exists()
+
+    # 6. Unsafe URL schemes / query / userinfo / globs / traversal must be rejected.
     bad_urls = [
         'http://example.com/releases',
         'https://example.com/releases?token=1',
         'https://user@example.com/releases',
         'https://example.com/releases/../evil',
+        'https://example.com/releases/%2e%2e/evil',
+        'https://example.com/{one,two}',
         'ftp://example.com/releases',
     ]
     for idx, bad_url in enumerate(bad_urls):
@@ -301,7 +439,16 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
         assert res.returncode != 0, f'Expected URL rejection for {bad_url}'
         assert_not_installed(dest_url)
 
-    # 5. Release-only flags without --from-release must fail.
+    # 7. Version with '+' build metadata must be rejected consistently (L1).
+    dest_build_ver = root / 'dest-build-ver'
+    res = run_release_install(
+        command, outside, env, windows, dest_build_ver,
+        version='0.1.1+build.1', base_url=valid_dir.as_uri(), pubkey=good_pub, target=target,
+    )
+    assert res.returncode != 0
+    assert_not_installed(dest_build_ver)
+
+    # 8. Release-only flags without --from-release must fail.
     if windows:
         flag_res = subprocess.run(
             command + ['-ReleaseBaseUrl', 'https://example.com/releases'],
@@ -314,6 +461,7 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
             cwd=outside, env=env, capture_output=True, text=True, timeout=20,
         )
         assert flag_res.returncode == 2
+        test_unix_curl_redirect_and_hardening_flags(checkout, outside, root, env)
 
 
 def main():
@@ -358,6 +506,7 @@ def main():
             'home_settings_preserved': True,
             'from_release_verified_install': True,
             'from_release_negative_checks': True,
+            'from_release_metadata_bound': True,
         }, sort_keys=True))
 
 

@@ -19,7 +19,7 @@ def read_version(manifest_path=None):
     data = tomllib.loads(path.read_text(encoding='utf-8'))
     version = data['package']['version']
     if not isinstance(version, str) or not re.fullmatch(
-        r'[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?', version
+        r'[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?', version
     ):
         raise ValueError(f'Invalid package version in {path}: {version!r}')
     return version

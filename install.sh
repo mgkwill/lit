@@ -10,7 +10,8 @@ usage() {
 Usage:
   ./install.sh [--root INSTALL_DIRECTORY]
   ./install.sh --from-release [VERSION] [--root INSTALL_DIRECTORY]
-               [--release-base-url URL] [--minisign-pubkey PATH] [--target TARGET]
+               [--release-base-url URL] [--minisign-pubkey PATH]
+               [--source-commit SHA] [--target TARGET]
 USAGE
 }
 
@@ -68,14 +69,31 @@ validate_target() {
 
 validate_version() {
     local v="$1"
-    local re='^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'
+    # Match SHA256SUMS filename grammar (no '+' build metadata).
+    local re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
     [[ "$v" =~ $re ]] || die "Invalid release version: $v" 2
+}
+
+validate_commit_sha() {
+    local sha="$1"
+    local re='^[a-f0-9]{40}$'
+    [[ "$sha" =~ $re ]] || die "Invalid --source-commit SHA (expected 40 lowercase hex chars): $sha" 2
 }
 
 check_regular_nonempty_file() {
     local path="$1"
     local label="$2"
     [[ -f "$path" && ! -L "$path" && -r "$path" && -s "$path" ]] || die "$label is missing, empty, unreadable, or a symlink: $path" 1
+}
+
+ensure_real_directory() {
+    local path="$1"
+    [[ ! -L "$path" ]] || die "Refusing to install through symlinked directory: $path" 1
+    if [[ -e "$path" ]]; then
+        [[ -d "$path" ]] || die "Destination path is not a directory: $path" 1
+    else
+        mkdir -- "$path"
+    fi
 }
 
 compute_sha256() {
@@ -138,6 +156,87 @@ verify_sha256sums() {
     if [[ "$actual_sha" != "$expected_sha" ]]; then
         die "SHA-256 checksum mismatch for $target_name (expected $expected_sha, got $actual_sha)" 1
     fi
+}
+
+verify_release_metadata() {
+    local metadata_file="$1"
+    local expected_version="$2"
+    local archive_name="$3"
+    local actual_sha="$4"
+    local expected_commit="$5"
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I - "$metadata_file" "$expected_version" "$archive_name" "$actual_sha" "$expected_commit" <<'PYMETA'
+import json
+import re
+import sys
+
+metadata_file, expected_version, archive_name, actual_sha, expected_commit = sys.argv[1:6]
+with open(metadata_file, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+required_keys = {"product", "version", "source_commit", "purpose", "archives"}
+if not isinstance(data, dict) or set(data.keys()) != required_keys:
+    raise SystemExit("RELEASE.json schema mismatch")
+if data["product"] != "OpenLit":
+    raise SystemExit(f"RELEASE.json product mismatch: {data['product']!r}")
+if data["version"] != expected_version:
+    raise SystemExit(f"RELEASE.json version mismatch (expected {expected_version!r}, got {data['version']!r})")
+if data["purpose"] != "release-candidate":
+    raise SystemExit(f"RELEASE.json purpose is not release-candidate: {data['purpose']!r}")
+source_commit = data["source_commit"]
+if not isinstance(source_commit, str) or not re.fullmatch(r"[a-f0-9]{40}", source_commit):
+    raise SystemExit("RELEASE.json source_commit is invalid")
+if expected_commit and source_commit != expected_commit:
+    raise SystemExit(f"RELEASE.json source_commit mismatch (expected {expected_commit}, got {source_commit})")
+archives = data["archives"]
+if not isinstance(archives, dict) or not archives:
+    raise SystemExit("RELEASE.json archives map is missing or empty")
+for name, digest in archives.items():
+    if (
+        not isinstance(name, str)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", name)
+        or name.startswith(".")
+        or ".." in name
+    ):
+        raise SystemExit(f"RELEASE.json contains unsafe archive key: {name!r}")
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise SystemExit(f"RELEASE.json contains invalid digest for {name!r}")
+if archive_name not in archives:
+    raise SystemExit(f"RELEASE.json does not list {archive_name}")
+if archives[archive_name] != actual_sha:
+    raise SystemExit(
+        f"RELEASE.json digest mismatch for {archive_name} (expected {archives[archive_name]}, got {actual_sha})"
+    )
+PYMETA
+        return
+    fi
+
+    if command -v jq >/dev/null 2>&1; then
+        jq -e \
+            --arg ver "$expected_version" \
+            --arg arch "$archive_name" \
+            --arg sha "$actual_sha" \
+            --arg commit "$expected_commit" \
+            '
+            type == "object"
+            and (keys | sort) == ["archives", "product", "purpose", "source_commit", "version"]
+            and .product == "OpenLit"
+            and .version == $ver
+            and .purpose == "release-candidate"
+            and (.source_commit | type == "string" and test("^[a-f0-9]{40}$"))
+            and ($commit == "" or .source_commit == $commit)
+            and (.archives | type == "object" and length > 0)
+            and (.archives | to_entries | all(
+                (.key | test("^[A-Za-z0-9._-]+$") and (startswith(".") | not) and (contains("..") | not))
+                and (.value | type == "string" and test("^[a-f0-9]{64}$"))
+            ))
+            and .archives[$arch] == $sha
+            ' "$metadata_file" >/dev/null || die 'Signed RELEASE.json validation failed.' 1
+        return
+    fi
+
+    die 'python3 or jq is required to verify signed RELEASE.json metadata.' 1
 }
 
 extract_verified_archive() {
@@ -209,8 +308,11 @@ PYEXTRACT
     fi
 
     # Fallback when python3 is absent: strictly validate with tar before streaming
-    # each allowlisted regular file directly to a newly created file.
-    local verbose_list plain_list entry seen_entries='|' count=0
+    # each allowlisted regular file directly with hard per-file and aggregate size caps.
+    local max_file_bytes=134217728
+    local max_total_bytes=268435456
+    local cap_bytes=$((max_file_bytes + 1))
+    local verbose_list plain_list entry seen_entries='|' count=0 total_bytes=0 file_bytes=0
     verbose_list="$(tar -tvzf "$archive_path")" || die 'Failed to list release archive.' 1
     plain_list="$(tar -tzf "$archive_path")" || die 'Failed to read release archive entries.' 1
 
@@ -251,8 +353,16 @@ EOF
         (
             set -C
             umask 077
-            tar -xOf "$archive_path" -- "$name" > "$dest_dir/$name"
+            tar -xOf "$archive_path" -- "$name" | head -c "$cap_bytes" > "$dest_dir/$name"
         ) || die "Failed to extract $name from release archive." 1
+        file_bytes="$(wc -c < "$dest_dir/$name" | tr -d '[:space:]')"
+        if [[ "$file_bytes" -gt "$max_file_bytes" ]]; then
+            die "Archive entry $name exceeds maximum allowed size." 1
+        fi
+        total_bytes=$((total_bytes + file_bytes))
+        if [[ "$total_bytes" -gt "$max_total_bytes" ]]; then
+            die 'Archive exceeds maximum allowed extracted size.' 1
+        fi
     done
     chmod 0755 "$dest_dir/lit"
     chmod 0644 "$dest_dir/LICENSE" "$dest_dir/NOTICE.md" "$dest_dir/THIRD_PARTY_NOTICES.txt"
@@ -263,10 +373,12 @@ version_arg=''
 root_dir=''
 release_base_url=''
 minisign_pubkey=''
+source_commit=''
 target_arg=''
 seen_root=0
 seen_base_url=0
 seen_pubkey=0
+seen_commit=0
 seen_target=0
 
 while [[ $# -gt 0 ]]; do
@@ -307,6 +419,12 @@ while [[ $# -gt 0 ]]; do
             seen_pubkey=1
             shift 2
             ;;
+        --source-commit)
+            [[ "$seen_commit" -eq 0 && $# -ge 2 && -n "$2" ]] || { usage; exit 2; }
+            source_commit="$2"
+            seen_commit=1
+            shift 2
+            ;;
         --target)
             [[ "$seen_target" -eq 0 && $# -ge 2 && -n "$2" ]] || { usage; exit 2; }
             target_arg="$2"
@@ -321,7 +439,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$from_release" -eq 0 ]]; then
-    if [[ "$seen_base_url" -ne 0 || "$seen_pubkey" -ne 0 || "$seen_target" -ne 0 ]]; then
+    if [[ "$seen_base_url" -ne 0 || "$seen_pubkey" -ne 0 || "$seen_commit" -ne 0 || "$seen_target" -ne 0 ]]; then
         usage
         exit 2
     fi
@@ -347,6 +465,10 @@ fi
 version="${version_arg#v}"
 validate_version "$version"
 
+if [[ -n "$source_commit" ]]; then
+    validate_commit_sha "$source_commit"
+fi
+
 if [[ -n "$target_arg" ]]; then
     target="$target_arg"
 else
@@ -367,14 +489,15 @@ else
     base_url="$release_base_url"
 fi
 
-# Reject whitespace, control characters, query/fragment, userinfo, backslashes, and traversal segments.
-bad_chars_re='[[:space:][:cntrl:]\\?#@]'
+# Reject whitespace, control characters, query/fragment, userinfo, backslashes, curl globs, and traversal segments.
+bad_chars_re='[[:space:][:cntrl:]\\?#@{}]'
 if [[ "$base_url" =~ $bad_chars_re ]]; then
     die "Invalid release base URL: $base_url" 2
 fi
-case "$base_url" in
-    *"/../"*|*/..)
-        die "Release base URL must not contain parent-directory traversal: $base_url" 2
+base_url_lower="$(printf '%s' "$base_url" | tr '[:upper:]' '[:lower:]')"
+case "$base_url_lower" in
+    *"/../"*|*/..|*"/./"*|*/.|*"%2e%2e"*|*"%2f"*)
+        die "Release base URL must not contain path traversal or encoded separators: $base_url" 2
         ;;
 esac
 
@@ -387,8 +510,16 @@ https_re='^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:]]*)?$'
 loopback_http_re='^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/[^[:space:]]*)?$'
 file_url_re='^file:///[^[:space:]]*$'
 
+# Reject bracket characters outside the exact IPv6 loopback host [::1].
+url_no_ipv6_loopback="${base_url#http://[::1]}"
+case "$url_no_ipv6_loopback" in
+    *'['*|*']'*)
+        die "Release base URL must not contain curl glob brackets: $base_url" 2
+        ;;
+esac
+
 if [[ "$base_url" =~ $https_re ]]; then
-    curl_proto_args=(--proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5)
+    curl_proto_args=(--proto '=https' --proto-redir '=https' --tlsv1.2 --location --max-redirs 5)
 elif [[ "$base_url" =~ $loopback_http_re ]]; then
     curl_proto_args=(--proto '=http' --max-redirs 0)
 elif [[ "$base_url" =~ $file_url_re ]]; then
@@ -413,20 +544,21 @@ if [[ -z "$install_root" ]]; then
 fi
 
 archive_name="openlit-${version}-${target}.tar.gz"
-sig_name="${archive_name}.minisig"
+archive_sig_name="${archive_name}.minisig"
 sums_name='SHA256SUMS'
+sums_sig_name='SHA256SUMS.minisig'
+release_name='RELEASE.json'
+release_sig_name='RELEASE.json.minisig'
 
 tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/openlit-release.XXXXXX")"
 chmod 700 "$tmpdir"
-staged_files=''
+staged_files=()
 cleanup() {
     local f
-    if [[ -n "$staged_files" ]]; then
-        while IFS= read -r f; do
-            [[ -n "$f" ]] && rm -f -- "$f"
-        done <<EOF
-$staged_files
-EOF
+    if [[ ${#staged_files[@]} -gt 0 ]]; then
+        for f in "${staged_files[@]}"; do
+            rm -f -- "$f"
+        done
     fi
     rm -rf -- "$tmpdir"
 }
@@ -436,28 +568,42 @@ download_asset() {
     local name="$1"
     local dest="$tmpdir/$name"
     local url="${base_url}/${name}"
-    curl "${curl_proto_args[@]}" --fail --silent --show-error \
+    # -q must be first to ignore ambient .curlrc; --globoff disables curl URL expansion.
+    curl -q --globoff "${curl_proto_args[@]}" --fail --silent --show-error \
         --connect-timeout 15 --max-time 120 --max-filesize 268435456 \
         --output "$dest" -- "$url"
     check_regular_nonempty_file "$dest" "Downloaded $name"
 }
 
 download_asset "$archive_name"
-download_asset "$sig_name"
+download_asset "$archive_sig_name"
 download_asset "$sums_name"
+download_asset "$sums_sig_name"
+download_asset "$release_name"
+download_asset "$release_sig_name"
 
 archive_path="$tmpdir/$archive_name"
-sig_path="$tmpdir/$sig_name"
+archive_sig_path="$tmpdir/$archive_sig_name"
 sums_path="$tmpdir/$sums_name"
+sums_sig_path="$tmpdir/$sums_sig_name"
+release_path="$tmpdir/$release_name"
+release_sig_path="$tmpdir/$release_sig_name"
 
-# 1. Verify Minisign signature against the pinned public key BEFORE trusting checksums or extracting.
-if ! minisign -V -H -q -p "$pubkey_path" -x "$sig_path" -m "$archive_path"; then
+# 1. Authenticate archive, SHA256SUMS, and RELEASE.json BEFORE parsing metadata or extracting.
+if ! minisign -V -H -q -p "$pubkey_path" -x "$archive_sig_path" -m "$archive_path"; then
     die "Minisign signature verification failed for $archive_name." 1
 fi
+if ! minisign -V -H -q -p "$pubkey_path" -x "$sums_sig_path" -m "$sums_path"; then
+    die "Minisign signature verification failed for $sums_name." 1
+fi
+if ! minisign -V -H -q -p "$pubkey_path" -x "$release_sig_path" -m "$release_path"; then
+    die "Minisign signature verification failed for $release_name." 1
+fi
 
-# 2. Verify SHA-256 digest against SHA256SUMS.
+# 2. Verify SHA-256 digest and signed release metadata bind the archive to the requested version.
 actual_sha="$(compute_sha256 "$archive_path")"
 verify_sha256sums "$sums_path" "$archive_name" "$actual_sha"
+verify_release_metadata "$release_path" "$version" "$archive_name" "$actual_sha" "$source_commit"
 
 # 3. Validate every archive entry and extract into an isolated temporary directory.
 extract_dir="$tmpdir/extract"
@@ -468,22 +614,31 @@ for expected_file in lit LICENSE NOTICE.md THIRD_PARTY_NOTICES.txt; do
     check_regular_nonempty_file "$extract_dir/$expected_file" "Extracted $expected_file"
 done
 
-# 4. Install atomically via staged temp files so destination symlinks are never followed.
+# 4. Ensure destination directories are real directories (not symlinks) and install atomically.
+if [[ ! -d "$install_root" ]]; then
+    mkdir -p -- "$install_root"
+fi
 bin_dir="$install_root/bin"
-doc_dir="$install_root/share/doc/openlit"
-mkdir -p -- "$bin_dir" "$doc_dir"
+share_dir="$install_root/share"
+doc_parent="$share_dir/doc"
+doc_dir="$doc_parent/openlit"
+ensure_real_directory "$bin_dir"
+ensure_real_directory "$share_dir"
+ensure_real_directory "$doc_parent"
+ensure_real_directory "$doc_dir"
 
 atomic_install() {
     local src="$1"
     local dir="$2"
     local name="$3"
     local mode="$4"
+    local dest="$dir/$name"
+    [[ ! -d "$dest" ]] || die "Refusing to replace directory with file: $dest" 1
     local tmp
     tmp="$(mktemp "$dir/.${name}.tmp.XXXXXX")"
-    staged_files="${staged_files}${tmp}
-"
+    staged_files+=("$tmp")
     install -m "$mode" -- "$src" "$tmp"
-    mv -f -- "$tmp" "$dir/$name"
+    mv -f -- "$tmp" "$dest"
 }
 
 atomic_install "$extract_dir/lit" "$bin_dir" 'lit' '0755'

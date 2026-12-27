@@ -111,12 +111,13 @@ jobs:
         with:
           python-version: '3.12'
       - name: Read release version from Cargo.toml
+        shell: bash
         run: |
           python - <<'PYVER'
           import os, re, tomllib
           with open("Cargo.toml", "rb") as f:
               version = tomllib.load(f)["package"]["version"]
-          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?", version):
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", version):
               raise SystemExit(f"Invalid package version: {version!r}")
           target = os.environ["TARGET"]
           extension = os.environ["EXTENSION"]
@@ -124,14 +125,12 @@ jobs:
               env.write(f"RELEASE_VERSION={version}\n")
               env.write(f"ARCHIVE=openlit-{version}-{target}.{extension}\n")
           PYVER
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - name: Build reviewed source without a shared build cache
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain)"
+          rustup toolchain install 1.100.0 --profile minimal --target "$TARGET"
+          rustup override set 1.100.0
           cargo build --locked --release --target "$TARGET"
           cargo test --locked --release --target "$TARGET" --test signature_vectors
           python -B tools/release_dependency_notices.py --check
@@ -188,12 +187,13 @@ jobs:
         with:
           python-version: '3.12'
       - name: Read release version from Cargo.toml
+        shell: bash
         run: |
           python - <<'PYVER'
           import os, re, tomllib
           with open("Cargo.toml", "rb") as f:
               version = tomllib.load(f)["package"]["version"]
-          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?", version):
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", version):
               raise SystemExit(f"Invalid package version: {version!r}")
           target = os.environ["TARGET"]
           extension = os.environ["EXTENSION"]

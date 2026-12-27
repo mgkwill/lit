@@ -65,7 +65,7 @@ jobs:
           import os, re, tomllib
           with open("Cargo.toml", "rb") as f:
               version = tomllib.load(f)["package"]["version"]
-          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?", version):
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", version):
               raise SystemExit(f"Invalid package version: {version!r}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"version={version}\n")

@@ -7,6 +7,7 @@ param(
     [string]$Version,
     [string]$ReleaseBaseUrl,
     [string]$MinisignPubkey,
+    [string]$SourceCommit,
     [string]$Target
 )
 
@@ -27,6 +28,21 @@ function Assert-RegularNonEmptyFile {
     }
     if ($item.Length -le 0) {
         throw "$Label is empty: $Path"
+    }
+}
+
+function Assert-RealDirectory {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        $item = Get-Item -LiteralPath $Path -Force
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to install through symlink or junction: $Path"
+        }
+        if (-not $item.PSIsContainer) {
+            throw "Destination path is not a directory: $Path"
+        }
+    } else {
+        [void][System.IO.Directory]::CreateDirectory($Path)
     }
 }
 
@@ -176,6 +192,68 @@ function Verify-Sha256Sums {
     }
 }
 
+function Verify-ReleaseMetadata {
+    param(
+        [Parameter(Mandatory = $true)][string]$MetadataPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion,
+        [Parameter(Mandatory = $true)][string]$ArchiveName,
+        [Parameter(Mandatory = $true)][string]$ActualSha256,
+        [string]$ExpectedCommit
+    )
+    $raw = [System.IO.File]::ReadAllText($MetadataPath, [System.Text.UTF8Encoding]::new($false, $true))
+    $data = $raw | ConvertFrom-Json
+    if ($null -eq $data -or $data -isnot [pscustomobject]) {
+        throw 'RELEASE.json schema mismatch.'
+    }
+    $keys = @($data.PSObject.Properties.Name | Sort-Object)
+    $expectedKeys = @('archives', 'product', 'purpose', 'source_commit', 'version')
+    if (($keys -join ',') -cne ($expectedKeys -join ',')) {
+        throw 'RELEASE.json schema mismatch.'
+    }
+    if ($data.product -cne 'OpenLit') {
+        throw "RELEASE.json product mismatch: $($data.product)"
+    }
+    if ($data.version -cne $ExpectedVersion) {
+        throw "RELEASE.json version mismatch (expected $ExpectedVersion, got $($data.version))"
+    }
+    if ($data.purpose -cne 'release-candidate') {
+        throw "RELEASE.json purpose is not release-candidate: $($data.purpose)"
+    }
+    if ($data.source_commit -isnot [string] -or $data.source_commit -cnotmatch '^[a-f0-9]{40}$') {
+        throw 'RELEASE.json source_commit is invalid.'
+    }
+    if ($ExpectedCommit -and $data.source_commit -cne $ExpectedCommit) {
+        throw "RELEASE.json source_commit mismatch (expected $ExpectedCommit, got $($data.source_commit))"
+    }
+    if ($null -eq $data.archives -or $data.archives -isnot [pscustomobject]) {
+        throw 'RELEASE.json archives map is missing or invalid.'
+    }
+    $archiveProps = @($data.archives.PSObject.Properties)
+    if ($archiveProps.Count -eq 0) {
+        throw 'RELEASE.json archives map is empty.'
+    }
+    $matched = $null
+    foreach ($prop in $archiveProps) {
+        $k = $prop.Name
+        $v = $prop.Value
+        if ($k -cnotmatch '^[A-Za-z0-9._-]+$' -or $k.StartsWith('.') -or $k.Contains('..')) {
+            throw "RELEASE.json contains unsafe archive key: $k"
+        }
+        if ($v -isnot [string] -or $v -cnotmatch '^[a-f0-9]{64}$') {
+            throw "RELEASE.json contains invalid digest for $k"
+        }
+        if ($k -ceq $ArchiveName) {
+            $matched = $v
+        }
+    }
+    if ($null -eq $matched) {
+        throw "RELEASE.json does not list $ArchiveName"
+    }
+    if ($matched -cne $ActualSha256) {
+        throw "RELEASE.json digest mismatch for $ArchiveName (expected $matched, got $ActualSha256)"
+    }
+}
+
 function Expand-VerifiedZip {
     param(
         [Parameter(Mandatory = $true)][string]$ArchivePath,
@@ -263,6 +341,9 @@ function Install-FileAtomically {
         [Parameter(Mandatory = $true)][string]$FileName
     )
     $destPath = Join-Path $DestinationDir $FileName
+    if (Test-Path -LiteralPath $destPath -PathType Container) {
+        throw "Refusing to replace directory with file: $destPath"
+    }
     $stagedPath = Join-Path $DestinationDir (".$FileName.tmp.$([System.Guid]::NewGuid().ToString('N'))")
     try {
         [System.IO.File]::Copy($SourcePath, $stagedPath, $false)
@@ -279,8 +360,8 @@ function Install-FileAtomically {
 }
 
 if (-not $FromRelease) {
-    if ($Version -or $ReleaseBaseUrl -or $MinisignPubkey -or $Target) {
-        throw 'Flags -Version, -ReleaseBaseUrl, -MinisignPubkey, and -Target require -FromRelease.'
+    if ($Version -or $ReleaseBaseUrl -or $MinisignPubkey -or $SourceCommit -or $Target) {
+        throw 'Flags -Version, -ReleaseBaseUrl, -MinisignPubkey, -SourceCommit, and -Target require -FromRelease.'
     }
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         throw 'Cargo is required. Install Rust and the C++ build tools, then try again.'
@@ -303,8 +384,13 @@ $resolvedVersion = if ($Version) { $Version } else { Read-CargoVersion }
 if ($resolvedVersion.StartsWith('v')) {
     $resolvedVersion = $resolvedVersion.Substring(1)
 }
-if ($resolvedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+# Match SHA256SUMS filename grammar (no '+' build metadata).
+if ($resolvedVersion -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
     throw "Invalid release version: $resolvedVersion"
+}
+
+if ($SourceCommit -and $SourceCommit -cnotmatch '^[a-f0-9]{40}$') {
+    throw "Invalid -SourceCommit SHA (expected 40 lowercase hex chars): $SourceCommit"
 }
 
 $resolvedTarget = if ($Target) { $Target } else { 'x86_64-pc-windows-msvc' }
@@ -316,15 +402,27 @@ $pubkeyPath = if ($MinisignPubkey) { $MinisignPubkey } else { Join-Path $PSScrip
 Assert-RegularNonEmptyFile -Path $pubkeyPath -Label 'Minisign public key'
 
 $baseUrl = if ($ReleaseBaseUrl) { $ReleaseBaseUrl } else { "https://github.com/mgkwill/lit/releases/download/v$resolvedVersion" }
-if ($baseUrl -match '[\s\x00-\x1F\x7F\\?#@]' -or $baseUrl -match '(/\.\./|/\.\.$)') {
+$lowerUrl = $baseUrl.ToLowerInvariant()
+if (
+    $baseUrl -match '[\s\x00-\x1F\x7F\\?#@{}]' -or
+    $lowerUrl -match '(/\.\./|/\.\.$|/\./|/\.$|%2e%2e|%2f)'
+) {
     throw "Invalid release base URL: $baseUrl"
 }
 $baseUrl = $baseUrl.TrimEnd('/')
-$urlMode = if ($baseUrl -match '^https://[A-Za-z0-9.-]+(:[0-9]+)?(/.*)?$') {
+$urlNoIpv6Loopback = if ($baseUrl.StartsWith('http://[::1]', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $baseUrl.Substring('http://[::1]'.Length)
+} else {
+    $baseUrl
+}
+if ($urlNoIpv6Loopback.Contains('[') -or $urlNoIpv6Loopback.Contains(']')) {
+    throw "Release base URL must not contain brackets outside IPv6 loopback host: $baseUrl"
+}
+$urlMode = if ($baseUrl -match '^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^\s]*)?$') {
     'https'
-} elseif ($baseUrl -match '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$') {
+} elseif ($baseUrl -match '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/[^\s]*)?$') {
     'http'
-} elseif ($baseUrl -match '^file:///.*$') {
+} elseif ($baseUrl -match '^file:///[^\s]*$') {
     'file'
 } else {
     throw "Release base URL must use https://, loopback http://, or file:///: $baseUrl"
@@ -345,29 +443,47 @@ $effectiveRoot = if ($InstallRoot) {
 }
 
 $archiveName = "openlit-$resolvedVersion-$resolvedTarget.zip"
-$sigName = "$archiveName.minisig"
+$archiveSigName = "$archiveName.minisig"
 $sumsName = 'SHA256SUMS'
+$sumsSigName = 'SHA256SUMS.minisig'
+$releaseName = 'RELEASE.json'
+$releaseSigName = 'RELEASE.json.minisig'
 
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("openlit-release-" + [System.Guid]::NewGuid().ToString('N'))
 [void][System.IO.Directory]::CreateDirectory($tmpDir)
 try {
     $archivePath = Join-Path $tmpDir $archiveName
-    $sigPath = Join-Path $tmpDir $sigName
+    $archiveSigPath = Join-Path $tmpDir $archiveSigName
     $sumsPath = Join-Path $tmpDir $sumsName
+    $sumsSigPath = Join-Path $tmpDir $sumsSigName
+    $releasePath = Join-Path $tmpDir $releaseName
+    $releaseSigPath = Join-Path $tmpDir $releaseSigName
 
     Download-ReleaseAsset -BaseUrl $baseUrl -AssetName $archiveName -Destination $archivePath -Mode $urlMode
-    Download-ReleaseAsset -BaseUrl $baseUrl -AssetName $sigName -Destination $sigPath -Mode $urlMode
+    Download-ReleaseAsset -BaseUrl $baseUrl -AssetName $archiveSigName -Destination $archiveSigPath -Mode $urlMode
     Download-ReleaseAsset -BaseUrl $baseUrl -AssetName $sumsName -Destination $sumsPath -Mode $urlMode
+    Download-ReleaseAsset -BaseUrl $baseUrl -AssetName $sumsSigName -Destination $sumsSigPath -Mode $urlMode
+    Download-ReleaseAsset -BaseUrl $baseUrl -AssetName $releaseName -Destination $releasePath -Mode $urlMode
+    Download-ReleaseAsset -BaseUrl $baseUrl -AssetName $releaseSigName -Destination $releaseSigPath -Mode $urlMode
 
-    # 1. Verify Minisign signature BEFORE trusting checksums or extracting.
-    & minisign -V -H -q -p $pubkeyPath -x $sigPath -m $archivePath
+    # 1. Authenticate archive, SHA256SUMS, and RELEASE.json BEFORE parsing metadata or extracting.
+    & minisign -V -H -q -p $pubkeyPath -x $archiveSigPath -m $archivePath
     if ($LASTEXITCODE -ne 0) {
         throw "Minisign signature verification failed for $archiveName."
     }
+    & minisign -V -H -q -p $pubkeyPath -x $sumsSigPath -m $sumsPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "Minisign signature verification failed for $sumsName."
+    }
+    & minisign -V -H -q -p $pubkeyPath -x $releaseSigPath -m $releasePath
+    if ($LASTEXITCODE -ne 0) {
+        throw "Minisign signature verification failed for $releaseName."
+    }
 
-    # 2. Verify SHA-256 digest against SHA256SUMS.
+    # 2. Verify SHA-256 digest and signed release metadata bind the archive to the requested version.
     $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     Verify-Sha256Sums -SumsPath $sumsPath -ArchiveName $archiveName -ActualSha256 $actualSha
+    Verify-ReleaseMetadata -MetadataPath $releasePath -ExpectedVersion $resolvedVersion -ArchiveName $archiveName -ActualSha256 $actualSha -ExpectedCommit $SourceCommit
 
     # 3. Validate every zip entry and extract to an isolated directory.
     $extractDir = Join-Path $tmpDir 'extract'
@@ -378,11 +494,18 @@ try {
         Assert-RegularNonEmptyFile -Path (Join-Path $extractDir $name) -Label "Extracted $name"
     }
 
-    # 4. Install atomically into bin and share/doc/openlit.
+    # 4. Ensure destination directories are real directories (not symlinks/junctions) and install atomically.
+    if (-not (Test-Path -LiteralPath $effectiveRoot)) {
+        [void][System.IO.Directory]::CreateDirectory($effectiveRoot)
+    }
     $binDir = Join-Path $effectiveRoot 'bin'
-    $docDir = Join-Path $effectiveRoot 'share\doc\openlit'
-    [void][System.IO.Directory]::CreateDirectory($binDir)
-    [void][System.IO.Directory]::CreateDirectory($docDir)
+    $shareDir = Join-Path $effectiveRoot 'share'
+    $docParent = Join-Path $shareDir 'doc'
+    $docDir = Join-Path $docParent 'openlit'
+    Assert-RealDirectory -Path $binDir
+    Assert-RealDirectory -Path $shareDir
+    Assert-RealDirectory -Path $docParent
+    Assert-RealDirectory -Path $docDir
 
     Install-FileAtomically -SourcePath (Join-Path $extractDir 'lit.exe') -DestinationDir $binDir -FileName 'lit.exe'
     foreach ($notice in @('LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.txt')) {
