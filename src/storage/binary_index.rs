@@ -278,7 +278,7 @@ fn open_regular_nofollow(path: &Path) -> Result<File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .map_err(|e| format!("Failed to open {}: {e}", path.display()))
     }

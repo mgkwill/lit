@@ -124,7 +124,8 @@ fn glob_to_regex(pattern: &str, anchored: bool) -> String {
                     out.push('[');
                     let mut j = i + 1;
                     if j < close && (chars[j] == '!' || chars[j] == '^') {
-                        out.push('^');
+                        // Exclude `/` in negated classes so `[!x]` cannot cross directory boundaries.
+                        out.push_str("^/");
                         j += 1;
                     }
                     while j < close {
@@ -471,6 +472,14 @@ mod tests {
         // Literal `#` and `!` characters do NOT behave as ignore comments/negations.
         let hash_file = WatchFilter::compile("#notes.txt").unwrap();
         assert!(hash_file.matches("#notes.txt"));
+
+        // Negated character class must NOT cross `/`.
+        let neg = WatchFilter::compile("src/[!x]*.rs").unwrap();
+        assert!(neg.matches("src/main.rs"));
+        assert!(!neg.matches("src/x.rs"));
+        let neg_slash = WatchFilter::compile("src[!x]main.rs").unwrap();
+        assert!(!neg_slash.matches("src/main.rs"));
+        assert!(neg_slash.matches("src_main.rs"));
     }
 
     #[test]

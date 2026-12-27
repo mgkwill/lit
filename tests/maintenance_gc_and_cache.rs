@@ -126,21 +126,28 @@ fn corrupt_stale_oversized_and_trailing_cache_never_fails_status_or_mutates_inde
     assert_eq!(s_flip["clean"], true);
     assert_eq!(fs::read(&index_path).unwrap(), original_index);
 
-    // 4. Corrupt huge entry count header (OOM bomb)
+    // 4. Corrupt huge entry count header (OOM bomb) WITH valid payload checksum
+    // so the entry-count guard itself is exercised independently of the checksum check.
     let mut bomb = Vec::new();
     bomb.extend_from_slice(b"LITX");
     bomb.extend_from_slice(&3u32.to_be_bytes());
-    bomb.extend_from_slice(&[0x11u8; 32]);
+    let idx_digest = lit::storage::binary_index::StatCache::digest_index_bytes(&original_index);
+    bomb.extend_from_slice(&idx_digest);
     bomb.extend_from_slice(&u32::MAX.to_be_bytes());
-    bomb.extend_from_slice(&[0x22u8; 32]);
+    let bomb_csum = lit::storage::binary_index::StatCache::digest_index_bytes(&bomb);
+    bomb.extend_from_slice(&bomb_csum);
     fs::write(&cache_path, &bomb).unwrap();
     let s4 = f.run(&["status"]);
     assert_eq!(s4["clean"], true);
     assert_eq!(fs::read(&index_path).unwrap(), original_index);
 
-    // 5. Stale cache bound to a different index digest
+    // 5. Stale cache bound to a different index digest WITH valid payload checksum
+    // so the index-digest binding guard itself is exercised.
     let mut stale = fs::read(&cache_path).unwrap();
+    let body_len = stale.len() - 32;
     stale[10] ^= 0xFF;
+    let stale_csum = lit::storage::binary_index::StatCache::digest_index_bytes(&stale[..body_len]);
+    stale[body_len..].copy_from_slice(&stale_csum);
     fs::write(&cache_path, &stale).unwrap();
     fs::write(f.repo.join("hello.txt"), "changed content\n").unwrap();
     let s5 = f.run(&["status"]);
@@ -503,7 +510,7 @@ fn gc_prune_preserves_all_roots_and_sweeps_only_unreachable() {
     )
     .unwrap();
 
-    // 6. Active transaction checkpoint blob (valid UUID v4 + valid regular file mode 0o100644).
+    // 6. Active transaction checkpoint blob (valid UUID v4 + permission bits 0o644 matching transaction.rs).
     let tx_blob = store
         .write(&Object::Blob(Blob::new(b"tx checkpoint blob".to_vec())))
         .unwrap();
@@ -516,7 +523,7 @@ fn gc_prune_preserves_all_roots_and_sweeps_only_unreachable() {
             "branch": "main",
             "branch_ref": format!("{base_commit}\n").into_bytes(),
             "tracked": {
-                "tx.txt": { "blob": tx_blob.to_string(), "mode": 0o100644u32 }
+                "tx.txt": { "blob": tx_blob.to_string(), "mode": 0o644u32 }
             }
         }
     });
@@ -613,10 +620,53 @@ fn gc_prune_fails_closed_on_corrupt_or_incomplete_metadata_and_unsupported_forma
     assert!(lit::commands::gc::execute_in_with_options(&f.repo, true, false, true).is_err());
     fs::remove_file(&refs_enc).unwrap();
 
+    // H2: Typed reachability rejects a branch ref pointing to a blob.
+    let bad_branch = f.repo.join(".lit/refs/heads/badtype");
+    fs::write(&bad_branch, format!("{orphan}\n")).unwrap();
+    assert!(f.run_err(&["gc", "--prune"]).contains("expected 'commit'"));
+    assert!(store.exists(&orphan));
+    fs::remove_file(&bad_branch).unwrap();
+
+    // C1: Non-canonical uppercase loose object directory/name causes maintenance to refuse cleanly.
+    let upper_dir = f.repo.join(".lit/objects/FFFF");
+    fs::create_dir_all(&upper_dir).unwrap();
+    let upper_file = upper_dir.join("A".repeat(188));
+    fs::write(&upper_file, b"noncanonical").unwrap();
+    assert!(f.run_err(&["gc", "--prune"]).contains("non-canonical"));
+    assert!(store.exists(&orphan));
+    fs::remove_dir_all(&upper_dir).unwrap();
+
     // Once corrupt files are removed, prune succeeds.
     let ok = f.run(&["gc", "--prune"]);
     assert_eq!(ok["objects_pruned"], 1);
     assert!(!store.exists(&orphan));
+}
+
+#[test]
+fn gc_prune_works_across_real_tx_begin_and_rollback() {
+    let f = RepoFixture::new();
+    fs::write(f.repo.join("doc.txt"), "before tx\n").unwrap();
+    f.run(&["add", "doc.txt"]);
+    f.run(&["commit", "-m", "before"]);
+
+    let store = ObjectStore::new(&f.repo);
+    let orphan = store
+        .write(&Object::Blob(Blob::new(b"tx orphan".to_vec())))
+        .unwrap();
+
+    // Start a real transaction, mutate working file, prune orphan, then rollback cleanly.
+    f.run(&["tx", "begin"]);
+    fs::write(f.repo.join("doc.txt"), "during tx\n").unwrap();
+
+    let pruned = f.run(&["gc", "--prune"]);
+    assert_eq!(pruned["objects_pruned"], 1);
+    assert!(!store.exists(&orphan));
+
+    f.run(&["tx", "rollback"]);
+    assert_eq!(
+        fs::read_to_string(f.repo.join("doc.txt")).unwrap(),
+        "before tx\n"
+    );
 }
 
 #[test]

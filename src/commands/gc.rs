@@ -206,7 +206,7 @@ pub fn execute_in_with_options(
 
     // Parse all pack indexes up front (fail-closed if any pack index is corrupt or symlinked).
     let mut packed_sizes: HashMap<ObjectHash, u64> = HashMap::new();
-    let mut packed_locations: HashMap<ObjectHash, (PathBuf, u64)> = HashMap::new();
+    let mut packed_locations: HashMap<ObjectHash, (PathBuf, u64, u64)> = HashMap::new();
     let mut pack_members: Vec<(PathBuf, PathBuf, Vec<ObjectHash>)> = Vec::new();
     let mut all_packed: HashSet<ObjectHash> = HashSet::new();
     for idx_path in &pack_indexes {
@@ -228,7 +228,7 @@ pub fn execute_in_with_options(
             packed_sizes.entry(hash.clone()).or_insert(size);
             packed_locations
                 .entry(hash.clone())
-                .or_insert_with(|| (pack_path.clone(), *offset));
+                .or_insert_with(|| (pack_path.clone(), *offset, end));
             all_packed.insert(hash.clone());
             members.push(hash.clone());
         }
@@ -238,6 +238,16 @@ pub fn execute_in_with_options(
     let loose_hashes = store
         .list_loose()
         .map_err(|e| format!("Failed to list loose objects: {e}"))?;
+    // C1: Reject non-canonical (e.g. uppercase on case-insensitive FS) loose object IDs
+    // before marking or sweeping so an alias can never be deleted as unreachable.
+    for hash in &loose_hashes {
+        if !is_canonical_oid(hash.as_str()) {
+            return Err(LitError::repository(format!(
+                "Refusing maintenance: non-canonical loose object name '{}'",
+                hash.as_str()
+            )));
+        }
+    }
     let loose_set: HashSet<ObjectHash> = loose_hashes.iter().cloned().collect();
     let mut loose_sizes: HashMap<ObjectHash, u64> = HashMap::new();
     for hash in &loose_hashes {
@@ -271,8 +281,12 @@ pub fn execute_in_with_options(
     }
 
     if dry_run {
-        let estimated_packs_after = if repack && !reachable.is_empty() {
-            1
+        let estimated_packs_after = if repack {
+            if prune {
+                u64::from(!reachable.is_empty())
+            } else {
+                u64::from(!all_objects.is_empty())
+            }
         } else if prune
             && pack_members
                 .iter()
@@ -586,12 +600,13 @@ fn read_verified_raw_object(
     store: &ObjectStore,
     hash: &ObjectHash,
     loose_set: &HashSet<ObjectHash>,
-    packed_locations: &HashMap<ObjectHash, (PathBuf, u64)>,
+    packed_locations: &HashMap<ObjectHash, (PathBuf, u64, u64)>,
 ) -> Result<(u8, Vec<u8>), LitError> {
-    let raw = if loose_set.contains(hash) {
-        store.verified_loose_bytes(hash)?
-    } else if let Some((pack_path, offset)) = packed_locations.get(hash) {
-        read_raw_pack_entry(store, hash, pack_path, *offset)?
+    let (expected_kind, raw) = if loose_set.contains(hash) {
+        (None, store.verified_loose_bytes(hash)?)
+    } else if let Some((pack_path, offset, end)) = packed_locations.get(hash) {
+        let (k, bytes) = read_raw_pack_entry(store, hash, pack_path, *offset, *end)?;
+        (Some(k), bytes)
     } else {
         return Err(LitError::repository(format!(
             "Object {} disappeared during repack",
@@ -611,6 +626,14 @@ fn read_verified_raw_object(
         Object::Commit(_) => 3u8,
         Object::Tag(_) => 4u8,
     };
+    if let Some(expected) = expected_kind {
+        if expected != kind {
+            return Err(LitError::repository(format!(
+                "Pack entry {} type ({expected}) disagrees with content ({kind})",
+                hash.short()
+            )));
+        }
+    }
     Ok((kind, raw))
 }
 
@@ -619,8 +642,19 @@ fn read_raw_pack_entry(
     hash: &ObjectHash,
     pack_path: &Path,
     offset: u64,
-) -> Result<Vec<u8>, LitError> {
+    entry_end: u64,
+) -> Result<(u8, Vec<u8>), LitError> {
+    if offset < HEADER_SIZE || entry_end.saturating_sub(offset) <= ENTRY_HEADER_SIZE {
+        return Err(LitError::repository(format!(
+            "Invalid pack entry bounds for {} during repack",
+            hash.short()
+        )));
+    }
     let mut file = BufReader::new(File::open(pack_path)?);
+    let file_len = file.get_ref().metadata()?.len();
+    if entry_end > file_len {
+        return Err(LitError::repository("Pack data truncated during repack"));
+    }
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)?;
     if &magic != PACK_MAGIC {
@@ -629,9 +663,22 @@ fn read_raw_pack_entry(
     let format = file.read_u32::<BigEndian>()?;
     let _count = file.read_u32::<BigEndian>()?;
     file.seek(SeekFrom::Start(offset))?;
-    let _kind = file.read_u8()?;
+    let kind = file.read_u8()?;
+    if !(1..=4).contains(&kind) {
+        return Err(LitError::repository(format!(
+            "Invalid pack entry kind {kind} for {}",
+            hash.short()
+        )));
+    }
     let raw_size = file.read_u64::<BigEndian>()?;
     let comp_size = file.read_u64::<BigEndian>()?;
+    let available = entry_end - offset - ENTRY_HEADER_SIZE;
+    if comp_size == 0 || comp_size != available {
+        return Err(LitError::repository(format!(
+            "Compressed size disagrees with pack entry bounds for {}",
+            hash.short()
+        )));
+    }
     let mut data = Vec::with_capacity(comp_size.min(64 * 1024) as usize);
     file.take(comp_size).read_to_end(&mut data)?;
     if data.len() as u64 != comp_size {
@@ -658,14 +705,14 @@ fn read_raw_pack_entry(
             hash.short()
         )));
     }
-    Ok(raw)
+    Ok((kind, raw))
 }
 
 fn write_pack_preserving_raw_bytes(
     store: &ObjectStore,
     hashes: &[ObjectHash],
     loose_set: &HashSet<ObjectHash>,
-    packed_locations: &HashMap<ObjectHash, (PathBuf, u64)>,
+    packed_locations: &HashMap<ObjectHash, (PathBuf, u64, u64)>,
     pack_path: &Path,
     format: pack::Format,
 ) -> Result<Vec<PackIndexEntry>, LitError> {
@@ -718,9 +765,19 @@ fn write_pack_preserving_raw_bytes(
 /// - `.lit/merge/*` (authoritative strict validation)
 /// - `.lit/rebase/*` (authoritative strict validation)
 /// - `.lit/transaction.json` (authoritative strict validation)
-fn collect_gc_roots(repo_root: &Path) -> Result<HashSet<ObjectHash>, LitError> {
+fn is_canonical_oid(value: &str) -> bool {
+    value.len() == 192
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Typed GC root: object ID plus optional expected object type (`"commit"`, `"tree"`, `"blob"`).
+type TypedRoot = (ObjectHash, Option<&'static str>);
+
+fn collect_gc_roots(repo_root: &Path) -> Result<Vec<TypedRoot>, LitError> {
     let lit_dir = repo_root.join(".lit");
-    let mut roots = HashSet::new();
+    let mut roots = Vec::new();
 
     collect_refs_recursive(repo_root, &lit_dir.join("refs"), &mut roots)?;
     collect_head_root(repo_root, &lit_dir.join("HEAD"), &mut roots)?;
@@ -737,9 +794,9 @@ fn collect_gc_roots(repo_root: &Path) -> Result<HashSet<ObjectHash>, LitError> {
 
 fn require_valid_oid(value: &str, source: &str) -> Result<ObjectHash, LitError> {
     let trimmed = value.trim();
-    if !ObjectHash::is_full_hex(trimmed) {
+    if !is_canonical_oid(trimmed) {
         return Err(LitError::repository(format!(
-            "Refusing to prune: invalid object ID in {source}: '{trimmed}'"
+            "Refusing to prune: invalid or non-canonical object ID in {source}: '{trimmed}'"
         )));
     }
     Ok(ObjectHash::from_hex(trimmed.to_owned()))
@@ -772,7 +829,7 @@ fn validate_symbolic_ref_target(target: &str, source: &str) -> Result<(), LitErr
 fn collect_refs_recursive(
     repo_root: &Path,
     dir: &Path,
-    roots: &mut HashSet<ObjectHash>,
+    roots: &mut Vec<TypedRoot>,
 ) -> Result<(), LitError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_dir() => {}
@@ -822,7 +879,15 @@ fn collect_refs_recursive(
                     )));
                 }
             } else {
-                roots.insert(require_valid_oid(trimmed, &path.display().to_string())?);
+                let expected = if path.components().any(|c| c.as_os_str() == "tags") {
+                    None // Tags may be lightweight (commit) or annotated (tag object)
+                } else {
+                    Some("commit")
+                };
+                roots.push((
+                    require_valid_oid(trimmed, &path.display().to_string())?,
+                    expected,
+                ));
             }
         } else {
             return Err(LitError::repository(format!(
@@ -837,7 +902,7 @@ fn collect_refs_recursive(
 fn collect_head_root(
     repo_root: &Path,
     head_path: &Path,
-    roots: &mut HashSet<ObjectHash>,
+    roots: &mut Vec<TypedRoot>,
 ) -> Result<(), LitError> {
     match fs::symlink_metadata(head_path) {
         Ok(meta) if meta.file_type().is_file() => {}
@@ -868,10 +933,10 @@ fn collect_head_root(
             Ok(meta) if meta.file_type().is_file() => {
                 let target_val = read_ref_file(repo_root, &target_path)
                     .map_err(|e| format!("Refusing to prune: cannot read HEAD target: {e}"))?;
-                roots.insert(require_valid_oid(
-                    &target_val,
-                    &target_path.display().to_string(),
-                )?);
+                roots.push((
+                    require_valid_oid(&target_val, &target_path.display().to_string())?,
+                    Some("commit"),
+                ));
             }
             Ok(_) => {
                 return Err("Refusing to prune: HEAD target is not a regular file".into());
@@ -884,7 +949,7 @@ fn collect_head_root(
             }
         }
     } else {
-        roots.insert(require_valid_oid(trimmed, ".lit/HEAD")?);
+        roots.push((require_valid_oid(trimmed, ".lit/HEAD")?, Some("commit")));
     }
     Ok(())
 }
@@ -892,7 +957,7 @@ fn collect_head_root(
 fn collect_index_roots(
     repo_root: &Path,
     index_path: &Path,
-    roots: &mut HashSet<ObjectHash>,
+    roots: &mut Vec<TypedRoot>,
 ) -> Result<(), LitError> {
     match fs::symlink_metadata(index_path) {
         Ok(meta) if meta.file_type().is_file() => {}
@@ -919,18 +984,15 @@ fn collect_index_roots(
                 entry.path
             )));
         }
-        roots.insert(require_valid_oid(
-            &entry.hash,
-            &format!(".lit/index entry '{}'", entry.path),
-        )?);
+        roots.push((
+            require_valid_oid(&entry.hash, &format!(".lit/index entry '{}'", entry.path))?,
+            Some("blob"),
+        ));
     }
     Ok(())
 }
 
-fn collect_reflog_roots(
-    reflog_dir: &Path,
-    roots: &mut HashSet<ObjectHash>,
-) -> Result<(), LitError> {
+fn collect_reflog_roots(reflog_dir: &Path, roots: &mut Vec<TypedRoot>) -> Result<(), LitError> {
     #[derive(Deserialize)]
     struct ReflogRecord {
         old_hash: String,
@@ -976,18 +1038,24 @@ fn collect_reflog_roots(
         for rec in parsed.entries {
             let old_trimmed = rec.old_hash.trim();
             if !is_zero_oid(old_trimmed) {
-                roots.insert(require_valid_oid(old_trimmed, &path.display().to_string())?);
+                roots.push((
+                    require_valid_oid(old_trimmed, &path.display().to_string())?,
+                    Some("commit"),
+                ));
             }
             let new_trimmed = rec.new_hash.trim();
             if !is_zero_oid(new_trimmed) {
-                roots.insert(require_valid_oid(new_trimmed, &path.display().to_string())?);
+                roots.push((
+                    require_valid_oid(new_trimmed, &path.display().to_string())?,
+                    Some("commit"),
+                ));
             }
         }
     }
     Ok(())
 }
 
-fn collect_stash_roots(stash_path: &Path, roots: &mut HashSet<ObjectHash>) -> Result<(), LitError> {
+fn collect_stash_roots(stash_path: &Path, roots: &mut Vec<TypedRoot>) -> Result<(), LitError> {
     #[derive(Deserialize)]
     struct StashEntry {
         head_commit: String,
@@ -1015,27 +1083,24 @@ fn collect_stash_roots(stash_path: &Path, roots: &mut HashSet<ObjectHash>) -> Re
     let list: StashList = serde_json::from_str(&data)
         .map_err(|e| format!("Refusing to prune: malformed .lit/stash: {e}"))?;
     for entry in list.entries {
-        roots.insert(require_valid_oid(
-            &entry.head_commit,
-            ".lit/stash head_commit",
-        )?);
-        roots.insert(require_valid_oid(
-            &entry.index_tree,
-            ".lit/stash index_tree",
-        )?);
-        roots.insert(require_valid_oid(
-            &entry.worktree_tree,
-            ".lit/stash worktree_tree",
-        )?);
+        roots.push((
+            require_valid_oid(&entry.head_commit, ".lit/stash head_commit")?,
+            Some("commit"),
+        ));
+        roots.push((
+            require_valid_oid(&entry.index_tree, ".lit/stash index_tree")?,
+            Some("tree"),
+        ));
+        roots.push((
+            require_valid_oid(&entry.worktree_tree, ".lit/stash worktree_tree")?,
+            Some("tree"),
+        ));
     }
     Ok(())
 }
 
 /// C2: Mark all commits referenced by an active bisect session in `.lit/bisect.json`.
-fn collect_bisect_roots(
-    bisect_path: &Path,
-    roots: &mut HashSet<ObjectHash>,
-) -> Result<(), LitError> {
+fn collect_bisect_roots(bisect_path: &Path, roots: &mut Vec<TypedRoot>) -> Result<(), LitError> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct BisectState {
@@ -1076,13 +1141,19 @@ fn collect_bisect_roots(
         .chain(state.bad.iter())
         .chain(state.remaining.iter())
     {
-        roots.insert(require_valid_oid(hash, ".lit/bisect.json")?);
+        roots.push((require_valid_oid(hash, ".lit/bisect.json")?, Some("commit")));
     }
     if let Some(hash) = &state.current {
-        roots.insert(require_valid_oid(hash, ".lit/bisect.json current")?);
+        roots.push((
+            require_valid_oid(hash, ".lit/bisect.json current")?,
+            Some("commit"),
+        ));
     }
     if let Some(hash) = &state.orig_commit {
-        roots.insert(require_valid_oid(hash, ".lit/bisect.json orig_commit")?);
+        roots.push((
+            require_valid_oid(hash, ".lit/bisect.json orig_commit")?,
+            Some("commit"),
+        ));
     }
     Ok(())
 }
@@ -1091,7 +1162,7 @@ fn collect_bisect_roots(
 fn collect_merge_roots(
     repo_root: &Path,
     merge_dir: &Path,
-    roots: &mut HashSet<ObjectHash>,
+    roots: &mut Vec<TypedRoot>,
 ) -> Result<(), LitError> {
     #[derive(Deserialize)]
     struct MergeEntry {
@@ -1138,7 +1209,10 @@ fn collect_merge_roots(
                 let text = read_ref_file(repo_root, &path).map_err(|e| {
                     format!("Refusing to prune: cannot read .lit/merge/{marker}: {e}")
                 })?;
-                roots.insert(require_valid_oid(&text, &format!(".lit/merge/{marker}"))?);
+                roots.push((
+                    require_valid_oid(&text, &format!(".lit/merge/{marker}"))?,
+                    Some("commit"),
+                ));
                 if marker == "ORIG_HEAD" {
                     has_orig_head = true;
                 }
@@ -1219,12 +1293,23 @@ fn collect_merge_roots(
                     .flatten()
                 {
                     if entry.mode == "160000" {
-                        continue;
+                        return Err(LitError::repository(format!(
+                            "Refusing to prune: unsupported gitlink mode 160000 in .lit/merge/worktree.json '{path}'"
+                        )));
                     }
-                    roots.insert(require_valid_oid(
-                        &entry.hash,
-                        &format!(".lit/merge/worktree.json '{path}'"),
-                    )?);
+                    if !matches!(entry.mode.as_str(), "100644" | "100755" | "120000") {
+                        return Err(LitError::repository(format!(
+                            "Refusing to prune: invalid mode '{}' in .lit/merge/worktree.json '{path}'",
+                            entry.mode
+                        )));
+                    }
+                    roots.push((
+                        require_valid_oid(
+                            &entry.hash,
+                            &format!(".lit/merge/worktree.json '{path}'"),
+                        )?,
+                        Some("blob"),
+                    ));
                 }
             }
             if let Some(orig_index_bytes) = wt.original_index {
@@ -1235,10 +1320,13 @@ fn collect_merge_roots(
                     if entry.mode == "160000" {
                         continue;
                     }
-                    roots.insert(require_valid_oid(
-                        &entry.hash,
-                        &format!(".lit/merge/worktree.json original_index '{}'", entry.path),
-                    )?);
+                    roots.push((
+                        require_valid_oid(
+                            &entry.hash,
+                            &format!(".lit/merge/worktree.json original_index '{}'", entry.path),
+                        )?,
+                        Some("blob"),
+                    ));
                 }
             }
         }
@@ -1261,10 +1349,7 @@ fn collect_merge_roots(
 }
 
 /// H1: Strictly validate `.lit/rebase/*` matching `src/commands/rebase.rs`.
-fn collect_rebase_roots(
-    rebase_dir: &Path,
-    roots: &mut HashSet<ObjectHash>,
-) -> Result<(), LitError> {
+fn collect_rebase_roots(rebase_dir: &Path, roots: &mut Vec<TypedRoot>) -> Result<(), LitError> {
     #[derive(Deserialize)]
     struct TodoEntry {
         #[allow(dead_code)]
@@ -1325,7 +1410,10 @@ fn collect_rebase_roots(
         }
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("Refusing to prune: cannot read .lit/rebase/{marker}: {e}"))?;
-        roots.insert(require_valid_oid(&text, &format!(".lit/rebase/{marker}"))?);
+        roots.push((
+            require_valid_oid(&text, &format!(".lit/rebase/{marker}"))?,
+            Some("commit"),
+        ));
     }
 
     let todo_path = rebase_dir.join("todo.json");
@@ -1339,7 +1427,10 @@ fn collect_rebase_roots(
     let entries: Vec<TodoEntry> = serde_json::from_str(&text)
         .map_err(|e| format!("Refusing to prune: malformed .lit/rebase/todo.json: {e}"))?;
     for entry in entries {
-        roots.insert(require_valid_oid(&entry.hash, ".lit/rebase/todo.json")?);
+        roots.push((
+            require_valid_oid(&entry.hash, ".lit/rebase/todo.json")?,
+            Some("commit"),
+        ));
     }
 
     let progress_path = rebase_dir.join("progress.json");
@@ -1351,20 +1442,23 @@ fn collect_rebase_roots(
             let prog: RebaseProgressDoc = serde_json::from_str(&text).map_err(|e| {
                 format!("Refusing to prune: malformed .lit/rebase/progress.json: {e}")
             })?;
-            roots.insert(require_valid_oid(
-                &prog.current_parent,
-                ".lit/rebase/progress.json current_parent",
-            )?);
-            for (field, val) in [
-                ("previous_commit", prog.previous_commit),
-                ("paused_tree", prog.paused_tree),
+            roots.push((
+                require_valid_oid(
+                    &prog.current_parent,
+                    ".lit/rebase/progress.json current_parent",
+                )?,
+                Some("commit"),
+            ));
+            for (field, val, expected_kind) in [
+                ("previous_commit", prog.previous_commit, "commit"),
+                ("paused_tree", prog.paused_tree, "tree"),
             ] {
                 if let Some(h) = val {
                     if !h.trim().is_empty() {
-                        roots.insert(require_valid_oid(
-                            &h,
-                            &format!(".lit/rebase/progress.json {field}"),
-                        )?);
+                        roots.push((
+                            require_valid_oid(&h, &format!(".lit/rebase/progress.json {field}"))?,
+                            Some(expected_kind),
+                        ));
                     }
                 }
             }
@@ -1385,8 +1479,15 @@ fn collect_rebase_roots(
 fn collect_transaction_roots(
     repo_root: &Path,
     tx_path: &Path,
-    roots: &mut HashSet<ObjectHash>,
+    roots: &mut Vec<TypedRoot>,
 ) -> Result<(), LitError> {
+    fn nullable_bytes<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Option::deserialize(deserializer)
+    }
+
     #[derive(Deserialize)]
     struct WorkingFile {
         blob: ObjectHash,
@@ -1398,9 +1499,12 @@ fn collect_transaction_roots(
     }
     #[derive(Deserialize)]
     struct Checkpoint {
+        #[serde(deserialize_with = "nullable_bytes")]
         head: Option<Vec<u8>>,
+        #[serde(deserialize_with = "nullable_bytes")]
         index: Option<Vec<u8>>,
         branch: String,
+        #[serde(deserialize_with = "nullable_bytes")]
         branch_ref: Option<Vec<u8>>,
         tracked: BTreeMap<String, Option<WorkingFile>>,
     }
@@ -1457,7 +1561,10 @@ fn collect_transaction_roots(
                 ));
             }
         } else if !trimmed.starts_with("ref:") && !trimmed.is_empty() {
-            roots.insert(require_valid_oid(trimmed, ".lit/transaction.json head")?);
+            roots.push((
+                require_valid_oid(trimmed, ".lit/transaction.json head")?,
+                Some("commit"),
+            ));
         } else {
             return Err(LitError::repository(
                 "Refusing to prune: invalid HEAD in transaction checkpoint",
@@ -1469,10 +1576,10 @@ fn collect_transaction_roots(
             format!("Refusing to prune: cannot decode branch_ref in transaction checkpoint: {e}")
         })?;
         let trimmed = text.trim();
-        roots.insert(require_valid_oid(
-            trimmed,
-            ".lit/transaction.json branch_ref",
-        )?);
+        roots.push((
+            require_valid_oid(trimmed, ".lit/transaction.json branch_ref")?,
+            Some("commit"),
+        ));
     }
     if let Some(index_bytes) = checkpoint.index {
         let idx = Index::decode(repo_root, &index_bytes, None).map_err(|e| {
@@ -1482,44 +1589,59 @@ fn collect_transaction_roots(
             if entry.mode == "160000" {
                 continue;
             }
-            roots.insert(require_valid_oid(
-                &entry.hash,
-                &format!(".lit/transaction.json index '{}'", entry.path),
-            )?);
+            roots.push((
+                require_valid_oid(
+                    &entry.hash,
+                    &format!(".lit/transaction.json index '{}'", entry.path),
+                )?,
+                Some("blob"),
+            ));
         }
     }
     for (path, wf) in checkpoint.tracked {
         if let Some(wf) = wf {
+            // Match authoritative `src/commands/transaction.rs:230,431` (permission bits only).
             #[cfg(unix)]
-            {
-                let file_type = wf.mode & 0o170000;
-                if file_type != 0o100000 && file_type != 0o120000 {
-                    return Err(LitError::repository(format!(
-                        "Refusing to prune: invalid mode bits {:#o} for tracked '{path}' in transaction checkpoint",
-                        wf.mode
-                    )));
-                }
+            if wf.mode & !0o777 != 0 {
+                return Err(LitError::repository(format!(
+                    "Refusing to prune: invalid mode bits {:#o} for tracked '{path}' in transaction checkpoint",
+                    wf.mode
+                )));
             }
-            roots.insert(require_valid_oid(
-                wf.blob.as_str(),
-                &format!(".lit/transaction.json tracked '{path}'"),
-            )?);
+            roots.push((
+                require_valid_oid(
+                    wf.blob.as_str(),
+                    &format!(".lit/transaction.json tracked '{path}'"),
+                )?,
+                Some("blob"),
+            ));
         }
     }
 
     Ok(())
 }
 
-/// H2: Share exact typed graph-edge validation with `verify.rs`.
+/// H2: Validate expected object types for every root AND every graph edge (including already-visited targets).
 fn mark_reachable(
     store: &ObjectStore,
-    roots: &HashSet<ObjectHash>,
+    roots: &[TypedRoot],
 ) -> Result<HashSet<ObjectHash>, LitError> {
-    let mut visited = HashSet::new();
-    let mut queue: VecDeque<ObjectHash> = roots.iter().cloned().collect();
+    let mut visited_types: HashMap<ObjectHash, String> = HashMap::new();
+    let mut queue: VecDeque<(ObjectHash, Option<String>)> = roots
+        .iter()
+        .map(|(h, t)| (h.clone(), t.map(str::to_owned)))
+        .collect();
 
-    while let Some(hash) = queue.pop_front() {
-        if !visited.insert(hash.clone()) {
+    while let Some((hash, expected_type)) = queue.pop_front() {
+        if let Some(actual_type) = visited_types.get(&hash) {
+            if let Some(expected) = expected_type.as_deref() {
+                if actual_type != expected {
+                    return Err(LitError::repository(format!(
+                        "Refusing to prune: object {} has type '{actual_type}', expected '{expected}'",
+                        hash.short()
+                    )));
+                }
+            }
             continue;
         }
         let object = store.read_verified(&hash).map_err(|e| {
@@ -1528,16 +1650,24 @@ fn mark_reachable(
                 hash.short()
             ))
         })?;
+        let actual_type = object.type_name().to_owned();
+        if let Some(expected) = expected_type.as_deref() {
+            if actual_type != expected {
+                return Err(LitError::repository(format!(
+                    "Refusing to prune: object {} has type '{actual_type}', expected '{expected}'",
+                    hash.short()
+                )));
+            }
+        }
+        visited_types.insert(hash.clone(), actual_type);
+
         match object {
             Object::Blob(_) => {}
             Object::Tree(tree) => {
                 for entry in tree.entries {
-                    match (entry.mode.as_str(), entry.object_type.as_str()) {
-                        ("040000", "tree") | ("100644" | "100755" | "120000", "blob") => {
-                            if !visited.contains(&entry.hash) {
-                                queue.push_back(entry.hash);
-                            }
-                        }
+                    let expected = match (entry.mode.as_str(), entry.object_type.as_str()) {
+                        ("040000", "tree") => "tree",
+                        ("100644" | "100755" | "120000", "blob") => "blob",
                         // Exact gitlink check matching `src/commands/verify.rs:357-365`.
                         ("160000", "gitlink")
                             if entry.hash.len() == 40
@@ -1554,28 +1684,23 @@ fn mark_reachable(
                                 hash.short()
                             )));
                         }
-                    }
+                    };
+                    queue.push_back((entry.hash, Some(expected.to_owned())));
                 }
             }
             Object::Commit(commit) => {
-                if !visited.contains(&commit.tree) {
-                    queue.push_back(commit.tree);
-                }
+                queue.push_back((commit.tree, Some("tree".to_owned())));
                 for parent in commit.parents {
-                    if !visited.contains(&parent) {
-                        queue.push_back(parent);
-                    }
+                    queue.push_back((parent, Some("commit".to_owned())));
                 }
             }
             Object::Tag(tag) => {
-                if !visited.contains(&tag.target) {
-                    queue.push_back(tag.target);
-                }
+                queue.push_back((tag.target, Some(tag.target_type)));
             }
         }
     }
 
-    Ok(visited)
+    Ok(visited_types.into_keys().collect())
 }
 
 pub(super) fn sync_directory(path: &Path) -> std::io::Result<()> {

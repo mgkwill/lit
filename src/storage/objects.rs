@@ -205,6 +205,12 @@ impl ObjectStore {
                 }
             }
             if let Some(error) = catalog.errors.first() {
+                // A cold scan can race with `gc --repack` retiring an old index between
+                // `read_dir` and opening the index file. Refresh once and retry.
+                if !refreshed {
+                    refreshed = true;
+                    continue;
+                }
                 return Err(format!(
                     "Cannot locate object {} in native packs: {error}",
                     hash.short()
