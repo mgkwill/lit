@@ -99,6 +99,8 @@ def main():
     config=json.loads(Path(args.manifest).read_text())
     api_url=args.api_url or config.get('api_base_url','https://api.github.com')
     parsed_api=urlsplit(api_url)
+    if not args.github_app and parsed_api.port not in (None, 443):
+        raise ValueError('--gh does not preserve non-default GHES ports; use --github-app')
     gh_host='github.com' if parsed_api.hostname=='api.github.com' else parsed_api.hostname
     target_branch=config.get('target_branch','main')
     get=app_source(args.github_app,config['repo'],api_base_url=api_url,target_branch=target_branch) if args.github_app else lambda path:gh_get(args.gh,path,hostname=gh_host)

@@ -36,16 +36,36 @@ class Rejected(RuntimeError):
         super().__init__(code)
 
 
+def _has_valid_receipt(row, expected_digest):
+    if not row or row['phase'] != 'published' or row['digest'] != expected_digest:
+        return False
+    raw = row['receipt']
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and bool(parsed)
+
+
 def classify_inflight(db):
     # Published receipts are authoritative; everything else running at restart
     # or shutdown drain is uncertain. Queued jobs have no external intent and
-    # remain executable.
+    # remain executable. Keep artifact_manifests synchronized on terminal transitions.
     with db:
-        cursor = db.execute("""UPDATE publication_jobs SET phase=CASE WHEN EXISTS(
-            SELECT 1 FROM publications p WHERE p.claim=publication_jobs.claim
-            AND p.phase='published' AND p.digest=publication_jobs.digest) THEN 'done' ELSE 'unknown' END,
-            error='publication_outcome_unknown' WHERE phase='running'""")
-    return cursor.rowcount
+        rows = db.execute("SELECT id, claim, digest FROM publication_jobs WHERE phase='running'").fetchall()
+        for row in rows:
+            pub = db.execute("SELECT phase, digest, receipt FROM publications WHERE claim=?", (row['claim'],)).fetchone()
+            if _has_valid_receipt(pub, row['digest']):
+                db.execute("UPDATE publication_jobs SET phase='done', error=NULL WHERE id=?", (row['id'],))
+                db.execute("UPDATE artifact_manifests SET phase='done' WHERE claim=? AND phase='bound'", (row['claim'],))
+            else:
+                db.execute(
+                    "UPDATE publication_jobs SET phase='unknown', error='publication_outcome_unknown' WHERE id=?",
+                    (row['id'],),
+                )
+    return len(rows)
 
 
 def initialize(db):
@@ -131,9 +151,9 @@ def status(db,principal,claim_id):
     job=db.execute('SELECT * FROM publication_jobs WHERE claim=?',(claim_id,)).fetchone()
     if not job:raise Rejected('publication_not_found',404)
     if job['phase']=='done':
-        published=db.execute("SELECT receipt FROM publications WHERE claim=? AND phase='published' AND digest=?",(claim_id,job['digest'])).fetchone()
-        if not published:raise Rejected('publication_outcome_unknown')
-        return 200,json.loads(published[0])
+        published=db.execute("SELECT phase, digest, receipt FROM publications WHERE claim=?",(claim_id,)).fetchone()
+        if not _has_valid_receipt(published, job['digest']):raise Rejected('publication_outcome_unknown')
+        return 200,json.loads(published['receipt'])
     if job['phase'] in ('unknown','rejected'):
         raise Rejected(job['error'] or 'publication_outcome_unknown')
     return 202,{'operation':claim_id,'state':job['phase'],'retryable':False,
@@ -204,7 +224,7 @@ def run_one(server,publish):
                     "SELECT phase, digest, receipt FROM publications WHERE claim=?",
                     (job['claim'],),
                 ).fetchone()
-                if not pub or pub['phase'] != 'published' or pub['digest'] != job['digest'] or not pub['receipt']:
+                if not _has_valid_receipt(pub, job['digest']):
                     raise RuntimeError('v4 publisher did not record a durable publication receipt')
                 with db:
                     db.execute(
@@ -214,10 +234,12 @@ def run_one(server,publish):
             else:
                 publish(server,{'owner':owner},body,db=db)
         except Exception as error:
-            previous=db.execute('SELECT phase,digest FROM publications WHERE claim=?',(job['claim'],)).fetchone()
+            previous=db.execute('SELECT phase,digest,receipt FROM publications WHERE claim=?',(job['claim'],)).fetchone()
             if previous:
-                phase='done' if previous['phase']=='published' and previous['digest']==job['digest'] else 'unknown'
-                code=None if phase=='done' else 'publication_outcome_unknown'
+                if _has_valid_receipt(previous, job['digest']):
+                    phase='done';code=None
+                else:
+                    phase='unknown';code='publication_outcome_unknown'
             elif isinstance(error,Rejected):
                 phase='rejected';code=error.code
             else:
@@ -225,10 +247,21 @@ def run_one(server,publish):
                 phase='queued';code='publication_precondition_unavailable'
                 try:active(db,{'owner':owner},job['claim'])
                 except Rejected as revoked:phase='rejected';code=revoked.code
-            with db:db.execute('UPDATE publication_jobs SET phase=?,error=?,next_at=? WHERE id=?',
-                              (phase,code,time.time()+5,job['id']))
+            with db:
+                db.execute('UPDATE publication_jobs SET phase=?,error=?,next_at=? WHERE id=?',
+                           (phase,code,time.time()+5,job['id']))
+                if phase in ('done', 'rejected'):
+                    db.execute(
+                        "UPDATE artifact_manifests SET phase=? WHERE claim=? AND phase='bound'",
+                        (phase, job['claim']),
+                    )
         else:
-            with db:db.execute("UPDATE publication_jobs SET phase='done',error=NULL,payload='{}' WHERE id=?",(job['id'],))
+            with db:
+                db.execute("UPDATE publication_jobs SET phase='done',error=NULL,payload='{}' WHERE id=?",(job['id'],))
+                db.execute(
+                    "UPDATE artifact_manifests SET phase='done' WHERE claim=? AND phase='bound'",
+                    (job['claim'],),
+                )
         return True
 
 
@@ -726,28 +759,21 @@ def submit_v4_proposal(server, principal, body):
                 computed_files = _validate_patchset_semantics(artifact_bytes, manifest['commit_count'])
                 if body['files_count'] != computed_files:
                     raise Rejected('artifact_files_count_mismatch', 400)
-            job = db.execute('SELECT * FROM publication_jobs WHERE claim=?', (row['claim'],)).fetchone()
-            if job:
-                if job['digest'] != digest:
-                    raise Rejected('publication_request_conflict')
-                db.commit()
-                return status(db, principal, row['claim'])
-            else:
-                if row['proposal'] is not None:
-                    raise Rejected('attempt_already_bound')
-                total = db.execute("SELECT count(*) FROM publication_jobs WHERE phase IN ('queued','running')").fetchone()[0]
-                own = db.execute("SELECT count(*) FROM publication_jobs WHERE owner=? AND phase IN ('queued','running')",
-                                 (principal['owner'],)).fetchone()[0]
-                if total >= server.config.get('admission_limit', 128) or own >= server.config.get('admission_per_owner', 4):
-                    raise Rejected('admission_full', 429, True)
-                db.execute(
-                    "UPDATE artifact_manifests SET phase='bound', claim=? WHERE artifact_id=?",
-                    (row['claim'], manifest['artifact_id']),
-                )
-                db.execute(
-                    'INSERT INTO publication_jobs(claim,owner,digest,payload,phase,error) VALUES (?,?,?,?,?,?)',
-                    (row['claim'], row['owner'], digest, queue.encoded(payload), 'queued', None),
-                )
+            if row['proposal'] is not None:
+                raise Rejected('attempt_already_bound')
+            total = db.execute("SELECT count(*) FROM publication_jobs WHERE phase IN ('queued','running')").fetchone()[0]
+            own = db.execute("SELECT count(*) FROM publication_jobs WHERE owner=? AND phase IN ('queued','running')",
+                             (principal['owner'],)).fetchone()[0]
+            if total >= server.config.get('admission_limit', 128) or own >= server.config.get('admission_per_owner', 4):
+                raise Rejected('admission_full', 429, True)
+            db.execute(
+                "UPDATE artifact_manifests SET phase='bound', claim=? WHERE artifact_id=?",
+                (row['claim'], manifest['artifact_id']),
+            )
+            db.execute(
+                'INSERT INTO publication_jobs(claim,owner,digest,payload,phase,error) VALUES (?,?,?,?,?,?)',
+                (row['claim'], row['owner'], digest, queue.encoded(payload), 'queued', None),
+            )
             db.commit()
         except BaseException:
             db.rollback()

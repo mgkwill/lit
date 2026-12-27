@@ -35,6 +35,9 @@ DEFAULT_FIXTURES_DIR = REPO_ROOT / "tests/fixtures/github-merge-queue"
 class WorkloadAdapter:
     """Pluggable workload/verification adapter decoupled from test fixtures."""
 
+    def can_stage_workers(self):
+        return False
+
     def source_files(self):
         return []
 
@@ -82,6 +85,9 @@ class FixtureWorkloadAdapter(WorkloadAdapter):
             spec.loader.exec_module(module)
             self._modules[stem] = module
         return self._modules[stem]
+
+    def can_stage_workers(self):
+        return True
 
     def source_files(self):
         return [self.fixtures_dir / name for name in self._SCRIPT_NAMES]
@@ -429,6 +435,8 @@ class Lab:
 
     def enroll(self):
         self.require_live_controller()
+        require(self.workload_adapter.can_stage_workers(),
+                "cannot enroll principals without a workload adapter capable of staging workers")
         self.forge.original_restored(self.forge.current(self.capacity))
         require(self.forge.empty(), "native queue must be empty before enrollment")
         principals = self.load("principals")

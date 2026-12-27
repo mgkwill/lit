@@ -185,14 +185,17 @@ class Authority:
                 or not allowed_branch):
             raise Rejected('queue target does not match repository, target branch, or registered proposal')
 
-    def _registered_branches_for_head(self, head):
+    def _registered_branches_for_head(self, head, snapshot_raw=None):
         branches = set()
         try:
-            with closing(self.db()) as db:
-                row = db.execute('SELECT snapshot FROM authority WHERE id=1').fetchone()
-            if row and row['snapshot']:
+            raw_bytes = snapshot_raw
+            if raw_bytes is None:
+                with closing(self.db()) as db:
+                    row = db.execute('SELECT snapshot FROM authority WHERE id=1').fetchone()
+                raw_bytes = bytes(row['snapshot']) if row and row['snapshot'] else None
+            if raw_bytes:
                 with staging_file(self.root) as path:
-                    path.write_bytes(bytes(row['snapshot']))
+                    path.write_bytes(raw_bytes)
                     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as sdb:
                         if sdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposals'").fetchone():
                             for (spec_raw,) in sdb.execute('SELECT spec FROM proposals'):
@@ -203,7 +206,7 @@ class Authority:
             pass
         return branches
 
-    def provider(self, request, github=None):
+    def provider(self, request, github=None, snapshot_raw=None):
         if github is None:
             github = self.github()
         target_branch = forge_adapter.validate_target_branch(self.manifest.get('target_branch', 'main'))
@@ -215,7 +218,7 @@ class Authority:
                     or not isinstance(request['node'], str) or not 0 < len(request['node']) <= 256
                     or not isinstance(request['head'], str) or not re.fullmatch(r'[0-9a-f]{40}', request['head'])):
                 raise Rejected('invalid queue operation')
-            registered = self._registered_branches_for_head(request['head'])
+            registered = self._registered_branches_for_head(request['head'], snapshot_raw=snapshot_raw)
             self._verify_queue_target(github, request['node'], request['head'], target_branch, registered_branches=registered)
             return github.mutate(request['kind'],request['node'],request['head'])
         if request.get('operation') != 'publish' or set(request) != {'operation','path','payload'}:

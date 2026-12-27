@@ -402,6 +402,11 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
             ));
         }
     }
+    let _guard = if !force {
+        Some(super::transaction::lock_writes(&target)?)
+    } else {
+        None
+    };
     let base = read_ref(&target, WORKSPACE_BASE_REF).map_err(|_| {
         LitError::repository("Refusing to destroy directory without a pinned workspace base ref")
     })?;
@@ -410,7 +415,6 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
     }
     let head = read_head(&target)?;
     if !force {
-        let _guard = super::transaction::lock_writes(&target)?;
         if target.join(".lit/transaction.json").exists() {
             return Err(LitError::repository(
                 "Workspace has an open transaction; re-run with --force to destroy",
@@ -428,40 +432,72 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
                 "Workspace has commits above its pinned base; re-run with --force to destroy",
             ));
         }
-        // Check all branch refs so unique commits on a non-current branch are not silently lost.
-        let heads_dir = target.join(".lit/refs/heads");
-        if heads_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            let mut stack = vec![heads_dir];
+        // Check all refs under .lit/refs/ (heads, tags, remotes, agents, etc.)
+        // except the workspace pin itself so unique commits are not silently lost.
+        let refs_dir = target.join(".lit/refs");
+        if refs_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let mut stack = vec![refs_dir];
             while let Some(dir) = stack.pop() {
                 for entry in fs::read_dir(&dir)? {
                     let entry = entry?;
-                    let emeta = entry.path().symlink_metadata()?;
+                    let path = entry.path();
+                    let emeta = path.symlink_metadata()?;
                     if emeta.is_dir() {
-                        stack.push(entry.path());
+                        stack.push(path);
                     } else if emeta.is_file() {
-                        let ref_oid = fs::read_to_string(entry.path())?.trim().to_owned();
+                        let rel = path
+                            .strip_prefix(&target)
+                            .unwrap_or(&path)
+                            .to_string_lossy();
+                        if rel == WORKSPACE_BASE_REF || rel == format!(".lit/{WORKSPACE_BASE_REF}")
+                        {
+                            continue;
+                        }
+                        let ref_oid = fs::read_to_string(&path)?.trim().to_owned();
                         if ref_oid != base {
                             return Err(LitError::repository(
-                                "Workspace has branch refs pointing away from its pinned base; re-run with --force to destroy",
+                                "Workspace has refs pointing away from its pinned base; re-run with --force to destroy",
                             ));
                         }
                     }
                 }
             }
         }
-        // Refuse removal if saved stashes exist.
+        // Refuse removal if saved stashes exist (JSON file `.lit/stash` with `entries`).
         let stash_ref = target.join(".lit/refs/stash");
-        let stash_dir = target.join(".lit/stash");
-        if stash_ref.symlink_metadata().is_ok()
-            || (stash_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
-                && fs::read_dir(&stash_dir)?.next().is_some())
-        {
+        if stash_ref.symlink_metadata().is_ok() {
             return Err(LitError::repository(
                 "Workspace has saved stashes; re-run with --force to destroy",
             ));
         }
+        let stash_path = target.join(".lit/stash");
+        if let Ok(smeta) = stash_path.symlink_metadata() {
+            if smeta.is_file() {
+                let raw = fs::read_to_string(&stash_path)
+                    .map_err(|e| LitError::repository(format!("Cannot inspect stash file: {e}")))?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+                    LitError::repository(
+                        "Workspace has malformed stash state; re-run with --force to destroy",
+                    )
+                })?;
+                let non_empty = parsed
+                    .get("entries")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|entries| !entries.is_empty());
+                if non_empty {
+                    return Err(LitError::repository(
+                        "Workspace has saved stashes; re-run with --force to destroy",
+                    ));
+                }
+            } else {
+                return Err(LitError::repository(
+                    "Workspace has unexpected stash state; re-run with --force to destroy",
+                ));
+            }
+        }
     }
     fs::remove_dir_all(&target)?;
+    drop(_guard);
     Ok(WorkspaceDestroyResponse {
         path: target.display().to_string(),
         destroyed: true,
@@ -705,6 +741,13 @@ pub fn propose(opts: ProposeOptions) -> Result<WorkspaceProposeResponse, LitErro
         .map_err(|_| LitError::repository("Workspace base ref not found"))?;
     if !ObjectHash::is_full_hex(&ws_base) {
         return Err(LitError::repository("Invalid workspace base ref"));
+    }
+
+    // Enforce effective airgap / network endpoint policy before acquiring credentials.
+    let endpoint_policy = crate::network::endpoint::EffectivePolicy::load(Some(&ws_path))?;
+    crate::network::endpoint::enforce_url_policy(&opts.broker_url, &endpoint_policy)?;
+    if let Some(ref standby) = opts.standby_url {
+        crate::network::endpoint::enforce_url_policy(standby, &endpoint_policy)?;
     }
 
     let capability = read_capability(&opts)?;

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Forge-agnostic integration adapters and verified integration receipts.
 
 Separates provider-specific evidence from a common VerifiedIntegrationReceipt
@@ -377,6 +378,13 @@ def verify_integration_receipt(receipt, *, expected_provider, hmac_key=None,
             raise ReceiptVerificationError("GitHub receipt missing valid base OID")
         if integration.get("merge_commit") != candidate.get("oid"):
             raise ReceiptVerificationError("GitHub receipt candidate/integration merge commit mismatch")
+        if integration.get("ref") != base.get("ref"):
+            raise ReceiptVerificationError("GitHub receipt base/integration ref mismatch")
+        proposal = data.get("proposal") or {}
+        if isinstance(proposal, dict) and "number" in proposal and integration.get("number") != proposal.get("number"):
+            raise ReceiptVerificationError("GitHub receipt proposal/integration number mismatch")
+        if tested.get("run_id") is None or tested.get("check_suite_id") is None:
+            raise ReceiptVerificationError("GitHub receipt missing Actions run_id or check_suite_id")
         if not evidence.get("merge_event_id"):
             raise ReceiptVerificationError("GitHub receipt missing merge_event_id")
         # Never trust unauthenticated caller-supplied GitHub receipt assertions.

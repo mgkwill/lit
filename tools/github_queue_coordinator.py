@@ -48,7 +48,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class GitHub:
-    def __init__(self, url, token=None, observer_token=None, target_branch="main"):
+    def __init__(self, url, token=None, observer_token=None, target_branch="main",
+                 allow_ambient_for_loopback=False):
         forge_adapter.validate_github_api_url(url)
         self.target_branch = forge_adapter.validate_target_branch(target_branch)
         parsed = urlsplit(url)
@@ -57,17 +58,17 @@ class GitHub:
         self.url = url
         self.graphql_url = forge_adapter.github_graphql_url(url)
         self.local = forge_adapter.is_loopback_api_url(url)
-        is_canonical_or_local = self.url == "https://api.github.com" or self.local
-        # Never leak ambient github.com credentials to a GHES origin.
+        allow_ambient = self.url == "https://api.github.com" or (self.local and allow_ambient_for_loopback)
+        # Never leak ambient github.com credentials to GHES or implicit loopback origins.
         if observer_token is not None:
             self.observer_token = observer_token
-        elif is_canonical_or_local:
+        elif allow_ambient:
             self.observer_token = os.environ.get("LIT_QUEUE_OBSERVER_TOKEN") or None
         else:
             self.observer_token = None
         if token is not None:
             self.token = token
-        elif is_canonical_or_local:
+        elif allow_ambient:
             self.token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
         else:
             self.token = None
@@ -755,8 +756,18 @@ def main():
                     if not saved:
                         raise ValueError("register a manifest before running the coordinator")
                     manifest = json.loads(saved[0])
-                    api_url = args.api_url if args.api_url != "https://api.github.com" else manifest.get("api_base_url", args.api_url)
-                    github = GitHub(api_url, target_branch=manifest_target_branch(manifest))
+                    if args.api_url == "https://api.github.com" and "api_base_url" in manifest:
+                        manifest_url = manifest["api_base_url"]
+                        if forge_adapter.is_loopback_api_url(manifest_url):
+                            raise ValueError("loopback fixture API requires explicit --api-url")
+                        api_url = manifest_url
+                    else:
+                        api_url = args.api_url
+                    github = GitHub(
+                        api_url,
+                        target_branch=manifest_target_branch(manifest),
+                        allow_ambient_for_loopback=forge_adapter.is_loopback_api_url(args.api_url),
+                    )
                     deadline = time.monotonic() + args.max_seconds
                     while True:
                         try:

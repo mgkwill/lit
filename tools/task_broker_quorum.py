@@ -258,13 +258,15 @@ class QuorumAuthority(Authority):
         self.commit(linear,{'writer':queue.encoded({'token':token,'started':time.time()}).encode()})
         # Read back the exact turn before sending. If that read is lost, the
         # durable reservation survives until fencing, and no write starts.
-        records = self.store.read('head','writer')
+        records = self.store.read('head','snapshot','writer')
         ticket = records.get('writer')
         if (records.get('head')!=linear['head'] or ticket is None
                 or json.loads(ticket.data)['token']!=token):
             raise ReplicaUnavailable('provider turn was fenced before submission')
+        snap = records.get('snapshot')
+        snap_raw = snapshot_bytes(snap.data) if snap is not None else b''
         try:
-            return self.provider(json.loads(data),github=self.github(token))
+            return self.provider(json.loads(data),github=self.github(token),snapshot_raw=snap_raw)
         finally:
             # This token is never reused for another provider turn. A lost
             # acknowledgement remains an unknown provider outcome to the broker.

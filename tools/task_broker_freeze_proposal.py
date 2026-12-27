@@ -34,6 +34,8 @@ def main():
             raise ValueError('receipt not proven by the authenticated broker')
         api_url=config.get('api_base_url','https://api.github.com')
         parsed_api=urlsplit(api_url)
+        if parsed_api.port not in (None, 443):
+            raise ValueError('--gh does not preserve non-default GHES ports')
         gh_host='github.com' if parsed_api.hostname=='api.github.com' else parsed_api.hostname
         def gh(path,payload=None):
             command=[args.gh,'api','--hostname',gh_host,path]

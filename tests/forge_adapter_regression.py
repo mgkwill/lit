@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Regression tests for ForgeAdapter, LocalSandboxForgeAdapter, v4 artifacts, and pi_pilot decoupling."""
 import hashlib
 import json
@@ -305,7 +306,10 @@ class ForgeAdapterTests(unittest.TestCase):
             forged["tested_identity"]["app_id"] = fa.GITHUB_ACTIONS_APP_ID
             forged["tested_identity"]["kind"] = "github_actions_merge_group"
             forged["tested_identity"]["event"] = "merge_group"
+            forged["tested_identity"]["run_id"] = 100
+            forged["tested_identity"]["check_suite_id"] = 200
             forged["integration_identity"]["merge_commit"] = forged["candidate"]["oid"]
+            forged["integration_identity"]["ref"] = forged["base"]["ref"]
             with self.assertRaises(fa.ReceiptVerificationError):
                 fa.verify_integration_receipt(forged, expected_provider="github")
             # Even with a verifier callback returning False, forged receipt is rejected
