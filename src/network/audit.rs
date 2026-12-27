@@ -10,7 +10,7 @@
 //! start or middle of the log, but cannot independently detect silent deletion
 //! of trailing entries.
 
-use crate::network::endpoint::{home_dir, sanitize_url_for_audit};
+use crate::network::endpoint::{expand_tilde_path, home_dir, sanitize_url_for_audit};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -496,13 +496,13 @@ impl AuditLog {
     /// so `lit config get` never misreports a different path due to inspection errors.
     pub fn select_configured_log_path(override_path: Option<&str>) -> Result<PathBuf, String> {
         if let Some(path) = override_path {
-            return Ok(PathBuf::from(shellexpand::tilde(path).as_ref()));
+            return Ok(expand_tilde_path(path));
         }
         let default_log = Self::default_log_path()?;
         let default_v2 = companion_v2_log_path(&default_log);
         let net_raw = crate::network::NetworkConfig::load()?.audit_log_path;
         let net_resolved = net_raw.as_deref().map(|p| {
-            let pb = PathBuf::from(shellexpand::tilde(p).as_ref());
+            let pb = expand_tilde_path(p);
             if pb == default_v2 {
                 default_log.clone()
             } else {
@@ -513,9 +513,9 @@ impl AuditLog {
             .audit_log_path
             .filter(|p| !crate::network::endpoint::is_legacy_airgap_log_path(p));
         let selected = match &net_resolved {
-            None => airgap_custom.map(|p| PathBuf::from(shellexpand::tilde(&p).as_ref())),
+            None => airgap_custom.map(|p| expand_tilde_path(&p)),
             Some(p) if *p == default_log => airgap_custom
-                .map(|ap| PathBuf::from(shellexpand::tilde(&ap).as_ref()))
+                .map(|ap| expand_tilde_path(&ap))
                 .or_else(|| Some(default_log.clone())),
             Some(p) => Some(p.clone()),
         };
@@ -596,7 +596,7 @@ impl AuditLog {
 
 fn resolve_log_path(log_path: Option<&str>) -> Result<PathBuf, String> {
     if let Some(path) = log_path {
-        Ok(PathBuf::from(shellexpand::tilde(path).as_ref()))
+        Ok(expand_tilde_path(path))
     } else {
         AuditLog::default_log_path()
     }

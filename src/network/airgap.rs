@@ -1,6 +1,6 @@
 use super::audit::AuditLog;
 use super::endpoint::{
-    home_dir, is_legacy_airgap_log_path, validate_network_share_path,
+    expand_tilde_string, home_dir, is_legacy_airgap_log_path, validate_network_share_path,
     validate_removable_media_path, TypedEndpoint,
 };
 use serde::{Deserialize, Serialize};
@@ -275,7 +275,7 @@ impl AirgapValidator {
     fn normalize_path(&self, path: &str) -> Result<String, String> {
         let path = path.strip_prefix("file://").unwrap_or(path);
         // SECURITY: Only expand tilde (~), not arbitrary environment variables.
-        Ok(shellexpand::tilde(path).to_string())
+        Ok(expand_tilde_string(path))
     }
 
     /// Record a sanitized transport access event in the signed, hash-chained audit log.

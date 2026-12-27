@@ -92,13 +92,58 @@ pub enum TypedEndpoint {
     },
 }
 
-/// Resolve the user's home directory consistently, honoring an absolute `HOME` override.
+/// Resolve the user's home directory consistently, honoring an absolute `HOME` override
+/// (and `USERPROFILE` on Windows).
 pub(crate) fn home_dir() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
+    if let Some(path) = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(dirs::home_dir)
-        .ok_or_else(|| "Could not determine home directory".to_string())
+    {
+        return Ok(path);
+    }
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(path);
+    }
+    dirs::home_dir().ok_or_else(|| "Could not determine home directory".to_string())
+}
+
+/// Expand a leading `~` using `home_dir()` so absolute `HOME` (and on Windows
+/// `USERPROFILE`) overrides are honored consistently across platforms.
+pub(crate) fn expand_tilde_path(path: &str) -> PathBuf {
+    if path == "~" {
+        if let Ok(home) = home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = path
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| path.strip_prefix("~\\")).flatten())
+    {
+        if let Ok(home) = home_dir() {
+            let mut pb = home;
+            #[cfg(windows)]
+            let parts = rest.split(['/', '\\']);
+            #[cfg(not(windows))]
+            let parts = rest.split('/');
+            for part in parts {
+                if !part.is_empty() {
+                    pb.push(part);
+                }
+            }
+            return pb;
+        }
+    }
+    PathBuf::from(expand_tilde_string(path))
+}
+
+pub(crate) fn expand_tilde_string(path: &str) -> String {
+    shellexpand::tilde_with_context(path, || {
+        home_dir().ok().map(|p| p.to_string_lossy().into_owned())
+    })
+    .into_owned()
 }
 
 struct ParsedAuthority {
@@ -886,7 +931,7 @@ pub(crate) fn is_legacy_airgap_log_path(path: &str) -> bool {
     let Ok(legacy) = AuditLog::legacy_airgap_log_path() else {
         return false;
     };
-    Path::new(shellexpand::tilde(path).as_ref()) == legacy
+    expand_tilde_path(path) == legacy
 }
 
 impl EffectivePolicy {
@@ -940,7 +985,7 @@ impl EffectivePolicy {
         let network_is_default = match network.audit_log_path.as_deref() {
             None | Some("~/.lit/audit.log") => true,
             Some(p) => {
-                let pb = PathBuf::from(shellexpand::tilde(p).as_ref());
+                let pb = expand_tilde_path(p);
                 default_log
                     .as_ref()
                     .is_some_and(|dl| pb == *dl || pb == dl.with_file_name("audit.v2.log"))
@@ -1266,10 +1311,10 @@ pub fn enforce_endpoint_policy(
     let normalized_path = match endpoint {
         TypedEndpoint::FileUrl {
             path, host: None, ..
-        } => shellexpand::tilde(path).into_owned(),
+        } => expand_tilde_string(path),
         TypedEndpoint::LocalPath { path }
         | TypedEndpoint::RemovableMedia { path }
-        | TypedEndpoint::NetworkShare { path } => shellexpand::tilde(path).into_owned(),
+        | TypedEndpoint::NetworkShare { path } => expand_tilde_string(path),
         _ => sanitized.clone(),
     };
 
