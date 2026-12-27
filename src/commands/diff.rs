@@ -1,6 +1,9 @@
 use crate::config::LitConfig;
-use crate::core::diff::{collect_tree_files, diff_blobs, diff_trees, DiffStat, FileDiff};
+use crate::core::diff::{
+    collect_tree_files, diff_blobs, diff_trees, DiffStat, FileDiff, FileStatus,
+};
 use crate::core::{find_repo_root, Blob, Object, ObjectHash};
+use crate::crypto::encryption::require_rotation_complete;
 use crate::response::DiffResponse;
 use crate::storage::binary_index::{file_stat, with_configured_pool, StatCache, StatCacheEntry};
 use crate::storage::index::IndexEntry;
@@ -28,13 +31,10 @@ pub fn execute(
 
     let file_diffs = if let Some(r1) = ref1 {
         let r2 = ref2.unwrap_or_else(|| "HEAD".to_string());
-        // Commit-to-commit or branch-to-branch diff
         diff_refs(&repo_root, &store, &r1, &r2)?
     } else if staged {
-        // Index vs HEAD
         diff_staged(&repo_root, &store)?
     } else {
-        // Working tree vs index
         diff_working(&repo_root, &store)?
     };
 
@@ -63,11 +63,30 @@ pub fn execute(
     })
 }
 
+fn mode_only_diff(path: &str, hash: &str) -> FileDiff {
+    FileDiff {
+        path: path.to_string(),
+        status: FileStatus::Modified,
+        hunks: vec![],
+        old_hash: Some(hash.to_string()),
+        new_hash: None,
+        is_binary: false,
+        additions: 0,
+        deletions: 0,
+    }
+}
+
+fn stat_mode_changed(stat: &crate::storage::binary_index::FileStat, indexed: &str) -> bool {
+    cfg!(unix) && matches!(indexed, "100644" | "100755") && stat.mode != indexed
+}
+
 /// Diff working tree against index (unstaged changes) using stat cache + parallel I/O.
 fn diff_working(
     repo_root: &std::path::Path,
     store: &ObjectStore,
 ) -> Result<Vec<FileDiff>, crate::errors::LitError> {
+    // Always enforce key-rotation completeness even when `.lit/index` is absent.
+    require_rotation_complete(repo_root)?;
     let config = LitConfig::load(Some(repo_root));
     let index_path = repo_root.join(".lit").join("index");
     let (index, index_digest) = match fs::read(&index_path) {
@@ -79,6 +98,9 @@ fn diff_working(
         Err(e) if e.kind() == ErrorKind::NotFound => (Index::new(), None),
         Err(e) => return Err(format!("Failed to read index: {e}").into()),
     };
+
+    // Capture the racy observation boundary BEFORE scanning any file on disk.
+    let scan_started_sec = StatCache::observe_now_sec();
 
     let loaded_cache = index_digest
         .as_ref()
@@ -94,20 +116,49 @@ fn diff_working(
         let file_path = repo_root.join(path);
 
         if entry.mode == "120000" {
-            let current = super::worktree::working_bytes(&file_path, &entry.mode).ok();
+            let stat = match file_stat(&file_path) {
+                Ok(stat) => stat,
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    let old_content = read_blob_by_hash_str(store, &entry.hash)?;
+                    return Ok((
+                        Some(diff_blobs(
+                            path,
+                            Some(&old_content),
+                            None,
+                            Some(entry.hash.clone()),
+                            None,
+                        )),
+                        None,
+                    ));
+                }
+                Err(e) => return Err(format!("Failed to inspect {path}: {e}").into()),
+            };
             let old_content = read_blob_by_hash_str(store, &entry.hash)?;
-            return match current {
-                None => Ok((
-                    Some(diff_blobs(
-                        path,
-                        Some(&old_content),
+            if stat.is_symlink {
+                let bytes = super::worktree::working_bytes(&file_path, "120000")
+                    .map_err(|e| format!("Failed to read symlink {path}: {e}"))?;
+                return if bytes != old_content {
+                    Ok((
+                        Some(diff_blobs(
+                            path,
+                            Some(&old_content),
+                            Some(&bytes),
+                            Some(entry.hash.clone()),
+                            None,
+                        )),
                         None,
-                        Some(entry.hash.clone()),
-                        None,
-                    )),
-                    None,
-                )),
-                Some(bytes) if bytes != old_content => Ok((
+                    ))
+                } else {
+                    Ok((None, None))
+                };
+            }
+            // Tracked symlink replaced with a regular file (or other entry type): report Modified.
+            let meta = fs::symlink_metadata(&file_path)
+                .map_err(|e| format!("Failed to inspect {path}: {e}"))?;
+            if meta.file_type().is_file() {
+                let bytes =
+                    fs::read(&file_path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+                return Ok((
                     Some(diff_blobs(
                         path,
                         Some(&old_content),
@@ -116,9 +167,9 @@ fn diff_working(
                         None,
                     )),
                     None,
-                )),
-                Some(_) => Ok((None, None)),
-            };
+                ));
+            }
+            return Ok((Some(mode_only_diff(path, &entry.hash)), None));
         }
 
         let stat = match file_stat(&file_path) {
@@ -142,6 +193,9 @@ fn diff_working(
         if !stat.is_symlink {
             if let Some(cached_hash) = cache_ref.and_then(|c| c.lookup_hash(path, &stat)) {
                 if cached_hash == entry.hash {
+                    if stat_mode_changed(&stat, &entry.mode) {
+                        return Ok((Some(mode_only_diff(path, &entry.hash)), None));
+                    }
                     return Ok((None, None));
                 }
             }
@@ -162,21 +216,24 @@ fn diff_working(
             }
             let current_content =
                 fs::read(&file_path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+            let post_stat = file_stat(&file_path).ok();
             let current_hash = Object::Blob(Blob::new(current_content.clone()))
                 .hash()
                 .as_str()
                 .to_owned();
-            let cache_entry = StatCacheEntry {
-                path: path.clone(),
-                hash: current_hash.clone(),
-                mode: stat.mode,
-                size: stat.size,
-                mtime_sec: stat.mtime_sec,
-                mtime_nsec: stat.mtime_nsec,
-                is_symlink: false,
-            };
+            let cache_entry = post_stat.filter(|post| *post == stat).map(|_| {
+                StatCacheEntry::from_stat(
+                    path.clone(),
+                    current_hash.clone(),
+                    &stat,
+                    scan_started_sec,
+                )
+            });
             if current_hash == entry.hash {
-                return Ok((None, Some(cache_entry)));
+                if stat_mode_changed(&stat, &entry.mode) {
+                    return Ok((Some(mode_only_diff(path, &entry.hash)), cache_entry));
+                }
+                return Ok((None, cache_entry));
             }
             let old_content = read_blob_by_hash_str(store, &entry.hash)?;
             return Ok((
@@ -187,7 +244,7 @@ fn diff_working(
                     Some(entry.hash.clone()),
                     None,
                 )),
-                Some(cache_entry),
+                cache_entry,
             ));
         }
 
@@ -335,17 +392,14 @@ fn resolve_ref(
         return Ok(ObjectHash::from_hex(head));
     }
 
-    // Try as branch ref
     if let Ok(hash) = crate::core::read_ref(repo_root, &format!("heads/{}", reference)) {
         return Ok(ObjectHash::from_hex(hash));
     }
 
-    // Try as tag ref
     if let Ok(hash) = crate::core::read_ref(repo_root, &format!("tags/{}", reference)) {
         return Ok(ObjectHash::from_hex(hash));
     }
 
-    // Try as raw hash
     Ok(ObjectHash::from_hex(reference.to_string()))
 }
 

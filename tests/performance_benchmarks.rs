@@ -405,8 +405,8 @@ fn bench_linear_myers_large_similar_files() {
 
 #[test]
 fn bench_linear_myers_completely_dissimilar_files() {
-    // With old O((N+M)*D) trace cloning, 2,500 completely dissimilar lines would allocate ~100GB+.
-    // Linear-space Myers completes in milliseconds with O(N+M) memory.
+    // With old O((N+M)*D) trace cloning, 2,500 completely dissimilar lines would allocate ~382 MiB
+    // of trace vectors on 64-bit targets. Linear-space Myers completes in milliseconds with O(N+M) memory.
     let lines = 2_500usize;
     let old_owned: Vec<String> = (0..lines).map(|i| format!("old-unique-{i}")).collect();
     let new_owned: Vec<String> = (0..lines).map(|i| format!("new-unique-{i}")).collect();

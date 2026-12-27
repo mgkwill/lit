@@ -1,6 +1,6 @@
 use crate::core::find_repo_root;
-use crate::core::ignore::IgnoreMatcher;
 use crate::response::{WatchEvent, WatchResponse};
+use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
@@ -37,29 +37,142 @@ fn install_signal_handlers() {
     STOP_REQUESTED.store(false, Ordering::Relaxed);
 }
 
-/// Sub-second file stamp combining nanosecond mtime and file size.
+/// Sub-second file stamp combining signed epoch nanosecond mtime, availability, and file size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
-    mtime_secs: u64,
+    mtime_present: bool,
+    mtime_secs: i64,
     mtime_nanos: u32,
     size: u64,
 }
 
-/// Compiled glob filter backed by `crate::core::ignore::IgnoreMatcher`.
+/// Exact-path glob filter (M6): does NOT inherit `.litignore` ancestor-prefix, comment `#`,
+/// or negation `!` semantics.
+///
+/// Supported syntax: `*` (non-`/`), `**` (including across `/`), `?`, and `[abc]`/`[!abc]`.
+/// Patterns without `/` match the file's path at any depth (e.g. `*.rs` matches `src/main.rs`
+/// and NOT `src/main.rs/notes.txt`). Patterns containing `/` are anchored at repo root.
 struct WatchFilter {
-    matcher: IgnoreMatcher,
+    regex: Regex,
 }
 
 impl WatchFilter {
-    fn compile(pattern: &str) -> Self {
-        let trimmed = pattern.trim();
-        let matcher = IgnoreMatcher::from_patterns(trimmed);
-        Self { matcher }
+    fn compile(pattern: &str) -> Result<Self, String> {
+        let mut pat = pattern.trim();
+        if let Some(rest) = pat.strip_prefix("./") {
+            pat = rest;
+        }
+        let anchored = if let Some(rest) = pat.strip_prefix('/') {
+            pat = rest;
+            true
+        } else {
+            pat.contains('/')
+        };
+        let regex_str = glob_to_regex(pat, anchored);
+        let regex =
+            Regex::new(&regex_str).map_err(|e| format!("Invalid watch filter '{pattern}': {e}"))?;
+        Ok(Self { regex })
     }
 
     fn matches(&self, rel_path: &str) -> bool {
-        self.matcher.is_ignored(rel_path, false)
+        self.regex.is_match(rel_path)
     }
+}
+
+fn glob_to_regex(pattern: &str, anchored: bool) -> String {
+    let mut out = String::with_capacity(pattern.len() * 2 + 12);
+    out.push('^');
+    if !anchored {
+        out.push_str("(?:.*/)?");
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if i + 1 < chars.len() {
+                    out.push_str(&regex::escape(&chars[i + 1].to_string()));
+                    i += 2;
+                } else {
+                    out.push_str("\\\\");
+                    i += 1;
+                }
+            }
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    while i + 1 < chars.len() && chars[i + 1] == '*' {
+                        i += 1;
+                    }
+                    if i + 1 < chars.len() && chars[i + 1] == '/' {
+                        out.push_str("(?:.*/)?");
+                        i += 2;
+                    } else {
+                        out.push_str(".*");
+                        i += 1;
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                i += 1;
+            }
+            '[' => {
+                if let Some(close) = find_char_class_end(&chars, i + 1) {
+                    out.push('[');
+                    let mut j = i + 1;
+                    if j < close && (chars[j] == '!' || chars[j] == '^') {
+                        out.push('^');
+                        j += 1;
+                    }
+                    while j < close {
+                        if chars[j] == '\\' && j + 1 < close {
+                            out.push('\\');
+                            out.push(chars[j + 1]);
+                            j += 2;
+                        } else {
+                            out.push(chars[j]);
+                            j += 1;
+                        }
+                    }
+                    out.push(']');
+                    i = close + 1;
+                } else {
+                    out.push_str("\\[");
+                    i += 1;
+                }
+            }
+            c => {
+                out.push_str(&regex::escape(&c.to_string()));
+                i += 1;
+            }
+        }
+    }
+    out.push('$');
+    out
+}
+
+fn find_char_class_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut j = start;
+    if j < chars.len() && (chars[j] == '!' || chars[j] == '^') {
+        j += 1;
+    }
+    if j < chars.len() && chars[j] == ']' {
+        j += 1;
+    }
+    while j < chars.len() {
+        if chars[j] == '\\' {
+            j += 2;
+            continue;
+        }
+        if chars[j] == ']' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
 }
 
 pub fn execute(
@@ -68,18 +181,20 @@ pub fn execute(
 ) -> Result<WatchResponse, crate::errors::LitError> {
     let repo_root = find_repo_root()?;
     install_signal_handlers();
-    let (resp, _) = execute_in_with_options(
+    // M7: Do NOT buffer emitted events in memory during continuous CLI watching.
+    let (resp, _) = execute_in_internal(
         &repo_root,
         debounce_ms,
         filter.as_deref(),
         false,
         Some(&STOP_REQUESTED),
+        false,
     )?;
     Ok(resp)
 }
 
 /// Run watch against an explicit repository root with optional single-pass (`once`)
-/// execution and cooperative cancellation via `stop`.
+/// execution and cooperative cancellation via `stop`, returning collected events.
 pub fn execute_in_with_options(
     repo_root: &Path,
     debounce_ms: u64,
@@ -87,9 +202,21 @@ pub fn execute_in_with_options(
     once: bool,
     stop: Option<&AtomicBool>,
 ) -> Result<(WatchResponse, Vec<WatchEvent>), crate::errors::LitError> {
+    execute_in_internal(repo_root, debounce_ms, filter, once, stop, true)
+}
+
+fn execute_in_internal(
+    repo_root: &Path,
+    debounce_ms: u64,
+    filter: Option<&str>,
+    once: bool,
+    stop: Option<&AtomicBool>,
+    collect_events: bool,
+) -> Result<(WatchResponse, Vec<WatchEvent>), crate::errors::LitError> {
     let compiled_filter = filter
         .filter(|p| !p.trim().is_empty())
-        .map(WatchFilter::compile);
+        .map(WatchFilter::compile)
+        .transpose()?;
     let mut last_state = scan_files(repo_root, compiled_filter.as_ref())?;
     let debounce = Duration::from_millis(debounce_ms);
 
@@ -99,6 +226,7 @@ pub fn execute_in_with_options(
     );
 
     let mut emitted = Vec::new();
+    let mut events_emitted = 0usize;
     let mut stdout = io::stdout();
 
     let start_event = WatchEvent {
@@ -149,7 +277,10 @@ pub fn execute_in_with_options(
                 closed = true;
                 break;
             }
-            emitted.push(event);
+            events_emitted += 1;
+            if collect_events {
+                emitted.push(event);
+            }
         }
 
         last_state = current_state;
@@ -158,11 +289,10 @@ pub fn execute_in_with_options(
         }
     }
 
-    let count = emitted.len();
     Ok((
         WatchResponse {
-            events_emitted: count,
-            message: format!("Watch stopped after {count} event(s)"),
+            events_emitted,
+            message: format!("Watch stopped after {events_emitted} event(s)"),
         },
         emitted,
     ))
@@ -221,6 +351,27 @@ fn diff_snapshots(
     events
 }
 
+fn system_time_to_signed(time: SystemTime) -> (i64, u32) {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(dur) => (
+            i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+            dur.subsec_nanos(),
+        ),
+        Err(err) => {
+            let dur = err.duration();
+            let secs = i64::try_from(dur.as_secs()).unwrap_or(i64::MAX);
+            if dur.subsec_nanos() == 0 {
+                (-secs, 0)
+            } else {
+                (
+                    (-secs).saturating_sub(1),
+                    1_000_000_000 - dur.subsec_nanos(),
+                )
+            }
+        }
+    }
+}
+
 /// Scan files and return map of relative_path -> sub-second FileStamp.
 fn scan_files(
     repo_root: &Path,
@@ -270,17 +421,21 @@ fn scan_files(
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("Failed to stat {}: {e}", path.display())),
         };
-        let duration = meta
-            .modified()
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
+        // L1: Preserve signed epoch seconds and explicit availability.
+        let (mtime_present, mtime_secs, mtime_nanos) = match meta.modified() {
+            Ok(t) => {
+                let (s, ns) = system_time_to_signed(t);
+                (true, s, ns)
+            }
+            Err(_) => (false, 0, 0),
+        };
 
         files.insert(
             rel_path,
             FileStamp {
-                mtime_secs: duration.as_secs(),
-                mtime_nanos: duration.subsec_nanos(),
+                mtime_present,
+                mtime_secs,
+                mtime_nanos,
                 size: meta.len(),
             },
         );
@@ -295,36 +450,79 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn glob_filter_replaces_substring_matching() {
-        let rs_filter = WatchFilter::compile("*.rs");
+    fn glob_filter_matches_exact_paths_without_ancestor_leakage() {
+        let rs_filter = WatchFilter::compile("*.rs").unwrap();
         assert!(rs_filter.matches("src/main.rs"));
         assert!(rs_filter.matches("lib.rs"));
         assert!(!rs_filter.matches("src/main.rs.bak"));
+        assert!(!rs_filter.matches("src/example.rs/notes.txt"));
         assert!(!rs_filter.matches("notes/rs_guide.md"));
 
-        let nested = WatchFilter::compile("src/**/*.toml");
+        let src_rs = WatchFilter::compile("src/*.rs").unwrap();
+        assert!(src_rs.matches("src/main.rs"));
+        assert!(!src_rs.matches("src/example.rs/notes.txt"));
+        assert!(!src_rs.matches("src/sub/main.rs"));
+
+        let nested = WatchFilter::compile("src/**/*.toml").unwrap();
         assert!(nested.matches("src/Cargo.toml"));
         assert!(nested.matches("src/a/b/config.toml"));
         assert!(!nested.matches("other/Cargo.toml"));
+
+        // Literal `#` and `!` characters do NOT behave as ignore comments/negations.
+        let hash_file = WatchFilter::compile("#notes.txt").unwrap();
+        assert!(hash_file.matches("#notes.txt"));
     }
 
     #[test]
-    fn detects_subsecond_and_size_changes() {
-        let dir = TempDir::new().unwrap();
-        let file = dir.path().join("edit.rs");
-        fs::write(&file, "a").unwrap();
-
-        let filter = WatchFilter::compile("*.rs");
-        let snap1 = scan_files(dir.path(), Some(&filter)).unwrap();
-
-        std::thread::sleep(Duration::from_millis(15));
-        fs::write(&file, "bb").unwrap();
-        let snap2 = scan_files(dir.path(), Some(&filter)).unwrap();
-
+    fn detects_same_size_subsecond_mtime_changes() {
+        // L2: Keep size identical ("a" -> "b") so only nanosecond mtime can detect the edit.
+        let mut snap1 = HashMap::new();
+        snap1.insert(
+            "edit.rs".to_string(),
+            FileStamp {
+                mtime_present: true,
+                mtime_secs: 1_700_000_000,
+                mtime_nanos: 100_000_000,
+                size: 1,
+            },
+        );
+        let mut snap2 = HashMap::new();
+        snap2.insert(
+            "edit.rs".to_string(),
+            FileStamp {
+                mtime_present: true,
+                mtime_secs: 1_700_000_000,
+                mtime_nanos: 100_000_001,
+                size: 1,
+            },
+        );
         let events = diff_snapshots(&snap1, &snap2);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "modified");
         assert_eq!(events[0].path, "edit.rs");
+
+        // Pre-epoch and unavailable timestamps remain distinguishable.
+        let mut pre_epoch = HashMap::new();
+        pre_epoch.insert(
+            "old.rs".to_string(),
+            FileStamp {
+                mtime_present: true,
+                mtime_secs: -1,
+                mtime_nanos: 500,
+                size: 1,
+            },
+        );
+        let mut unavailable = HashMap::new();
+        unavailable.insert(
+            "old.rs".to_string(),
+            FileStamp {
+                mtime_present: false,
+                mtime_secs: 0,
+                mtime_nanos: 0,
+                size: 1,
+            },
+        );
+        assert_eq!(diff_snapshots(&pre_epoch, &unavailable).len(), 1);
     }
 
     #[test]

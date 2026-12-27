@@ -1,11 +1,13 @@
 use crate::config::PerformanceConfig;
-use crate::crypto::encryption::{EncryptionConfig, EncryptionManager};
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
+use crate::crypto::encryption::{
+    lock_key_writes, require_rotation_complete, EncryptionConfig, EncryptionManager,
+};
+use byteorder::{BigEndian, WriteBytesExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::SystemTime;
 use subtle::ConstantTimeEq;
@@ -14,21 +16,35 @@ use subtle::ConstantTimeEq;
 const BINARY_INDEX_MAGIC: &[u8; 4] = b"LITX";
 /// Binary index format version (legacy v1 wire format)
 const BINARY_INDEX_VERSION: u32 = 1;
-/// Disposable stat-cache format version (v2, bound to `.lit/index` SHA-256)
-const STAT_CACHE_VERSION: u32 = 2;
+/// Disposable stat-cache format version (v3: index SHA-256 + identity/ctime + payload SHA-256)
+const STAT_CACHE_VERSION: u32 = 3;
 
 /// Hard ceiling on total binary index / stat cache file size (128 MiB) to prevent OOM.
 const MAX_BINARY_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard ceiling on entry count so many tiny entries cannot exhaust memory.
+const MAX_ENTRIES: usize = 250_000;
+/// Hard ceiling on cumulative decoded entry memory budget (64 MiB).
+const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
+/// Per-entry fixed overhead charged against `MAX_DECODED_BYTES`.
+const DECODED_ENTRY_OVERHEAD: usize = 192;
 /// Per-field length limits guarding against malformed lengths and excessive allocations.
 const MAX_PATH_LEN: usize = 16 * 1024;
 const MAX_HASH_LEN: usize = 512;
 const MAX_MODE_LEN: usize = 16;
 /// Minimum encoded byte size of a v1 entry: path_len(4)+hash_len(4)+mode_len(2)+size(8)+mtime(8).
 const MIN_V1_ENTRY_BYTES: usize = 4 + 4 + 2 + 8 + 8;
-/// Minimum encoded byte size of a v2 entry: v1 + mtime_nsec(4) + is_symlink(1).
-const MIN_V2_ENTRY_BYTES: usize = MIN_V1_ENTRY_BYTES + 4 + 1;
+/// Minimum encoded byte size of a v3 entry:
+/// path_len(4)+hash_len(4)+mode_len(2)+size(8)+dev(8)+ino(8)+mtime_sec(8)+mtime_nsec(4)+ctime_sec(8)+ctime_nsec(4)+observed_sec(8)+flags(1).
+const MIN_V3_ENTRY_BYTES: usize = 4 + 4 + 2 + 8 + 8 + 8 + 8 + 4 + 8 + 4 + 8 + 1;
 /// Cap initial HashMap preallocation so corrupt headers cannot trigger giant allocations.
 const MAX_INITIAL_CAPACITY: usize = 65_536;
+/// Minimum v3 header + trailing SHA-256 checksum length: magic(4)+ver(4)+index_sha(32)+count(4)+payload_sha(32).
+const MIN_V3_FRAME_BYTES: usize = 4 + 4 + 32 + 4 + 32;
+
+const FLAG_IS_SYMLINK: u8 = 0b0000_0001;
+const FLAG_MTIME_PRESENT: u8 = 0b0000_0010;
+const FLAG_HAS_IDENTITY: u8 = 0b0000_0100;
+const KNOWN_FLAGS: u8 = FLAG_IS_SYMLINK | FLAG_MTIME_PRESENT | FLAG_HAS_IDENTITY;
 
 /// Binary index entry — fixed-format, fast load/save format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,10 +68,16 @@ pub struct BinaryIndex {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStat {
     pub size: u64,
+    pub dev: u64,
+    pub ino: u64,
     pub mtime_sec: i64,
     pub mtime_nsec: u32,
+    pub ctime_sec: i64,
+    pub ctime_nsec: u32,
     pub mode: String,
     pub is_symlink: bool,
+    pub mtime_present: bool,
+    pub has_identity: bool,
 }
 
 /// Cached stat + content-hash record for a single tracked path.
@@ -65,9 +87,38 @@ pub struct StatCacheEntry {
     pub hash: String,
     pub mode: String,
     pub size: u64,
+    pub dev: u64,
+    pub ino: u64,
     pub mtime_sec: i64,
     pub mtime_nsec: u32,
+    pub ctime_sec: i64,
+    pub ctime_nsec: u32,
+    /// Wall-clock unix second captured BEFORE this entry's content was read from disk.
+    pub observed_sec: i64,
     pub is_symlink: bool,
+    pub mtime_present: bool,
+    pub has_identity: bool,
+}
+
+impl StatCacheEntry {
+    pub fn from_stat(path: String, hash: String, stat: &FileStat, observed_sec: i64) -> Self {
+        Self {
+            path,
+            hash,
+            mode: stat.mode.clone(),
+            size: stat.size,
+            dev: stat.dev,
+            ino: stat.ino,
+            mtime_sec: stat.mtime_sec,
+            mtime_nsec: stat.mtime_nsec,
+            ctime_sec: stat.ctime_sec,
+            ctime_nsec: stat.ctime_nsec,
+            observed_sec,
+            is_symlink: stat.is_symlink,
+            mtime_present: stat.mtime_present,
+            has_identity: stat.has_identity,
+        }
+    }
 }
 
 /// Disposable `.lit/index.cache` snapshot bound to the authoritative `.lit/index` SHA-256 digest.
@@ -75,34 +126,41 @@ pub struct StatCacheEntry {
 pub struct StatCache {
     /// SHA-256 digest of the raw `.lit/index` file bytes this cache was built against.
     pub index_sha256: [u8; 32],
-    /// Unix epoch seconds when this cache snapshot was captured (for racy-mtime checks).
-    pub written_sec: i64,
-    /// Sub-second nanoseconds when this cache snapshot was captured.
-    pub written_nsec: u32,
     pub entries: HashMap<String, StatCacheEntry>,
 }
 
 impl StatCache {
     pub fn new(index_sha256: [u8; 32]) -> Self {
-        let (written_sec, written_nsec) = now_epoch();
         Self {
             index_sha256,
-            written_sec,
-            written_nsec,
             entries: HashMap::new(),
         }
     }
 
-    /// Return the cached content hash if and only if the entry matches the current
-    /// `FileStat` AND is not vulnerable to the racy-same-second mtime window.
+    /// Return the cached content hash if and only if:
+    /// - Reliable file identity (`dev`/`ino`/`ctime`) and modification time are available.
+    /// - The entry is outside the racy-same/previous-second window for BOTH `mtime` and `ctime`
+    ///   relative to when the entry's content was observed (captured BEFORE the read).
+    /// - All stat fields match exactly.
     pub fn lookup_hash(&self, path: &str, current: &FileStat) -> Option<&str> {
         let cached = self.entries.get(path)?;
-        if self.is_racy(current.mtime_sec) {
+        if !current.mtime_present
+            || !current.has_identity
+            || !cached.mtime_present
+            || !cached.has_identity
+        {
+            return None;
+        }
+        if is_racy_entry(cached.observed_sec, current.mtime_sec, current.ctime_sec) {
             return None;
         }
         if cached.size == current.size
+            && cached.dev == current.dev
+            && cached.ino == current.ino
             && cached.mtime_sec == current.mtime_sec
             && cached.mtime_nsec == current.mtime_nsec
+            && cached.ctime_sec == current.ctime_sec
+            && cached.ctime_nsec == current.ctime_nsec
             && cached.mode == current.mode
             && cached.is_symlink == current.is_symlink
         {
@@ -112,11 +170,6 @@ impl StatCache {
         }
     }
 
-    /// Guard against racy edits in the current or previous second (or future clock skew).
-    pub fn is_racy(&self, file_mtime_sec: i64) -> bool {
-        self.written_sec <= 0 || file_mtime_sec >= self.written_sec.saturating_sub(1)
-    }
-
     /// Compute the SHA-256 digest of raw `.lit/index` file bytes.
     pub fn digest_index_bytes(bytes: &[u8]) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -124,29 +177,25 @@ impl StatCache {
         hasher.finalize().into()
     }
 
+    /// Capture the current epoch second (call BEFORE reading files so racy guard is sound).
+    pub fn observe_now_sec() -> i64 {
+        now_epoch().0
+    }
+
     /// Load and validate `.lit/index.cache` against `expected_index_sha256`.
-    /// Returns `None` on missing, unreadable, oversized, corrupt, mismatched, or undecryptable cache.
+    /// Returns `None` on missing, unreadable, symlinked, oversized, corrupt, mismatched, or
+    /// undecryptable cache.
     pub fn load(repo_root: &Path, expected_index_sha256: &[u8; 32]) -> Option<Self> {
+        require_rotation_complete(repo_root).ok()?;
         let cache_path = repo_root.join(".lit").join("index.cache");
-        let meta = fs::symlink_metadata(&cache_path).ok()?;
-        if !meta.file_type().is_file() || meta.len() > MAX_BINARY_INDEX_BYTES {
-            return None;
-        }
-        let raw = fs::read(&cache_path).ok()?;
-        if raw.len() as u64 > MAX_BINARY_INDEX_BYTES {
-            return None;
-        }
+        let raw = read_regular_bounded(&cache_path, MAX_BINARY_INDEX_BYTES).ok()?;
         let payload = if EncryptionConfig::load(repo_root).ok()?.enabled {
             let manager = EncryptionManager::for_repository(repo_root, None, false).ok()?;
             manager.decrypt(&raw).ok()?
         } else {
             raw
         };
-        let cache = decode_stat_cache(&payload).ok()?;
-        if cache.index_sha256.ct_eq(expected_index_sha256).unwrap_u8() != 1 {
-            return None;
-        }
-        Some(cache)
+        decode_stat_cache(&payload, expected_index_sha256).ok()
     }
 
     /// Best-effort atomic write of `.lit/index.cache`. Never mutates `.lit/index` and
@@ -156,11 +205,19 @@ impl StatCache {
     }
 
     fn try_save(&self, repo_root: &Path) -> Result<(), String> {
+        require_rotation_complete(repo_root)?;
         let lit_dir = repo_root.join(".lit");
         let cache_path = lit_dir.join("index.cache");
         let plain = encode_stat_cache(self)?;
-        let bytes = if EncryptionConfig::load(repo_root)?.enabled {
-            // Do not create a new key just to write a disposable cache.
+        let encryption_enabled = EncryptionConfig::load(repo_root)?.enabled;
+        let _key_guard = if encryption_enabled {
+            Some(lock_key_writes(repo_root, false).map_err(|e| format!("Lock key writes: {e}"))?)
+        } else {
+            None
+        };
+        let bytes = if encryption_enabled {
+            // Re-verify rotation didn't start before locking and don't create a new key for a cache.
+            require_rotation_complete(repo_root)?;
             let manager = EncryptionManager::for_repository(repo_root, None, false)?;
             manager.encrypt(&plain)?
         } else {
@@ -179,22 +236,107 @@ impl StatCache {
     }
 }
 
+/// Guard against racy edits in the current or previous second (or future clock skew)
+/// across both modification time and inode change time.
+fn is_racy_entry(observed_sec: i64, file_mtime_sec: i64, file_ctime_sec: i64) -> bool {
+    observed_sec <= 0
+        || file_mtime_sec >= observed_sec.saturating_sub(1)
+        || file_ctime_sec >= observed_sec.saturating_sub(1)
+}
+
+/// Open a regular file without following symlinks (on Unix) and read strictly bounded bytes
+/// from that single opened descriptor (no metadata/read TOCTOU).
+fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = open_regular_nofollow(path)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err("Path is not a regular file".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "File exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            meta.len()
+        ));
+    }
+    let mut data = Vec::with_capacity(meta.len().min(MAX_INITIAL_CAPACITY as u64) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if data.len() as u64 > max_bytes {
+        return Err(format!(
+            "File grew beyond maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(data)
+}
+
+fn open_regular_nofollow(path: &Path) -> Result<File, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| format!("Failed to open {}: {e}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err("Path is not a regular file".to_string());
+        }
+        File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))
+    }
+}
+
 /// Inspect a path without following symlinks and capture stat fields needed for caching.
 pub fn file_stat(path: &Path) -> std::io::Result<FileStat> {
     let meta = fs::symlink_metadata(path)?;
-    let (mtime_sec, mtime_nsec) = system_time_to_epoch(meta.modified().ok());
+    let (mtime_present, mtime_sec, mtime_nsec) = match meta.modified() {
+        Ok(time) => {
+            let (s, ns) = system_time_to_epoch(time);
+            (true, s, ns)
+        }
+        Err(_) => (false, 0, 0),
+    };
     let is_symlink = meta.file_type().is_symlink();
     let mode = if is_symlink {
         "120000".to_string()
     } else {
         regular_file_mode(&meta).to_string()
     };
+    #[cfg(unix)]
+    let (has_identity, dev, ino, ctime_sec, ctime_nsec) = {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_nsec = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
+        let valid_ctime = ctime_nsec < 1_000_000_000;
+        (
+            valid_ctime,
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            ctime_nsec,
+        )
+    };
+    #[cfg(not(unix))]
+    let (has_identity, dev, ino, ctime_sec, ctime_nsec) = (false, 0, 0, 0, 0);
+
     Ok(FileStat {
         size: meta.len(),
+        dev,
+        ino,
         mtime_sec,
         mtime_nsec,
+        ctime_sec,
+        ctime_nsec,
         mode,
         is_symlink,
+        mtime_present,
+        has_identity,
     })
 }
 
@@ -230,30 +372,27 @@ pub fn with_configured_pool<T: Send>(
 }
 
 fn now_epoch() -> (i64, u32) {
-    system_time_to_epoch(Some(SystemTime::now()))
+    system_time_to_epoch(SystemTime::now())
 }
 
-fn system_time_to_epoch(time: Option<SystemTime>) -> (i64, u32) {
-    match time {
-        Some(t) => match t.duration_since(SystemTime::UNIX_EPOCH) {
-            Ok(dur) => (
-                i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
-                dur.subsec_nanos(),
-            ),
-            Err(err) => {
-                let dur = err.duration();
-                let secs = i64::try_from(dur.as_secs()).unwrap_or(i64::MAX);
-                if dur.subsec_nanos() == 0 {
-                    (-secs, 0)
-                } else {
-                    (
-                        (-secs).saturating_sub(1),
-                        1_000_000_000 - dur.subsec_nanos(),
-                    )
-                }
+fn system_time_to_epoch(time: SystemTime) -> (i64, u32) {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(dur) => (
+            i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+            dur.subsec_nanos(),
+        ),
+        Err(err) => {
+            let dur = err.duration();
+            let secs = i64::try_from(dur.as_secs()).unwrap_or(i64::MAX);
+            if dur.subsec_nanos() == 0 {
+                (-secs, 0)
+            } else {
+                (
+                    (-secs).saturating_sub(1),
+                    1_000_000_000 - dur.subsec_nanos(),
+                )
             }
-        },
-        None => (0, 0),
+        }
     }
 }
 
@@ -263,10 +402,9 @@ fn encode_stat_cache(cache: &StatCache) -> Result<Vec<u8>, String> {
     buf.write_u32::<BigEndian>(STAT_CACHE_VERSION)
         .map_err(|e| format!("Write error: {e}"))?;
     buf.extend_from_slice(&cache.index_sha256);
-    buf.write_i64::<BigEndian>(cache.written_sec)
-        .map_err(|e| format!("Write error: {e}"))?;
-    buf.write_u32::<BigEndian>(cache.written_nsec)
-        .map_err(|e| format!("Write error: {e}"))?;
+    if cache.entries.len() > MAX_ENTRIES {
+        return Err("Stat cache exceeds maximum entry count".to_string());
+    }
     let count =
         u32::try_from(cache.entries.len()).map_err(|_| "Stat cache has too many entries")?;
     buf.write_u32::<BigEndian>(count)
@@ -280,88 +418,132 @@ fn encode_stat_cache(cache: &StatCache) -> Result<Vec<u8>, String> {
         write_len_str_u16(&mut buf, &entry.mode, MAX_MODE_LEN, "mode")?;
         buf.write_u64::<BigEndian>(entry.size)
             .map_err(|e| format!("Write error: {e}"))?;
+        buf.write_u64::<BigEndian>(entry.dev)
+            .map_err(|e| format!("Write error: {e}"))?;
+        buf.write_u64::<BigEndian>(entry.ino)
+            .map_err(|e| format!("Write error: {e}"))?;
         buf.write_i64::<BigEndian>(entry.mtime_sec)
             .map_err(|e| format!("Write error: {e}"))?;
         buf.write_u32::<BigEndian>(entry.mtime_nsec)
             .map_err(|e| format!("Write error: {e}"))?;
-        buf.write_u8(u8::from(entry.is_symlink))
+        buf.write_i64::<BigEndian>(entry.ctime_sec)
+            .map_err(|e| format!("Write error: {e}"))?;
+        buf.write_u32::<BigEndian>(entry.ctime_nsec)
+            .map_err(|e| format!("Write error: {e}"))?;
+        buf.write_i64::<BigEndian>(entry.observed_sec)
+            .map_err(|e| format!("Write error: {e}"))?;
+        let mut flags = 0u8;
+        if entry.is_symlink {
+            flags |= FLAG_IS_SYMLINK;
+        }
+        if entry.mtime_present {
+            flags |= FLAG_MTIME_PRESENT;
+        }
+        if entry.has_identity {
+            flags |= FLAG_HAS_IDENTITY;
+        }
+        buf.write_u8(flags)
             .map_err(|e| format!("Write error: {e}"))?;
     }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&buf);
+    let checksum: [u8; 32] = hasher.finalize().into();
+    buf.extend_from_slice(&checksum);
     Ok(buf)
 }
 
-fn decode_stat_cache(data: &[u8]) -> Result<StatCache, String> {
-    let mut cursor = Cursor::new(data);
-    let mut magic = [0u8; 4];
-    cursor
-        .read_exact(&mut magic)
-        .map_err(|e| format!("Read error: {e}"))?;
-    if &magic != BINARY_INDEX_MAGIC {
+fn decode_stat_cache(data: &[u8], expected_index_sha256: &[u8; 32]) -> Result<StatCache, String> {
+    if data.len() as u64 > MAX_BINARY_INDEX_BYTES {
+        return Err("Stat cache exceeds maximum allowed size".to_string());
+    }
+    if data.len() < MIN_V3_FRAME_BYTES {
+        return Err("Stat cache truncated".to_string());
+    }
+
+    // Verify full-payload SHA-256 checksum BEFORE trusting header fields or allocating maps.
+    let body_end = data.len() - 32;
+    let (body, stored_checksum) = data.split_at(body_end);
+    let mut hasher = Sha256::new();
+    hasher.update(body);
+    let computed: [u8; 32] = hasher.finalize().into();
+    if computed.ct_eq(stored_checksum).unwrap_u8() != 1 {
+        return Err("Stat cache payload checksum mismatch".to_string());
+    }
+
+    let mut offset = 0usize;
+    let magic = read_bytes(body, &mut offset, 4)?;
+    if magic != BINARY_INDEX_MAGIC {
         return Err("Invalid stat cache magic".to_string());
     }
-    let version = cursor
-        .read_u32::<BigEndian>()
-        .map_err(|e| format!("Read error: {e}"))?;
+    let version = read_u32(body, &mut offset)?;
     if version != STAT_CACHE_VERSION {
         return Err(format!("Unsupported stat cache version: {version}"));
     }
-    let mut index_sha256 = [0u8; 32];
-    cursor
-        .read_exact(&mut index_sha256)
-        .map_err(|e| format!("Read error: {e}"))?;
-    let written_sec = cursor
-        .read_i64::<BigEndian>()
-        .map_err(|e| format!("Read error: {e}"))?;
-    let written_nsec = cursor
-        .read_u32::<BigEndian>()
-        .map_err(|e| format!("Read error: {e}"))?;
-    if written_nsec >= 1_000_000_000 {
-        return Err("Invalid cache timestamp nanoseconds".to_string());
+    let index_sha_slice = read_bytes(body, &mut offset, 32)?;
+    // Reject mismatched index digest BEFORE allocating or parsing any entries.
+    if index_sha_slice.ct_eq(expected_index_sha256).unwrap_u8() != 1 {
+        return Err("Stat cache index digest mismatch".to_string());
     }
-    let count = cursor
-        .read_u32::<BigEndian>()
-        .map_err(|e| format!("Read error: {e}"))? as usize;
+    let mut index_sha256 = [0u8; 32];
+    index_sha256.copy_from_slice(index_sha_slice);
 
-    let pos = cursor.position() as usize;
-    let remaining = data
+    let count = read_u32(body, &mut offset)? as usize;
+    if count > MAX_ENTRIES {
+        return Err(format!(
+            "Stat cache entry count {count} exceeds maximum {MAX_ENTRIES}"
+        ));
+    }
+    let remaining = body
         .len()
-        .checked_sub(pos)
-        .ok_or("Invalid cursor position")?;
+        .checked_sub(offset)
+        .ok_or("Invalid offset in stat cache")?;
     let min_required = count
-        .checked_mul(MIN_V2_ENTRY_BYTES)
+        .checked_mul(MIN_V3_ENTRY_BYTES)
         .ok_or("Stat cache entry count overflow")?;
     if min_required > remaining {
         return Err("Stat cache entry count exceeds file length".to_string());
     }
 
     let capacity = count
-        .min(remaining / MIN_V2_ENTRY_BYTES)
+        .min(remaining / MIN_V3_ENTRY_BYTES)
         .min(MAX_INITIAL_CAPACITY);
     let mut entries = HashMap::with_capacity(capacity);
-    let mut offset = pos;
+    let mut decoded_bytes = 0usize;
 
     for _ in 0..count {
-        let path = read_bounded_str_u32(data, &mut offset, MAX_PATH_LEN, "path")?;
+        let path = read_bounded_str_u32(body, &mut offset, MAX_PATH_LEN, "path")?;
         if path.is_empty() || path.as_bytes().contains(&0) {
             return Err("Invalid empty or NUL-containing path in stat cache".to_string());
         }
         if entries.contains_key(&path) {
             return Err(format!("Duplicate path in stat cache: {path}"));
         }
-        let hash = read_bounded_str_u32(data, &mut offset, MAX_HASH_LEN, "hash")?;
-        let mode = read_bounded_str_u16(data, &mut offset, MAX_MODE_LEN, "mode")?;
-        let size = read_u64(data, &mut offset)?;
-        let mtime_sec = read_i64(data, &mut offset)?;
-        let mtime_nsec = read_u32(data, &mut offset)?;
-        if mtime_nsec >= 1_000_000_000 {
+        let hash = read_bounded_str_u32(body, &mut offset, MAX_HASH_LEN, "hash")?;
+        let mode = read_bounded_str_u16(body, &mut offset, MAX_MODE_LEN, "mode")?;
+        let size = read_u64(body, &mut offset)?;
+        let dev = read_u64(body, &mut offset)?;
+        let ino = read_u64(body, &mut offset)?;
+        let mtime_sec = read_i64(body, &mut offset)?;
+        let mtime_nsec = read_u32(body, &mut offset)?;
+        let ctime_sec = read_i64(body, &mut offset)?;
+        let ctime_nsec = read_u32(body, &mut offset)?;
+        if mtime_nsec >= 1_000_000_000 || ctime_nsec >= 1_000_000_000 {
             return Err("Invalid entry timestamp nanoseconds".to_string());
         }
-        let symlink_flag = read_u8(data, &mut offset)?;
-        let is_symlink = match symlink_flag {
-            0 => false,
-            1 => true,
-            _ => return Err("Invalid symlink flag in stat cache".to_string()),
-        };
+        let observed_sec = read_i64(body, &mut offset)?;
+        let flags = read_u8(body, &mut offset)?;
+        if flags & !KNOWN_FLAGS != 0 {
+            return Err("Invalid flags in stat cache".to_string());
+        }
+
+        decoded_bytes = decoded_bytes
+            .checked_add(path.len() * 2 + hash.len() + mode.len() + DECODED_ENTRY_OVERHEAD)
+            .ok_or("Stat cache decoded size overflow")?;
+        if decoded_bytes > MAX_DECODED_BYTES {
+            return Err("Stat cache exceeds decoded memory budget".to_string());
+        }
+
         entries.insert(
             path.clone(),
             StatCacheEntry {
@@ -369,24 +551,29 @@ fn decode_stat_cache(data: &[u8]) -> Result<StatCache, String> {
                 hash,
                 mode,
                 size,
+                dev,
+                ino,
                 mtime_sec,
                 mtime_nsec,
-                is_symlink,
+                ctime_sec,
+                ctime_nsec,
+                observed_sec,
+                is_symlink: flags & FLAG_IS_SYMLINK != 0,
+                mtime_present: flags & FLAG_MTIME_PRESENT != 0,
+                has_identity: flags & FLAG_HAS_IDENTITY != 0,
             },
         );
     }
 
-    if offset != data.len() {
+    if offset != body.len() {
         return Err(format!(
             "Unexpected trailing bytes in stat cache: {} byte(s)",
-            data.len() - offset
+            body.len() - offset
         ));
     }
 
     Ok(StatCache {
         index_sha256,
-        written_sec,
-        written_nsec,
         entries,
     })
 }
@@ -527,18 +714,15 @@ impl BinaryIndex {
     }
 
     /// Save to binary format (v1)
-    ///
-    /// Format:
-    ///   Header: LITX(4) + version(4) + entry_count(4)
-    ///   Each entry:
-    ///     path_len(4) + path_bytes + hash_len(4) + hash_bytes +
-    ///     mode_len(2) + mode_bytes + size(8) + mtime(8)
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let mut buf: Vec<u8> = Vec::new();
 
         buf.extend_from_slice(BINARY_INDEX_MAGIC);
         buf.write_u32::<BigEndian>(BINARY_INDEX_VERSION)
             .map_err(|e| format!("Write error: {}", e))?;
+        if self.entries.len() > MAX_ENTRIES {
+            return Err("Binary index exceeds maximum entry count".to_string());
+        }
         let count =
             u32::try_from(self.entries.len()).map_err(|_| "Binary index has too many entries")?;
         buf.write_u32::<BigEndian>(count)
@@ -558,24 +742,14 @@ impl BinaryIndex {
         fs::write(path, &buf).map_err(|e| format!("Failed to write binary index: {}", e))
     }
 
-    /// Load from binary format (v1) with strict bounds, overflow, duplicate, and trailing-byte checks.
+    /// Load from binary format (v1) with bounded FD read, overflow, budget, duplicate, and trailing-byte checks.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BinaryIndex::new()),
             Err(e) => return Err(format!("Failed to inspect binary index: {e}")),
-        };
-        if !meta.file_type().is_file() {
-            return Err("Binary index path is not a regular file".to_string());
         }
-        if meta.len() > MAX_BINARY_INDEX_BYTES {
-            return Err(format!(
-                "Binary index exceeds maximum allowed size ({} > {MAX_BINARY_INDEX_BYTES} bytes)",
-                meta.len()
-            ));
-        }
-
-        let data = fs::read(path).map_err(|e| format!("Failed to read binary index: {}", e))?;
+        let data = read_regular_bounded(path, MAX_BINARY_INDEX_BYTES)?;
         Self::decode_v1(&data)
     }
 
@@ -596,6 +770,11 @@ impl BinaryIndex {
         }
 
         let count = read_u32(data, &mut offset)? as usize;
+        if count > MAX_ENTRIES {
+            return Err(format!(
+                "Binary index entry count {count} exceeds maximum {MAX_ENTRIES}"
+            ));
+        }
         let remaining = data
             .len()
             .checked_sub(offset)
@@ -611,6 +790,7 @@ impl BinaryIndex {
             .min(remaining / MIN_V1_ENTRY_BYTES)
             .min(MAX_INITIAL_CAPACITY);
         let mut entries = HashMap::with_capacity(capacity);
+        let mut decoded_bytes = 0usize;
 
         for _ in 0..count {
             let path_str = read_bounded_str_u32(data, &mut offset, MAX_PATH_LEN, "path")?;
@@ -625,6 +805,15 @@ impl BinaryIndex {
             let mode_str = read_bounded_str_u16(data, &mut offset, MAX_MODE_LEN, "mode")?;
             let size = read_u64(data, &mut offset)?;
             let mtime = read_i64(data, &mut offset)?;
+
+            decoded_bytes = decoded_bytes
+                .checked_add(
+                    path_str.len() * 2 + hash_str.len() + mode_str.len() + DECODED_ENTRY_OVERHEAD,
+                )
+                .ok_or("Binary index decoded size overflow")?;
+            if decoded_bytes > MAX_DECODED_BYTES {
+                return Err("Binary index exceeds decoded memory budget".to_string());
+            }
 
             entries.insert(
                 path_str.clone(),
@@ -745,57 +934,57 @@ mod tests {
     }
 
     #[test]
-    fn stat_cache_guards_racy_mtime_and_rejects_mismatched_digest() {
+    fn stat_cache_guards_racy_identity_ctime_and_checksum() {
         let digest = StatCache::digest_index_bytes(b"index-v1");
         let mut cache = StatCache::new(digest);
-        let now = cache.written_sec;
+        let now = StatCache::observe_now_sec();
 
-        let racy_stat = FileStat {
+        let settled = FileStat {
             size: 5,
-            mtime_sec: now,
+            dev: 10,
+            ino: 42,
+            mtime_sec: now.saturating_sub(10),
             mtime_nsec: 100,
+            ctime_sec: now.saturating_sub(10),
+            ctime_nsec: 100,
             mode: "100644".into(),
             is_symlink: false,
+            mtime_present: true,
+            has_identity: true,
         };
         cache.entries.insert(
             "a.txt".into(),
-            StatCacheEntry {
-                path: "a.txt".into(),
-                hash: "deadbeef".into(),
-                mode: "100644".into(),
-                size: 5,
-                mtime_sec: now,
-                mtime_nsec: 100,
-                is_symlink: false,
-            },
+            StatCacheEntry::from_stat("a.txt".into(), "deadbeef".into(), &settled, now),
         );
-        // Same second -> racy -> must miss and force rehash.
-        assert_eq!(cache.lookup_hash("a.txt", &racy_stat), None);
-        // Previous second -> racy -> must miss.
-        let mut prev_sec = racy_stat.clone();
-        prev_sec.mtime_sec = now.saturating_sub(1);
-        cache.entries.get_mut("a.txt").unwrap().mtime_sec = prev_sec.mtime_sec;
-        assert_eq!(cache.lookup_hash("a.txt", &prev_sec), None);
 
-        // Older second -> cache hit!
-        let mut settled = racy_stat.clone();
-        settled.mtime_sec = now.saturating_sub(5);
-        cache.entries.get_mut("a.txt").unwrap().mtime_sec = settled.mtime_sec;
         assert_eq!(cache.lookup_hash("a.txt", &settled), Some("deadbeef"));
 
-        // Mode change -> miss.
-        let mut exec = settled.clone();
-        exec.mode = "100755".into();
-        assert_eq!(cache.lookup_hash("a.txt", &exec), None);
+        // Same-second mtime -> miss
+        let mut racy_mtime = settled.clone();
+        racy_mtime.mtime_sec = now;
+        assert_eq!(cache.lookup_hash("a.txt", &racy_mtime), None);
 
-        // Symlink swap -> miss.
-        let mut sym = settled.clone();
-        sym.is_symlink = true;
-        assert_eq!(cache.lookup_hash("a.txt", &sym), None);
+        // Same-second ctime (even with old mtime!) -> miss
+        let mut racy_ctime = settled.clone();
+        racy_ctime.ctime_sec = now;
+        assert_eq!(cache.lookup_hash("a.txt", &racy_ctime), None);
 
-        // Size change -> miss.
-        let mut bigger = settled;
-        bigger.size = 6;
-        assert_eq!(cache.lookup_hash("a.txt", &bigger), None);
+        // Different inode (same size, preserved old mtime!) -> miss
+        let mut replaced_ino = settled.clone();
+        replaced_ino.ino = 43;
+        assert_eq!(cache.lookup_hash("a.txt", &replaced_ino), None);
+
+        // Unavailable mtime -> miss
+        let mut no_mtime = settled.clone();
+        no_mtime.mtime_present = false;
+        assert_eq!(cache.lookup_hash("a.txt", &no_mtime), None);
+
+        // Single bit flip in encoded payload -> checksum rejected
+        let encoded = encode_stat_cache(&cache).unwrap();
+        assert!(decode_stat_cache(&encoded, &digest).is_ok());
+        let mut flipped = encoded;
+        let last_body = flipped.len() - 40;
+        flipped[last_body] ^= 0x01;
+        assert!(decode_stat_cache(&flipped, &digest).is_err());
     }
 }

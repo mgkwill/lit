@@ -97,7 +97,7 @@ fn corrupt_stale_oversized_and_trailing_cache_never_fails_status_or_mutates_inde
     let cache_path = f.repo.join(".lit/index.cache");
     let original_index = fs::read(&index_path).unwrap();
 
-    // First status populates the disposable cache.
+    // First status populates the disposable v3 cache.
     let s1 = f.run(&["status"]);
     assert_eq!(s1["clean"], true);
     assert!(cache_path.exists());
@@ -117,22 +117,29 @@ fn corrupt_stale_oversized_and_trailing_cache_never_fails_status_or_mutates_inde
     assert_eq!(s3["clean"], true);
     assert_eq!(fs::read(&index_path).unwrap(), original_index);
 
-    // 3. Corrupt huge entry count header (OOM bomb)
+    // 3. Single bit flip inside plaintext cache body -> checksum rejects and rebuilds.
+    let mut flipped = fs::read(&cache_path).unwrap();
+    let idx = flipped.len() - 40;
+    flipped[idx] ^= 0x01;
+    fs::write(&cache_path, &flipped).unwrap();
+    let s_flip = f.run(&["status"]);
+    assert_eq!(s_flip["clean"], true);
+    assert_eq!(fs::read(&index_path).unwrap(), original_index);
+
+    // 4. Corrupt huge entry count header (OOM bomb)
     let mut bomb = Vec::new();
     bomb.extend_from_slice(b"LITX");
-    bomb.extend_from_slice(&2u32.to_be_bytes());
+    bomb.extend_from_slice(&3u32.to_be_bytes());
     bomb.extend_from_slice(&[0x11u8; 32]);
-    bomb.extend_from_slice(&1700000000i64.to_be_bytes());
-    bomb.extend_from_slice(&0u32.to_be_bytes());
     bomb.extend_from_slice(&u32::MAX.to_be_bytes());
+    bomb.extend_from_slice(&[0x22u8; 32]);
     fs::write(&cache_path, &bomb).unwrap();
     let s4 = f.run(&["status"]);
     assert_eq!(s4["clean"], true);
     assert_eq!(fs::read(&index_path).unwrap(), original_index);
 
-    // 4. Stale cache bound to a different index digest
+    // 5. Stale cache bound to a different index digest
     let mut stale = fs::read(&cache_path).unwrap();
-    // Flip a byte inside the 32-byte SHA-256 index digest (offset 8..40).
     stale[10] ^= 0xFF;
     fs::write(&cache_path, &stale).unwrap();
     fs::write(f.repo.join("hello.txt"), "changed content\n").unwrap();
@@ -141,7 +148,7 @@ fn corrupt_stale_oversized_and_trailing_cache_never_fails_status_or_mutates_inde
     assert_eq!(s5["modified"], serde_json::json!(["hello.txt"]));
     assert_eq!(fs::read(&index_path).unwrap(), original_index);
 
-    // 5. Cache replaced by a symlink must be ignored safely without mutating target.
+    // 6. Cache replaced by a symlink must be ignored safely without mutating target.
     #[cfg(unix)]
     {
         let decoy = f._root.path().join("decoy");
@@ -154,10 +161,62 @@ fn corrupt_stale_oversized_and_trailing_cache_never_fails_status_or_mutates_inde
         assert_eq!(fs::read(&index_path).unwrap(), original_index);
     }
 
-    // Also test diff respects disposable cache cleanly when corrupted.
+    // Diff also handles corrupt cache cleanly.
     fs::write(&cache_path, b"corrupt-cache").unwrap();
     let diff = f.run(&["diff"]);
     assert_eq!(diff["files_changed"], 1);
+}
+
+#[test]
+fn diff_detects_mode_only_and_symlink_replacement_changes() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let f = RepoFixture::new();
+        let file = f.repo.join("script.sh");
+        fs::write(&file, "#!/bin/sh\necho hi\n").unwrap();
+        let link = f.repo.join("mylink");
+        std::os::unix::fs::symlink("script.sh", &link).unwrap();
+        f.run(&["add", "script.sh"]);
+        // Stage `mylink` with explicit symlink mode `120000` (matching git/import-git).
+        let store = ObjectStore::new(&f.repo);
+        let link_blob = store
+            .write(&Object::Blob(Blob::new(b"script.sh".to_vec())))
+            .unwrap();
+        let mut idx = Index::load(&f.repo).unwrap();
+        idx.add("mylink".into(), link_blob.to_string(), "120000".into());
+        idx.save(&f.repo).unwrap();
+        f.run(&["commit", "-m", "init"]);
+
+        // Prime cache cleanly.
+        let initial_status = f.run(&["status"]);
+        assert_eq!(
+            initial_status["clean"], true,
+            "unexpected status: {initial_status}"
+        );
+        assert_eq!(f.run(&["diff"])["files_changed"], 0);
+
+        // Mode-only change (chmod +x) must show up in diff.
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&file, perms).unwrap();
+        let d_mode = f.run(&["diff"]);
+        assert_eq!(d_mode["files_changed"], 1);
+        assert_eq!(d_mode["files"][0]["path"], "script.sh");
+        assert_eq!(d_mode["files"][0]["status"], "modified");
+
+        // Replace tracked symlink with a regular file -> Modified, NOT Deleted.
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "now a regular file\n").unwrap();
+        let d_sym = f.run(&["diff"]);
+        let link_entry = d_sym["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == "mylink")
+            .expect("mylink diff entry present");
+        assert_eq!(link_entry["status"], "modified");
+    }
 }
 
 #[test]
@@ -172,7 +231,6 @@ fn gc_dry_run_reports_without_mutating_and_default_gc_preserves_unreferenced_and
         .write(&Object::Blob(Blob::new(b"orphan blob data".to_vec())))
         .unwrap();
 
-    // Default `lit gc` packs loose objects, preserves orphan, allows multiple packs.
     let g1 = f.run(&["gc"]);
     assert_eq!(g1["packs_created"], 1);
     assert!(store.exists(&orphan));
@@ -186,12 +244,10 @@ fn gc_dry_run_reports_without_mutating_and_default_gc_preserves_unreferenced_and
     assert_eq!(count_pack_indexes(&f.repo), 2);
     assert!(store.exists(&orphan));
 
-    // Add a loose orphan too.
     let loose_orphan = store
         .write(&Object::Blob(Blob::new(b"loose orphan blob".to_vec())))
         .unwrap();
 
-    // `--dry-run` reports both unreachable objects without deleting or repacking.
     let dry = f.run(&["gc", "--dry-run", "--prune", "--repack"]);
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["unreachable_objects"], 2);
@@ -200,6 +256,137 @@ fn gc_dry_run_reports_without_mutating_and_default_gc_preserves_unreferenced_and
     assert!(store.exists(&orphan));
     assert!(store.exists(&loose_orphan));
     assert_eq!(count_pack_indexes(&f.repo), 2);
+}
+
+#[test]
+fn gc_refuses_symlinked_packs_directory_and_preserves_other_repo() {
+    #[cfg(unix)]
+    {
+        let repo_a = RepoFixture::new();
+        let repo_b = RepoFixture::new();
+
+        fs::write(repo_b.repo.join("important.txt"), "keep me safe\n").unwrap();
+        repo_b.run(&["add", "important.txt"]);
+        repo_b.run(&["commit", "-m", "precious"]);
+        repo_b.run(&["gc"]);
+
+        let b_packs_dir = repo_b.repo.join(".lit/packs");
+        let b_entries_before: Vec<(String, Vec<u8>)> = {
+            let mut items = Vec::new();
+            for e in fs::read_dir(&b_packs_dir).unwrap() {
+                let p = e.unwrap().path();
+                items.push((
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    fs::read(&p).unwrap(),
+                ));
+            }
+            items.sort();
+            items
+        };
+        assert_eq!(b_entries_before.len(), 2);
+
+        // Symlink repo A's `.lit/packs` to repo B's `.lit/packs`.
+        let a_packs_dir = repo_a.repo.join(".lit/packs");
+        if a_packs_dir.exists() {
+            fs::remove_dir_all(&a_packs_dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&b_packs_dir, &a_packs_dir).unwrap();
+
+        let err = repo_a.run_err(&["gc", "--prune"]);
+        assert!(
+            err.contains("symlink") || err.contains("not a real directory"),
+            "{err}"
+        );
+
+        // Repo B's packs must remain byte-for-byte intact.
+        let b_entries_after: Vec<(String, Vec<u8>)> = {
+            let mut items = Vec::new();
+            for e in fs::read_dir(&b_packs_dir).unwrap() {
+                let p = e.unwrap().path();
+                items.push((
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    fs::read(&p).unwrap(),
+                ));
+            }
+            items.sort();
+            items
+        };
+        assert_eq!(b_entries_before, b_entries_after);
+    }
+}
+
+#[test]
+fn gc_prune_preserves_active_bisect_and_detached_orig_commit() {
+    let f = RepoFixture::new();
+    let store = ObjectStore::new(&f.repo);
+
+    // Build A -> B -> C history where `main` stays at A and HEAD is detached at C.
+    fs::write(f.repo.join("f.txt"), "A\n").unwrap();
+    f.run(&["add", "f.txt"]);
+    let a = f.run(&["commit", "-m", "A"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    fs::write(f.repo.join("f.txt"), "B\n").unwrap();
+    f.run(&["add", "f.txt"]);
+    let b = f.run(&["commit", "-m", "B"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    fs::write(f.repo.join("f.txt"), "C\n").unwrap();
+    f.run(&["add", "f.txt"]);
+    let c = f.run(&["commit", "-m", "C"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Move `main` back to A and detach HEAD at C, removing reflogs so only bisect holds C.
+    fs::write(f.repo.join(".lit/refs/heads/main"), format!("{a}\n")).unwrap();
+    fs::write(f.repo.join(".lit/HEAD"), format!("{c}\n")).unwrap();
+    let reflog_dir = f.repo.join(".lit/reflog");
+    if reflog_dir.exists() {
+        fs::remove_dir_all(&reflog_dir).unwrap();
+    }
+
+    // Write active bisect state pointing orig_commit at C, bad at C, good at A, current at B.
+    let bisect_json = serde_json::json!({
+        "good": [a],
+        "bad": [c],
+        "current": b,
+        "remaining": [b],
+        "steps": 1,
+        "orig_branch": null,
+        "orig_commit": c
+    });
+    fs::write(
+        f.repo.join(".lit/bisect.json"),
+        serde_json::to_vec_pretty(&bisect_json).unwrap(),
+    )
+    .unwrap();
+    // Properly check out B so index & working tree match HEAD=B and C is ONLY held by bisect.json.
+    f.run(&["checkout", &b]);
+    if reflog_dir.exists() {
+        fs::remove_dir_all(&reflog_dir).unwrap();
+    }
+
+    // Unrelated garbage blob should be pruned while C stays alive via bisect.json.
+    let garbage = store
+        .write(&Object::Blob(Blob::new(b"garbage".to_vec())))
+        .unwrap();
+
+    let pruned = f.run(&["gc", "--prune"]);
+    assert_eq!(pruned["objects_pruned"], 1);
+    assert!(!store.exists(&garbage));
+    assert!(store.exists(&ObjectHash::from_hex(c.clone())));
+
+    // `bisect reset` succeeds cleanly because C survived!
+    f.run(&["bisect", "reset"]);
+    assert_eq!(
+        fs::read_to_string(f.repo.join(".lit/HEAD")).unwrap().trim(),
+        c
+    );
 }
 
 #[test]
@@ -229,8 +416,7 @@ fn gc_prune_preserves_all_roots_and_sweeps_only_unreachable() {
         staged_blob.to_string(),
         "100644".into(),
     );
-    // Also add a gitlink (160000) entry pointing to a nonexistent external hash; must be skipped cleanly!
-    index.add("submodule_ext".into(), "f".repeat(192), "160000".into());
+    index.add("submodule_ext".into(), "f".repeat(40), "160000".into());
     index.save(&f.repo).unwrap();
 
     // 2. Ref under `refs/agents/*`.
@@ -279,11 +465,13 @@ fn gc_prune_preserves_all_roots_and_sweeps_only_unreachable() {
     fs::create_dir_all(&merge_dir).unwrap();
     fs::write(merge_dir.join("MERGE_HEAD"), format!("{merge_commit}\n")).unwrap();
 
-    // 4c. Active rebase state root (.lit/rebase/todo.json + orig_head).
+    // 4c. Active rebase state root (all required markers: branch, orig_head, onto, todo.json).
     let (rebase_commit, rebase_blob) = write_commit(&store, b"rebase content", "rebase");
     let rebase_dir = f.repo.join(".lit/rebase");
     fs::create_dir_all(&rebase_dir).unwrap();
+    fs::write(rebase_dir.join("branch"), "main\n").unwrap();
     fs::write(rebase_dir.join("orig_head"), format!("{base_commit}\n")).unwrap();
+    fs::write(rebase_dir.join("onto"), format!("{base_commit}\n")).unwrap();
     fs::write(
         rebase_dir.join("todo.json"),
         serde_json::to_vec_pretty(&serde_json::json!([{
@@ -315,20 +503,20 @@ fn gc_prune_preserves_all_roots_and_sweeps_only_unreachable() {
     )
     .unwrap();
 
-    // 6. Active transaction checkpoint blob.
+    // 6. Active transaction checkpoint blob (valid UUID v4 + valid regular file mode 0o100644).
     let tx_blob = store
         .write(&Object::Blob(Blob::new(b"tx checkpoint blob".to_vec())))
         .unwrap();
     let tx_json = serde_json::json!({
-        "tx_id": "tx-1",
+        "tx_id": uuid::Uuid::new_v4().to_string(),
         "rolling_back": false,
         "checkpoint": {
-            "head": format!("ref: refs/heads/main\n").into_bytes(),
+            "head": b"ref: refs/heads/main\n".to_vec(),
             "index": null,
             "branch": "main",
             "branch_ref": format!("{base_commit}\n").into_bytes(),
             "tracked": {
-                "tx.txt": { "blob": tx_blob.to_string(), "mode": 33188u32 }
+                "tx.txt": { "blob": tx_blob.to_string(), "mode": 0o100644u32 }
             }
         }
     });
@@ -338,20 +526,10 @@ fn gc_prune_preserves_all_roots_and_sweeps_only_unreachable() {
     )
     .unwrap();
 
-    // Run `gc --prune`.
     let pruned = f.run(&["gc", "--prune"]);
     assert_eq!(pruned["pruned"], true);
     assert_eq!(pruned["objects_pruned"], 1);
     assert!(!store.exists(&garbage_blob));
-    assert!(store.exists(&staged_blob));
-    assert!(store.exists(&agent_blob));
-    assert!(store.exists(&ws_blob));
-    assert!(store.exists(&stash_blob));
-    assert!(store.exists(&merge_blob));
-    assert!(store.exists(&rebase_blob));
-    assert!(store.exists(&reflog_blob));
-    assert!(store.exists(&tx_blob));
-    // All kept objects read cleanly.
     assert!(store.read(&staged_blob).is_ok());
     assert!(store.read(&agent_blob).is_ok());
     assert!(store.read(&ws_blob).is_ok());
@@ -363,53 +541,77 @@ fn gc_prune_preserves_all_roots_and_sweeps_only_unreachable() {
 }
 
 #[test]
-fn gc_prune_fails_closed_on_corrupt_reflog_or_journal() {
+fn gc_prune_fails_closed_on_corrupt_or_incomplete_metadata_and_unsupported_format() {
     let f = RepoFixture::new();
     fs::write(f.repo.join("a.txt"), "hello\n").unwrap();
     f.run(&["add", "a.txt"]);
-    f.run(&["commit", "-m", "initial"]);
+    let base_commit = f.run(&["commit", "-m", "initial"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let store = ObjectStore::new(&f.repo);
     let orphan = store
         .write(&Object::Blob(Blob::new(
-            b"should survive corrupt reflog".to_vec(),
+            b"should survive corrupt metadata".to_vec(),
         )))
         .unwrap();
 
-    // Corrupt reflog -> prune must fail and keep orphan!
+    // Corrupt reflog -> refuse.
     let reflog_dir = f.repo.join(".lit/reflog");
     fs::create_dir_all(&reflog_dir).unwrap();
     let bad_reflog = reflog_dir.join("main");
     fs::write(&bad_reflog, "{not valid json").unwrap();
-    let err = f.run_err(&["gc", "--prune"]);
-    assert!(
-        err.contains("reflog") || err.contains("Refusing to prune"),
-        "{err}"
-    );
+    assert!(f.run_err(&["gc", "--prune"]).contains("Refusing to prune"));
     assert!(store.exists(&orphan));
     fs::remove_file(&bad_reflog).unwrap();
 
-    // Corrupt transaction journal -> prune must fail and keep orphan!
+    // Syntactically valid but semantically incomplete transaction journal -> refuse.
     let tx_path = f.repo.join(".lit/transaction.json");
-    fs::write(&tx_path, "{broken tx").unwrap();
-    let err = f.run_err(&["gc", "--prune"]);
-    assert!(
-        err.contains("transaction.json") || err.contains("Refusing to prune"),
-        "{err}"
-    );
+    fs::write(&tx_path, r#"{"checkpoint":{"tracked":{}}}"#).unwrap();
+    assert!(f.run_err(&["gc", "--prune"]).contains("Refusing to prune"));
     assert!(store.exists(&orphan));
     fs::remove_file(&tx_path).unwrap();
 
-    // Corrupt stash -> prune must fail and keep orphan!
+    // Incomplete rebase directory (missing `branch` and `onto`) -> refuse.
+    let rebase_dir = f.repo.join(".lit/rebase");
+    fs::create_dir_all(&rebase_dir).unwrap();
+    fs::write(rebase_dir.join("orig_head"), format!("{base_commit}\n")).unwrap();
+    assert!(f.run_err(&["gc", "--prune"]).contains("Refusing to prune"));
+    assert!(store.exists(&orphan));
+    fs::remove_dir_all(&rebase_dir).unwrap();
+
+    // Versioned merge state missing `worktree.json` -> refuse.
+    let merge_dir = f.repo.join(".lit/merge");
+    fs::create_dir_all(&merge_dir).unwrap();
+    fs::write(merge_dir.join("MERGE_HEAD"), format!("{base_commit}\n")).unwrap();
+    fs::write(merge_dir.join("ORIG_HEAD"), format!("{base_commit}\n")).unwrap();
+    fs::write(merge_dir.join("FORMAT"), b"2").unwrap();
+    fs::write(merge_dir.join("conflicts.json"), b"[]").unwrap();
+    assert!(f.run_err(&["gc", "--prune"]).contains("Refusing to prune"));
+    assert!(store.exists(&orphan));
+    fs::remove_dir_all(&merge_dir).unwrap();
+
+    // Missing HEAD in a non-bare repo -> refuse.
+    let head_path = f.repo.join(".lit/HEAD");
+    let orig_head = fs::read(&head_path).unwrap();
+    fs::remove_file(&head_path).unwrap();
+    assert!(f.run_err(&["gc", "--prune"]).contains("Refusing to prune"));
+    assert!(store.exists(&orphan));
+    fs::write(&head_path, orig_head).unwrap();
+
+    // Corrupt stash -> refuse.
     let stash_path = f.repo.join(".lit/stash");
     fs::write(&stash_path, "not-json").unwrap();
-    let err = f.run_err(&["gc", "--prune"]);
-    assert!(
-        err.contains("stash") || err.contains("Refusing to prune"),
-        "{err}"
-    );
+    assert!(f.run_err(&["gc", "--prune"]).contains("Refusing to prune"));
     assert!(store.exists(&orphan));
     fs::remove_file(&stash_path).unwrap();
+
+    // H8: Unsupported repository format (`refs.enc`) rejected even in dry-run via direct API.
+    let refs_enc = f.repo.join(".lit/refs.enc");
+    fs::write(&refs_enc, b"legacy").unwrap();
+    assert!(lit::commands::gc::execute_in_with_options(&f.repo, true, false, true).is_err());
+    fs::remove_file(&refs_enc).unwrap();
 
     // Once corrupt files are removed, prune succeeds.
     let ok = f.run(&["gc", "--prune"]);
@@ -418,7 +620,7 @@ fn gc_prune_fails_closed_on_corrupt_reflog_or_journal() {
 }
 
 #[test]
-fn gc_repack_consolidates_multiple_packs_safely_with_concurrent_readers() {
+fn gc_repack_consolidates_multiple_packs_safely_with_persistent_reader() {
     let f = RepoFixture::new();
     let mut commits = Vec::new();
     for i in 0..3 {
@@ -433,7 +635,15 @@ fn gc_repack_consolidates_multiple_packs_safely_with_concurrent_readers() {
     }
     assert_eq!(count_pack_indexes(&f.repo), 3);
 
-    let repo_for_reader = f.repo.clone();
+    // H3: Prime a SINGLE persistent ObjectStore before repacking and keep reading through it
+    // during AND after repack completes.
+    let persistent_store = ObjectStore::new(&f.repo);
+    for cid in &commits {
+        assert!(persistent_store
+            .read(&ObjectHash::from_hex(cid.clone()))
+            .is_ok());
+    }
+
     let commits_for_reader = commits.clone();
     let (ready_tx, ready_rx) = mpsc::channel();
     let (stop_tx, stop_rx) = mpsc::channel();
@@ -441,18 +651,26 @@ fn gc_repack_consolidates_multiple_packs_safely_with_concurrent_readers() {
         ready_tx.send(()).unwrap();
         let mut reads = 0usize;
         while matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-            let store = ObjectStore::new(&repo_for_reader);
             for cid in &commits_for_reader {
-                assert!(store.read(&ObjectHash::from_hex(cid.clone())).is_ok());
+                assert!(persistent_store
+                    .read(&ObjectHash::from_hex(cid.clone()))
+                    .is_ok());
             }
             reads += 1;
             std::thread::yield_now();
         }
         assert!(reads > 0);
+        // Must ALSO succeed after repack has deleted old packs!
+        for cid in &commits_for_reader {
+            assert!(persistent_store
+                .read(&ObjectHash::from_hex(cid.clone()))
+                .is_ok());
+        }
     });
     ready_rx.recv().unwrap();
 
     let repacked = f.run(&["gc", "--repack"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
     stop_tx.send(()).unwrap();
     reader.join().unwrap();
 
@@ -461,8 +679,4 @@ fn gc_repack_consolidates_multiple_packs_safely_with_concurrent_readers() {
     assert_eq!(repacked["packs_after"], 1);
     assert_eq!(count_pack_indexes(&f.repo), 1);
     assert_eq!(f.run(&["verify"])["valid"], true);
-    for cid in &commits {
-        let store = ObjectStore::new(&f.repo);
-        assert!(store.read(&ObjectHash::from_hex(cid.clone())).is_ok());
-    }
 }

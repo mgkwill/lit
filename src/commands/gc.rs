@@ -1,14 +1,15 @@
+use crate::core::merge::FileMergeResult;
 use crate::core::refs::{decode_ref_bytes, read_ref_file};
 use crate::core::{find_repo_root, Object, ObjectHash};
 use crate::errors::LitError;
 use crate::response::{CommandResponse, GcResponse};
 use crate::storage::{pack, Index, ObjectStore};
-use byteorder::{BigEndian, WriteBytesExt};
-use flate2::{write::ZlibEncoder, Compression};
+use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
+use flate2::{bufread::ZlibDecoder, write::ZlibEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 // Preserve the existing library entry points for native packs.
@@ -67,6 +68,7 @@ impl CommandResponse for GcMaintenanceResponse {
 /// packs loose objects into a new pack file, keeps unreferenced objects, allows multiple packs.
 pub fn execute() -> Result<GcResponse, LitError> {
     let repo_root = find_repo_root()?;
+    crate::core::repository_format::require_supported(&repo_root).map_err(LitError::repository)?;
     let _guard = super::transaction::lock_writes(&repo_root)?;
     if repo_root
         .join(".lit/transaction.json")
@@ -76,6 +78,8 @@ pub fn execute() -> Result<GcResponse, LitError> {
         return Err("Finish the active transaction before packing objects.".into());
     }
     super::merge::require_inactive(&repo_root)?;
+    ensure_storage_dirs_confined(&repo_root)?;
+
     let store = ObjectStore::new(&repo_root);
     let format = if store.encryption_enabled()? {
         pack::Format::Encrypted
@@ -104,6 +108,7 @@ pub fn execute() -> Result<GcResponse, LitError> {
     })?;
     let packs_dir = repo_root.join(".lit/packs");
     fs::create_dir_all(&packs_dir)?;
+    ensure_real_dir(&packs_dir, ".lit/packs")?;
     let staging = tempfile::tempdir_in(&packs_dir)?;
     let staged_pack = staging.path().join("objects.pack");
     let staged_index = staging.path().join("objects.idx");
@@ -161,18 +166,27 @@ pub fn execute_with_options(
 }
 
 /// Execute explicit maintenance GC in a specific repository root.
+///
+/// NOTE: Full concurrent push/GC safety also requires transport-side staging or
+/// durable temporary roots in `src/network/transport.rs` (outside Wave 2D scope).
 pub fn execute_in_with_options(
     repo_root: &Path,
     prune: bool,
     repack: bool,
     dry_run: bool,
 ) -> Result<GcMaintenanceResponse, LitError> {
+    // H8: Always reject unsupported repository formats (e.g. legacy refs.enc), including dry runs.
+    crate::core::repository_format::require_supported(repo_root).map_err(LitError::repository)?;
+
     // Hold the write lock for mutating maintenance operations; dry-run stays strictly read-only.
     let _guard = if dry_run {
         None
     } else {
         Some(super::transaction::lock_writes(repo_root)?)
     };
+
+    // C1: Reject symlinked `.lit`, `.lit/packs`, or `.lit/objects` before any enumeration/deletion.
+    ensure_storage_dirs_confined(repo_root)?;
 
     let store = ObjectStore::new(repo_root);
     let format = if store.encryption_enabled()? {
@@ -182,15 +196,22 @@ pub fn execute_in_with_options(
     };
 
     let packs_dir = repo_root.join(".lit/packs");
-    let pack_indexes = list_pack_indexes(&packs_dir)?;
+    let canonical_packs_dir = if packs_dir.symlink_metadata().is_ok() {
+        Some(packs_dir.canonicalize()?)
+    } else {
+        None
+    };
+    let pack_indexes = list_pack_indexes(&packs_dir, canonical_packs_dir.as_deref())?;
     let packs_before = pack_indexes.len() as u64;
 
-    // Parse all pack indexes up front (fail-closed if any pack index is corrupt).
+    // Parse all pack indexes up front (fail-closed if any pack index is corrupt or symlinked).
     let mut packed_sizes: HashMap<ObjectHash, u64> = HashMap::new();
+    let mut packed_locations: HashMap<ObjectHash, (PathBuf, u64)> = HashMap::new();
     let mut pack_members: Vec<(PathBuf, PathBuf, Vec<ObjectHash>)> = Vec::new();
     let mut all_packed: HashSet<ObjectHash> = HashSet::new();
     for idx_path in &pack_indexes {
         let pack_path = idx_path.with_extension("pack");
+        ensure_confined_regular_file(&pack_path, canonical_packs_dir.as_deref(), ".lit/packs")?;
         let entries = pack::load_pack_index(idx_path)?;
         let pack_len = fs::metadata(&pack_path)?.len();
         let mut by_offset: Vec<(u64, ObjectHash)> = entries
@@ -205,6 +226,9 @@ pub fn execute_in_with_options(
                 .map_or(pack_len, |(next_off, _)| *next_off);
             let size = end.saturating_sub(*offset);
             packed_sizes.entry(hash.clone()).or_insert(size);
+            packed_locations
+                .entry(hash.clone())
+                .or_insert_with(|| (pack_path.clone(), *offset));
             all_packed.insert(hash.clone());
             members.push(hash.clone());
         }
@@ -214,6 +238,7 @@ pub fn execute_in_with_options(
     let loose_hashes = store
         .list_loose()
         .map_err(|e| format!("Failed to list loose objects: {e}"))?;
+    let loose_set: HashSet<ObjectHash> = loose_hashes.iter().cloned().collect();
     let mut loose_sizes: HashMap<ObjectHash, u64> = HashMap::new();
     for hash in &loose_hashes {
         loose_sizes.insert(hash.clone(), store.loose_size(hash)?);
@@ -315,7 +340,6 @@ pub fn execute_in_with_options(
             })?;
 
     if need_repack || need_rewrite_packs_for_prune {
-        // Choose exact objects to include in the consolidated replacement pack.
         let mut target_objects: Vec<ObjectHash> = if repack {
             if prune {
                 all_objects
@@ -327,7 +351,6 @@ pub fn execute_in_with_options(
                 all_objects.iter().cloned().collect()
             }
         } else {
-            // Prune-only rewrite: keep reachable objects that were already packed.
             all_packed
                 .iter()
                 .filter(|h| reachable.contains(*h))
@@ -338,15 +361,23 @@ pub fn execute_in_with_options(
 
         let mut new_pack_bytes = 0u64;
         let mut new_index_bytes = 0u64;
-        let mut published_new_pack = false;
 
         if !target_objects.is_empty() {
             fs::create_dir_all(&packs_dir)?;
+            ensure_real_dir(&packs_dir, ".lit/packs")?;
             let staging = tempfile::tempdir_in(&packs_dir)?;
             let staged_pack = staging.path().join("objects.pack");
             let staged_index = staging.path().join("objects.idx");
 
-            let entries = write_pack_from_store(&store, &target_objects, &staged_pack, format)?;
+            // M8: Preserve verified raw object bytes rather than re-serializing through serde.
+            let entries = write_pack_preserving_raw_bytes(
+                &store,
+                &target_objects,
+                &loose_set,
+                &packed_locations,
+                &staged_pack,
+                format,
+            )?;
             pack::write_index(&entries, &staged_index, format)?;
 
             // Verify every single object in the staged pack before publication.
@@ -362,22 +393,21 @@ pub fn execute_in_with_options(
             let index_path = packs_dir.join(format!("{name}.idx"));
 
             // Atomically publish new pack BEFORE new index; keep old packs intact until
-            // the new pack+index are durably fsynced and visible!
+            // the new pack+index are durably fsynced and visible.
             sync_directory(&repo_root.join(".lit"))?;
             fs::rename(&staged_pack, &pack_path)?;
             sync_directory(&packs_dir)?;
             fs::rename(&staged_index, &index_path)?;
             sync_directory(&packs_dir)?;
 
-            published_new_pack = true;
             objects_packed = target_objects.len() as u64;
             packs_created = 1;
             did_repack = repack;
         }
 
-        // Now safely retire old pack indexes first (so new readers stop picking old packs),
-        // then unlink the old pack files.
+        // Re-verify confinement before unlinking any retired pack index or pack file.
         for (idx_path, _, _) in &pack_members {
+            ensure_confined_regular_file(idx_path, canonical_packs_dir.as_deref(), ".lit/packs")?;
             match fs::remove_file(idx_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -388,6 +418,7 @@ pub fn execute_in_with_options(
             sync_directory(&packs_dir)?;
         }
         for (_, pack_path, _) in &pack_members {
+            ensure_confined_regular_file(pack_path, canonical_packs_dir.as_deref(), ".lit/packs")?;
             match fs::remove_file(pack_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -398,8 +429,8 @@ pub fn execute_in_with_options(
             sync_directory(&packs_dir)?;
         }
 
+        let new_total = new_pack_bytes.saturating_add(new_index_bytes);
         if repack {
-            // Loose objects that were consolidated into the new pack can now be removed.
             let loose_input_bytes: u64 = loose_hashes
                 .iter()
                 .filter_map(|h| loose_sizes.get(h))
@@ -410,31 +441,37 @@ pub fn execute_in_with_options(
                     loose_removed += 1;
                 }
             }
-            let new_total = new_pack_bytes.saturating_add(new_index_bytes);
             let old_total = old_pack_bytes.saturating_add(loose_input_bytes);
             bytes_saved = old_total.saturating_sub(new_total);
-        } else if published_new_pack || !pack_members.is_empty() {
-            let new_total = new_pack_bytes.saturating_add(new_index_bytes);
-            bytes_reclaimed =
-                bytes_reclaimed.saturating_add(old_pack_bytes.saturating_sub(new_total));
+            if prune {
+                bytes_reclaimed = unreachable_bytes.min(bytes_saved).max(
+                    loose_hashes
+                        .iter()
+                        .filter(|h| unreachable_set.contains(*h))
+                        .filter_map(|h| loose_sizes.get(h))
+                        .copied()
+                        .sum(),
+                );
+            }
+        } else {
+            bytes_reclaimed = old_pack_bytes.saturating_sub(new_total);
         }
     }
 
     if prune {
         // Sweep unreachable loose objects (those not already deleted during repack).
+        let mut loose_pruned_bytes = 0u64;
         for hash in &loose_hashes {
             if unreachable_set.contains(hash) && store.remove_loose(hash)? {
-                let sz = loose_sizes.get(hash).copied().unwrap_or(0);
-                bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
+                loose_pruned_bytes =
+                    loose_pruned_bytes.saturating_add(loose_sizes.get(hash).copied().unwrap_or(0));
             }
         }
+        bytes_reclaimed = bytes_reclaimed.saturating_add(loose_pruned_bytes);
         objects_pruned = unreachable_objects.len() as u64;
-        if bytes_reclaimed == 0 && unreachable_bytes > 0 && !need_rewrite_packs_for_prune {
-            bytes_reclaimed = unreachable_bytes;
-        }
     }
 
-    let packs_after = list_pack_indexes(&packs_dir)?.len() as u64;
+    let packs_after = list_pack_indexes(&packs_dir, canonical_packs_dir.as_deref())?.len() as u64;
 
     let mut summary_parts = Vec::new();
     if prune {
@@ -468,13 +505,70 @@ pub fn execute_in_with_options(
     })
 }
 
-fn list_pack_indexes(packs_dir: &Path) -> Result<Vec<PathBuf>, LitError> {
+fn ensure_real_dir(path: &Path, label: &str) -> Result<(), LitError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(LitError::repository(format!(
+            "Refusing maintenance: {label} is not a real directory (symlink or non-directory)"
+        ))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(LitError::io(format!("Cannot inspect {label}: {e}"))),
+    }
+}
+
+fn ensure_storage_dirs_confined(repo_root: &Path) -> Result<(), LitError> {
+    ensure_real_dir(&repo_root.join(".lit"), ".lit")?;
+    ensure_real_dir(&repo_root.join(".lit/packs"), ".lit/packs")?;
+    ensure_real_dir(&repo_root.join(".lit/objects"), ".lit/objects")?;
+    Ok(())
+}
+
+fn ensure_confined_regular_file(
+    path: &Path,
+    canonical_dir: Option<&Path>,
+    label: &str,
+) -> Result<(), LitError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        LitError::repository(format!(
+            "Refusing maintenance: cannot inspect {}: {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(LitError::repository(format!(
+            "Refusing maintenance: non-regular entry in {label}: {}",
+            path.display()
+        )));
+    }
+    if let Some(dir) = canonical_dir {
+        let resolved = path.canonicalize().map_err(|e| {
+            LitError::repository(format!(
+                "Refusing maintenance: cannot resolve {}: {e}",
+                path.display()
+            ))
+        })?;
+        if !resolved.starts_with(dir) {
+            return Err(LitError::repository(format!(
+                "Refusing maintenance: {} escapes {label}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn list_pack_indexes(
+    packs_dir: &Path,
+    canonical_packs_dir: Option<&Path>,
+) -> Result<Vec<PathBuf>, LitError> {
+    ensure_real_dir(packs_dir, ".lit/packs")?;
     let mut indexes = Vec::new();
     match fs::read_dir(packs_dir) {
         Ok(entries) => {
             for entry in entries {
                 let path = entry?.path();
                 if path.extension().is_some_and(|ext| ext == "idx") {
+                    ensure_confined_regular_file(&path, canonical_packs_dir, ".lit/packs")?;
                     indexes.push(path);
                 }
             }
@@ -486,9 +580,92 @@ fn list_pack_indexes(packs_dir: &Path) -> Result<Vec<PathBuf>, LitError> {
     Ok(indexes)
 }
 
-fn write_pack_from_store(
+/// Read the verified raw serialized bytes of an object from loose storage or its pack
+/// without round-tripping through serde (preserves exact historical bytes and hashes).
+fn read_verified_raw_object(
+    store: &ObjectStore,
+    hash: &ObjectHash,
+    loose_set: &HashSet<ObjectHash>,
+    packed_locations: &HashMap<ObjectHash, (PathBuf, u64)>,
+) -> Result<(u8, Vec<u8>), LitError> {
+    let raw = if loose_set.contains(hash) {
+        store.verified_loose_bytes(hash)?
+    } else if let Some((pack_path, offset)) = packed_locations.get(hash) {
+        read_raw_pack_entry(store, hash, pack_path, *offset)?
+    } else {
+        return Err(LitError::repository(format!(
+            "Object {} disappeared during repack",
+            hash.short()
+        )));
+    };
+    if ObjectHash::from_bytes(&raw) != *hash {
+        return Err(LitError::repository(format!(
+            "Object {} content hash mismatch during repack",
+            hash.short()
+        )));
+    }
+    let parsed = Object::from_bytes(&raw)?;
+    let kind = match parsed {
+        Object::Blob(_) => 1u8,
+        Object::Tree(_) => 2u8,
+        Object::Commit(_) => 3u8,
+        Object::Tag(_) => 4u8,
+    };
+    Ok((kind, raw))
+}
+
+fn read_raw_pack_entry(
+    store: &ObjectStore,
+    hash: &ObjectHash,
+    pack_path: &Path,
+    offset: u64,
+) -> Result<Vec<u8>, LitError> {
+    let mut file = BufReader::new(File::open(pack_path)?);
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != PACK_MAGIC {
+        return Err(LitError::repository("Invalid pack magic during repack"));
+    }
+    let format = file.read_u32::<BigEndian>()?;
+    let _count = file.read_u32::<BigEndian>()?;
+    file.seek(SeekFrom::Start(offset))?;
+    let _kind = file.read_u8()?;
+    let raw_size = file.read_u64::<BigEndian>()?;
+    let comp_size = file.read_u64::<BigEndian>()?;
+    let mut data = Vec::with_capacity(comp_size.min(64 * 1024) as usize);
+    file.take(comp_size).read_to_end(&mut data)?;
+    if data.len() as u64 != comp_size {
+        return Err(LitError::repository("Truncated pack entry during repack"));
+    }
+    let compressed = if format == 2 {
+        store.with_cipher(false, |cipher| cipher.decrypt(&data))?
+    } else if format == 1 {
+        data
+    } else {
+        return Err(LitError::repository(format!(
+            "Unsupported pack format {format} during repack"
+        )));
+    };
+    let mut decoder = ZlibDecoder::new(compressed.as_slice());
+    let mut raw = Vec::new();
+    decoder
+        .by_ref()
+        .take(raw_size.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 != raw_size || !decoder.into_inner().is_empty() {
+        return Err(LitError::repository(format!(
+            "Pack entry {} size or stream mismatch during repack",
+            hash.short()
+        )));
+    }
+    Ok(raw)
+}
+
+fn write_pack_preserving_raw_bytes(
     store: &ObjectStore,
     hashes: &[ObjectHash],
+    loose_set: &HashSet<ObjectHash>,
+    packed_locations: &HashMap<ObjectHash, (PathBuf, u64)>,
     pack_path: &Path,
     format: pack::Format,
 ) -> Result<Vec<PackIndexEntry>, LitError> {
@@ -502,14 +679,7 @@ fn write_pack_from_store(
     let mut index = Vec::with_capacity(hashes.len());
     let mut offset = HEADER_SIZE;
     for hash in hashes {
-        let object = store.read_verified(hash)?;
-        let kind = match &object {
-            Object::Blob(_) => 1u8,
-            Object::Tree(_) => 2u8,
-            Object::Commit(_) => 3u8,
-            Object::Tag(_) => 4u8,
-        };
-        let raw = object.to_bytes();
+        let (kind, raw) = read_verified_raw_object(store, hash, loose_set, packed_locations)?;
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
         encoder.write_all(&raw)?;
         let compressed = encoder.finish()?;
@@ -540,39 +710,26 @@ fn write_pack_from_store(
 
 /// Collect the complete, fail-closed GC root set:
 /// - All refs under `.lit/refs/` (heads, tags, remotes, agents, workspace/base, etc.)
-/// - Detached `HEAD`
-/// - `.lit/index` (skipping `160000` gitlinks)
+/// - Detached `HEAD` (missing HEAD allowed ONLY in bare repositories)
+/// - `.lit/index` (skipping valid `160000` gitlinks)
 /// - `.lit/reflog/*`
 /// - `.lit/stash`
-/// - `.lit/merge/*`
-/// - `.lit/rebase/*`
-/// - `.lit/transaction.json`
+/// - `.lit/bisect.json`
+/// - `.lit/merge/*` (authoritative strict validation)
+/// - `.lit/rebase/*` (authoritative strict validation)
+/// - `.lit/transaction.json` (authoritative strict validation)
 fn collect_gc_roots(repo_root: &Path) -> Result<HashSet<ObjectHash>, LitError> {
     let lit_dir = repo_root.join(".lit");
     let mut roots = HashSet::new();
 
-    // 1. All refs recursively (heads/*, tags/*, remotes/*, agents/*, workspace/base, etc.)
     collect_refs_recursive(repo_root, &lit_dir.join("refs"), &mut roots)?;
-
-    // 2. Detached HEAD (and validate attached HEAD syntax)
     collect_head_root(repo_root, &lit_dir.join("HEAD"), &mut roots)?;
-
-    // 3. Staging index (.lit/index), skipping 160000 gitlinks
     collect_index_roots(repo_root, &lit_dir.join("index"), &mut roots)?;
-
-    // 4. Reflogs (.lit/reflog/*)
     collect_reflog_roots(&lit_dir.join("reflog"), &mut roots)?;
-
-    // 5. Stash (.lit/stash)
     collect_stash_roots(&lit_dir.join("stash"), &mut roots)?;
-
-    // 6. Active merge state (.lit/merge/*)
+    collect_bisect_roots(&lit_dir.join("bisect.json"), &mut roots)?;
     collect_merge_roots(repo_root, &lit_dir.join("merge"), &mut roots)?;
-
-    // 7. Active rebase state (.lit/rebase/*)
     collect_rebase_roots(&lit_dir.join("rebase"), &mut roots)?;
-
-    // 8. Active transaction journal (.lit/transaction.json)
     collect_transaction_roots(repo_root, &lit_dir.join("transaction.json"), &mut roots)?;
 
     Ok(roots)
@@ -590,6 +747,26 @@ fn require_valid_oid(value: &str, source: &str) -> Result<ObjectHash, LitError> 
 
 fn is_zero_oid(value: &str) -> bool {
     value == super::reflog::ZERO_HASH
+}
+
+fn is_bare_repo(repo_root: &Path) -> bool {
+    fs::read_to_string(repo_root.join(".lit/config"))
+        .is_ok_and(|config| config.lines().any(|line| line.trim() == "bare = true"))
+}
+
+fn validate_symbolic_ref_target(target: &str, source: &str) -> Result<(), LitError> {
+    if !target.starts_with("refs/")
+        || target.contains("..")
+        || target.contains('\0')
+        || target.contains('\\')
+        || target.ends_with('/')
+        || target.split('/').any(str::is_empty)
+    {
+        return Err(LitError::repository(format!(
+            "Refusing to prune: invalid symbolic ref target '{target}' in {source}"
+        )));
+    }
+    Ok(())
 }
 
 fn collect_refs_recursive(
@@ -628,12 +805,19 @@ fn collect_refs_recursive(
                 ))
             })?;
             let trimmed = content.trim();
-            if trimmed.starts_with("ref:") {
-                // Symbolic ref — verify target name is well-formed (actual target file walked separately).
-                let target = trimmed.trim_start_matches("ref:").trim();
-                if target.is_empty() || target.contains("..") {
+            if let Some(target) = trimmed.strip_prefix("ref:") {
+                let target = target.trim();
+                validate_symbolic_ref_target(target, &path.display().to_string())?;
+                let target_path = repo_root.join(".lit").join(target);
+                let target_meta = fs::symlink_metadata(&target_path).map_err(|e| {
+                    LitError::repository(format!(
+                        "Refusing to prune: symbolic ref {} target missing or unreadable: {e}",
+                        path.display()
+                    ))
+                })?;
+                if !target_meta.file_type().is_file() {
                     return Err(LitError::repository(format!(
-                        "Refusing to prune: invalid symbolic ref in {}",
+                        "Refusing to prune: symbolic ref {} target is not a regular file",
                         path.display()
                     )));
                 }
@@ -662,7 +846,15 @@ fn collect_head_root(
                 "Refusing to prune: .lit/HEAD is not a regular file",
             ))
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // H2: Match verify.rs — absent HEAD is only valid in bare repositories.
+            if is_bare_repo(repo_root) {
+                return Ok(());
+            }
+            return Err(LitError::repository(
+                "Refusing to prune: missing .lit/HEAD in non-bare repository",
+            ));
+        }
         Err(e) => return Err(format!("Refusing to prune: cannot inspect HEAD: {e}").into()),
     }
     let content = read_ref_file(repo_root, head_path)
@@ -670,9 +862,7 @@ fn collect_head_root(
     let trimmed = content.trim();
     if let Some(target) = trimmed.strip_prefix("ref:") {
         let target = target.trim();
-        if target.is_empty() || target.contains("..") {
-            return Err("Refusing to prune: invalid symbolic HEAD".into());
-        }
+        validate_symbolic_ref_target(target, ".lit/HEAD")?;
         let target_path = repo_root.join(".lit").join(target);
         match fs::symlink_metadata(&target_path) {
             Ok(meta) if meta.file_type().is_file() => {
@@ -718,8 +908,16 @@ fn collect_index_roots(
         .map_err(|e| format!("Refusing to prune: cannot parse .lit/index: {e}"))?;
     for entry in index.entries.values() {
         if entry.mode == "160000" {
-            // Skip gitlinks (external submodule commits).
-            continue;
+            // Skip valid external gitlink commits cleanly (40-hex Git SHA-1 or 192-hex native ID).
+            if (entry.hash.len() == 40 || entry.hash.len() == 192)
+                && entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            return Err(LitError::repository(format!(
+                "Refusing to prune: malformed gitlink ID in index entry '{}'",
+                entry.path
+            )));
         }
         roots.insert(require_valid_oid(
             &entry.hash,
@@ -833,6 +1031,63 @@ fn collect_stash_roots(stash_path: &Path, roots: &mut HashSet<ObjectHash>) -> Re
     Ok(())
 }
 
+/// C2: Mark all commits referenced by an active bisect session in `.lit/bisect.json`.
+fn collect_bisect_roots(
+    bisect_path: &Path,
+    roots: &mut HashSet<ObjectHash>,
+) -> Result<(), LitError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BisectState {
+        good: Vec<String>,
+        bad: Vec<String>,
+        current: Option<String>,
+        remaining: Vec<String>,
+        #[allow(dead_code)]
+        steps: usize,
+        #[serde(default)]
+        #[allow(dead_code)]
+        orig_branch: Option<String>,
+        #[serde(default)]
+        orig_commit: Option<String>,
+    }
+
+    match fs::symlink_metadata(bisect_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(LitError::repository(
+                "Refusing to prune: .lit/bisect.json is not a regular file",
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!("Refusing to prune: cannot inspect .lit/bisect.json: {e}").into())
+        }
+    }
+
+    let data = fs::read_to_string(bisect_path)
+        .map_err(|e| format!("Refusing to prune: cannot read .lit/bisect.json: {e}"))?;
+    let state: BisectState = serde_json::from_str(&data)
+        .map_err(|e| format!("Refusing to prune: malformed .lit/bisect.json: {e}"))?;
+
+    for hash in state
+        .good
+        .iter()
+        .chain(state.bad.iter())
+        .chain(state.remaining.iter())
+    {
+        roots.insert(require_valid_oid(hash, ".lit/bisect.json")?);
+    }
+    if let Some(hash) = &state.current {
+        roots.insert(require_valid_oid(hash, ".lit/bisect.json current")?);
+    }
+    if let Some(hash) = &state.orig_commit {
+        roots.insert(require_valid_oid(hash, ".lit/bisect.json orig_commit")?);
+    }
+    Ok(())
+}
+
+/// H1: Strictly validate `.lit/merge/*` matching `src/commands/resolve.rs`.
 fn collect_merge_roots(
     repo_root: &Path,
     merge_dir: &Path,
@@ -847,14 +1102,20 @@ fn collect_merge_roots(
     struct MergeFileChange {
         before: Option<MergeEntry>,
         after: Option<MergeEntry>,
+        #[allow(dead_code)]
+        pending: bool,
         #[serde(default)]
         marked_entry: Option<MergeEntry>,
     }
     #[derive(Deserialize)]
     struct MergeWorktreeDoc {
-        #[serde(default)]
+        #[allow(dead_code)]
+        abortable: bool,
+        #[allow(dead_code)]
+        aborting: bool,
         changes: BTreeMap<String, MergeFileChange>,
-        #[serde(default)]
+        #[allow(dead_code)]
+        created_dirs: std::collections::BTreeSet<String>,
         original_index: Option<Vec<u8>>,
     }
 
@@ -869,6 +1130,7 @@ fn collect_merge_roots(
         Err(e) => return Err(format!("Refusing to prune: cannot inspect .lit/merge: {e}").into()),
     }
 
+    let mut has_orig_head = false;
     for marker in ["MERGE_HEAD", "ORIG_HEAD", "RESULT"] {
         let path = merge_dir.join(marker);
         match fs::symlink_metadata(&path) {
@@ -877,6 +1139,9 @@ fn collect_merge_roots(
                     format!("Refusing to prune: cannot read .lit/merge/{marker}: {e}")
                 })?;
                 roots.insert(require_valid_oid(&text, &format!(".lit/merge/{marker}"))?);
+                if marker == "ORIG_HEAD" {
+                    has_orig_head = true;
+                }
             }
             Ok(_) => {
                 return Err(LitError::repository(format!(
@@ -896,20 +1161,44 @@ fn collect_merge_roots(
         }
     }
 
+    let format_path = merge_dir.join("FORMAT");
+    let has_format = match fs::symlink_metadata(&format_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let bytes = fs::read(&format_path)
+                .map_err(|e| format!("Refusing to prune: cannot read .lit/merge/FORMAT: {e}"))?;
+            if bytes != b"2" {
+                return Err("Refusing to prune: unsupported .lit/merge/FORMAT".into());
+            }
+            if !has_orig_head {
+                return Err("Refusing to prune: versioned merge state is missing ORIG_HEAD".into());
+            }
+            true
+        }
+        Ok(_) => return Err("Refusing to prune: .lit/merge/FORMAT is not a regular file".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("Refusing to prune: cannot inspect FORMAT: {e}").into()),
+    };
+
     let conflicts_path = merge_dir.join("conflicts.json");
     match fs::symlink_metadata(&conflicts_path) {
         Ok(meta) if meta.file_type().is_file() => {
             let bytes = fs::read(&conflicts_path).map_err(|e| {
                 format!("Refusing to prune: cannot read .lit/merge/conflicts.json: {e}")
             })?;
-            let _: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            let _: Vec<FileMergeResult> = serde_json::from_slice(&bytes).map_err(|e| {
                 format!("Refusing to prune: malformed .lit/merge/conflicts.json: {e}")
             })?;
         }
         Ok(_) => {
             return Err("Refusing to prune: .lit/merge/conflicts.json is not a regular file".into())
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if has_orig_head {
+                return Err(
+                    "Refusing to prune: active .lit/merge is missing conflicts.json".into(),
+                );
+            }
+        }
         Err(e) => {
             return Err(format!("Refusing to prune: cannot inspect conflicts.json: {e}").into())
         }
@@ -956,7 +1245,13 @@ fn collect_merge_roots(
         Ok(_) => {
             return Err("Refusing to prune: .lit/merge/worktree.json is not a regular file".into())
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if has_format {
+                return Err(
+                    "Refusing to prune: versioned merge state is missing worktree.json".into(),
+                );
+            }
+        }
         Err(e) => {
             return Err(format!("Refusing to prune: cannot inspect worktree.json: {e}").into())
         }
@@ -965,18 +1260,30 @@ fn collect_merge_roots(
     Ok(())
 }
 
+/// H1: Strictly validate `.lit/rebase/*` matching `src/commands/rebase.rs`.
 fn collect_rebase_roots(
     rebase_dir: &Path,
     roots: &mut HashSet<ObjectHash>,
 ) -> Result<(), LitError> {
     #[derive(Deserialize)]
     struct TodoEntry {
+        #[allow(dead_code)]
+        action: String,
         hash: String,
+        #[allow(dead_code)]
+        short_hash: String,
+        #[allow(dead_code)]
+        message: String,
     }
     #[derive(Deserialize)]
     struct RebaseProgressDoc {
-        #[serde(default)]
-        current_parent: Option<String>,
+        #[allow(dead_code)]
+        detached: bool,
+        current_parent: String,
+        #[allow(dead_code)]
+        next_index: usize,
+        #[allow(dead_code)]
+        replayed: usize,
         #[serde(default)]
         previous_commit: Option<String>,
         #[serde(default)]
@@ -994,46 +1301,45 @@ fn collect_rebase_roots(
         Err(e) => return Err(format!("Refusing to prune: cannot inspect .lit/rebase: {e}").into()),
     }
 
+    // `branch`, `orig_head`, `onto`, and `todo.json` are all mandatory for a valid rebase state.
+    let branch_path = rebase_dir.join("branch");
+    let branch_meta = fs::symlink_metadata(&branch_path)
+        .map_err(|e| format!("Refusing to prune: missing .lit/rebase/branch: {e}"))?;
+    if !branch_meta.file_type().is_file() {
+        return Err("Refusing to prune: .lit/rebase/branch is not a regular file".into());
+    }
+    let branch_name = fs::read_to_string(&branch_path)
+        .map_err(|e| format!("Refusing to prune: cannot read .lit/rebase/branch: {e}"))?;
+    if branch_name.trim().is_empty() {
+        return Err("Refusing to prune: empty .lit/rebase/branch".into());
+    }
+
     for marker in ["orig_head", "onto"] {
         let path = rebase_dir.join(marker);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => {
-                let text = fs::read_to_string(&path).map_err(|e| {
-                    format!("Refusing to prune: cannot read .lit/rebase/{marker}: {e}")
-                })?;
-                roots.insert(require_valid_oid(&text, &format!(".lit/rebase/{marker}"))?);
-            }
-            Ok(_) => {
-                return Err(LitError::repository(format!(
-                    "Refusing to prune: .lit/rebase/{marker} is not a regular file"
-                )))
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(
-                    format!("Refusing to prune: cannot inspect .lit/rebase/{marker}: {e}").into(),
-                )
-            }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Refusing to prune: missing .lit/rebase/{marker}: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(LitError::repository(format!(
+                "Refusing to prune: .lit/rebase/{marker} is not a regular file"
+            )));
         }
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("Refusing to prune: cannot read .lit/rebase/{marker}: {e}"))?;
+        roots.insert(require_valid_oid(&text, &format!(".lit/rebase/{marker}"))?);
     }
 
     let todo_path = rebase_dir.join("todo.json");
-    match fs::symlink_metadata(&todo_path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let text = fs::read_to_string(&todo_path).map_err(|e| {
-                format!("Refusing to prune: cannot read .lit/rebase/todo.json: {e}")
-            })?;
-            let entries: Vec<TodoEntry> = serde_json::from_str(&text)
-                .map_err(|e| format!("Refusing to prune: malformed .lit/rebase/todo.json: {e}"))?;
-            for entry in entries {
-                roots.insert(require_valid_oid(&entry.hash, ".lit/rebase/todo.json")?);
-            }
-        }
-        Ok(_) => {
-            return Err("Refusing to prune: .lit/rebase/todo.json is not a regular file".into())
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Refusing to prune: cannot inspect todo.json: {e}").into()),
+    let todo_meta = fs::symlink_metadata(&todo_path)
+        .map_err(|e| format!("Refusing to prune: missing .lit/rebase/todo.json: {e}"))?;
+    if !todo_meta.file_type().is_file() {
+        return Err("Refusing to prune: .lit/rebase/todo.json is not a regular file".into());
+    }
+    let text = fs::read_to_string(&todo_path)
+        .map_err(|e| format!("Refusing to prune: cannot read .lit/rebase/todo.json: {e}"))?;
+    let entries: Vec<TodoEntry> = serde_json::from_str(&text)
+        .map_err(|e| format!("Refusing to prune: malformed .lit/rebase/todo.json: {e}"))?;
+    for entry in entries {
+        roots.insert(require_valid_oid(&entry.hash, ".lit/rebase/todo.json")?);
     }
 
     let progress_path = rebase_dir.join("progress.json");
@@ -1045,8 +1351,11 @@ fn collect_rebase_roots(
             let prog: RebaseProgressDoc = serde_json::from_str(&text).map_err(|e| {
                 format!("Refusing to prune: malformed .lit/rebase/progress.json: {e}")
             })?;
+            roots.insert(require_valid_oid(
+                &prog.current_parent,
+                ".lit/rebase/progress.json current_parent",
+            )?);
             for (field, val) in [
-                ("current_parent", prog.current_parent),
                 ("previous_commit", prog.previous_commit),
                 ("paused_tree", prog.paused_tree),
             ] {
@@ -1072,6 +1381,7 @@ fn collect_rebase_roots(
     Ok(())
 }
 
+/// H1: Strictly validate `.lit/transaction.json` matching `src/commands/transaction.rs`.
 fn collect_transaction_roots(
     repo_root: &Path,
     tx_path: &Path,
@@ -1080,16 +1390,23 @@ fn collect_transaction_roots(
     #[derive(Deserialize)]
     struct WorkingFile {
         blob: ObjectHash,
+        #[cfg(unix)]
+        mode: u32,
+        #[cfg(not(unix))]
+        #[allow(dead_code)]
+        readonly: bool,
     }
     #[derive(Deserialize)]
     struct Checkpoint {
         head: Option<Vec<u8>>,
         index: Option<Vec<u8>>,
+        branch: String,
         branch_ref: Option<Vec<u8>>,
         tracked: BTreeMap<String, Option<WorkingFile>>,
     }
     #[derive(Deserialize)]
     struct TxDoc {
+        tx_id: String,
         checkpoint: Option<Checkpoint>,
     }
 
@@ -1110,19 +1427,41 @@ fn collect_transaction_roots(
         .map_err(|e| format!("Refusing to prune: cannot read .lit/transaction.json: {e}"))?;
     let tx: TxDoc = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Refusing to prune: malformed .lit/transaction.json: {e}"))?;
+    uuid::Uuid::parse_str(&tx.tx_id).map_err(|_| {
+        LitError::repository("Refusing to prune: invalid transaction ID in .lit/transaction.json")
+    })?;
     let checkpoint = tx.checkpoint.ok_or_else(|| {
         LitError::repository(
             "Refusing to prune: .lit/transaction.json is missing a recovery checkpoint",
         )
     })?;
+    if checkpoint.branch.is_empty()
+        || checkpoint.branch.contains("..")
+        || checkpoint.branch.starts_with('/')
+        || checkpoint.branch.contains('\0')
+    {
+        return Err(LitError::repository(
+            "Refusing to prune: invalid branch name in transaction checkpoint",
+        ));
+    }
 
     if let Some(head_bytes) = checkpoint.head {
         let text = decode_ref_bytes(repo_root, &head_bytes).map_err(|e| {
             format!("Refusing to prune: cannot decode HEAD in transaction checkpoint: {e}")
         })?;
         let trimmed = text.trim();
-        if !trimmed.starts_with("ref:") && !trimmed.is_empty() {
+        if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+            if branch != checkpoint.branch {
+                return Err(LitError::repository(
+                    "Refusing to prune: transaction checkpoint HEAD and branch disagree",
+                ));
+            }
+        } else if !trimmed.starts_with("ref:") && !trimmed.is_empty() {
             roots.insert(require_valid_oid(trimmed, ".lit/transaction.json head")?);
+        } else {
+            return Err(LitError::repository(
+                "Refusing to prune: invalid HEAD in transaction checkpoint",
+            ));
         }
     }
     if let Some(branch_bytes) = checkpoint.branch_ref {
@@ -1130,12 +1469,10 @@ fn collect_transaction_roots(
             format!("Refusing to prune: cannot decode branch_ref in transaction checkpoint: {e}")
         })?;
         let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            roots.insert(require_valid_oid(
-                trimmed,
-                ".lit/transaction.json branch_ref",
-            )?);
-        }
+        roots.insert(require_valid_oid(
+            trimmed,
+            ".lit/transaction.json branch_ref",
+        )?);
     }
     if let Some(index_bytes) = checkpoint.index {
         let idx = Index::decode(repo_root, &index_bytes, None).map_err(|e| {
@@ -1153,6 +1490,16 @@ fn collect_transaction_roots(
     }
     for (path, wf) in checkpoint.tracked {
         if let Some(wf) = wf {
+            #[cfg(unix)]
+            {
+                let file_type = wf.mode & 0o170000;
+                if file_type != 0o100000 && file_type != 0o120000 {
+                    return Err(LitError::repository(format!(
+                        "Refusing to prune: invalid mode bits {:#o} for tracked '{path}' in transaction checkpoint",
+                        wf.mode
+                    )));
+                }
+            }
             roots.insert(require_valid_oid(
                 wf.blob.as_str(),
                 &format!(".lit/transaction.json tracked '{path}'"),
@@ -1163,6 +1510,7 @@ fn collect_transaction_roots(
     Ok(())
 }
 
+/// H2: Share exact typed graph-edge validation with `verify.rs`.
 fn mark_reachable(
     store: &ObjectStore,
     roots: &HashSet<ObjectHash>,
@@ -1184,12 +1532,28 @@ fn mark_reachable(
             Object::Blob(_) => {}
             Object::Tree(tree) => {
                 for entry in tree.entries {
-                    // Skip gitlinks (160000 / commit entries) cleanly.
-                    if entry.mode == "160000" || entry.object_type == "commit" {
-                        continue;
-                    }
-                    if !visited.contains(&entry.hash) {
-                        queue.push_back(entry.hash);
+                    match (entry.mode.as_str(), entry.object_type.as_str()) {
+                        ("040000", "tree") | ("100644" | "100755" | "120000", "blob") => {
+                            if !visited.contains(&entry.hash) {
+                                queue.push_back(entry.hash);
+                            }
+                        }
+                        // Exact gitlink check matching `src/commands/verify.rs:357-365`.
+                        ("160000", "gitlink")
+                            if entry.hash.len() == 40
+                                && entry.hash.as_str().bytes().all(|b| b.is_ascii_hexdigit()) =>
+                        {
+                            continue;
+                        }
+                        _ => {
+                            return Err(LitError::repository(format!(
+                                "Refusing to prune: invalid tree entry '{}' ({} {}) in {}",
+                                entry.name,
+                                entry.mode,
+                                entry.object_type,
+                                hash.short()
+                            )));
+                        }
                     }
                 }
             }

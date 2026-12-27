@@ -177,28 +177,41 @@ impl ObjectStore {
     }
 
     fn read_packed(&self, hash: &ObjectHash) -> Result<Object, String> {
-        let catalog = self.catalog_for(hash)?;
-        if let Some(locations) = catalog.objects.get(hash) {
-            let mut error = None;
-            for location in locations {
-                match self.read_pack_copy(hash, location) {
-                    Ok(object) => return Ok(object),
-                    Err(failure) => {
-                        error.get_or_insert(failure);
+        let mut refreshed = false;
+        loop {
+            let catalog = if refreshed {
+                self.refresh_catalog()?
+            } else {
+                self.catalog_for(hash)?
+            };
+            if let Some(locations) = catalog.objects.get(hash) {
+                let mut error = None;
+                for location in locations {
+                    match self.read_pack_copy(hash, location) {
+                        Ok(object) => return Ok(object),
+                        Err(failure) => {
+                            error.get_or_insert(failure);
+                        }
                     }
                 }
+                if let Some(error) = error {
+                    // A persistent ObjectStore may hold a cached catalog pointing at a
+                    // pack file retired by concurrent `gc --repack`. Refresh once and retry.
+                    if !refreshed {
+                        refreshed = true;
+                        continue;
+                    }
+                    return Err(error);
+                }
             }
-            if let Some(error) = error {
-                return Err(error);
+            if let Some(error) = catalog.errors.first() {
+                return Err(format!(
+                    "Cannot locate object {} in native packs: {error}",
+                    hash.short()
+                ));
             }
+            return Err(format!("Object {} not found", hash.short()));
         }
-        if let Some(error) = catalog.errors.first() {
-            return Err(format!(
-                "Cannot locate object {} in native packs: {error}",
-                hash.short()
-            ));
-        }
-        Err(format!("Object {} not found", hash.short()))
     }
 
     fn read_pack_copy(&self, hash: &ObjectHash, location: &Location) -> Result<Object, String> {

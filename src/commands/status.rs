@@ -1,6 +1,7 @@
 use crate::config::LitConfig;
 use crate::core::ignore::IgnoreMatcher;
 use crate::core::{Blob, Object, ObjectHash, TreeEntry};
+use crate::crypto::encryption::require_rotation_complete;
 use crate::response::StatusResponse;
 use crate::storage::binary_index::{file_stat, with_configured_pool, StatCache, StatCacheEntry};
 use crate::storage::index::IndexEntry;
@@ -21,6 +22,8 @@ pub fn execute_in(
     ctx: &crate::context::RepoContext,
 ) -> Result<StatusResponse, crate::errors::LitError> {
     let repo_root = ctx.root.clone();
+    // Always enforce key-rotation completeness even when `.lit/index` is absent.
+    require_rotation_complete(&repo_root)?;
     let config = LitConfig::load(Some(&repo_root));
     let index_path = repo_root.join(".lit").join("index");
     let (index, index_digest) = match fs::read(&index_path) {
@@ -37,6 +40,9 @@ pub fn execute_in(
     let head = crate::core::read_head(&repo_root).ok();
     let committed = head_entries(&repo_root, head.as_deref())?;
     let ignore = IgnoreMatcher::load(&repo_root).with_default_status_dirs();
+
+    // Capture the racy observation boundary BEFORE scanning any file on disk.
+    let scan_started_sec = StatCache::observe_now_sec();
 
     let loaded_cache = index_digest
         .as_ref()
@@ -68,18 +74,14 @@ pub fn execute_in(
                         (changed, None)
                     } else {
                         let bytes = fs::read(&path_on_disk).map_err(|e| e.to_string())?;
+                        let post_stat = file_stat(&path_on_disk).ok();
                         let hash = Object::Blob(Blob::new(bytes)).hash().as_str().to_owned();
                         let changed = hash != entry.hash || stat_mode_changed(&stat, &entry.mode);
-                        let new_entry = StatCacheEntry {
-                            path: path.clone(),
-                            hash,
-                            mode: stat.mode,
-                            size: stat.size,
-                            mtime_sec: stat.mtime_sec,
-                            mtime_nsec: stat.mtime_nsec,
-                            is_symlink: stat.is_symlink,
-                        };
-                        (changed, Some(new_entry))
+                        // Only cache if pre-read and post-read metadata match identically.
+                        let new_entry = post_stat.filter(|post| *post == stat).map(|_| {
+                            StatCacheEntry::from_stat(path.clone(), hash, &stat, scan_started_sec)
+                        });
+                        (changed, new_entry)
                     }
                 }
                 Ok(_) => (true, None),
