@@ -61,7 +61,7 @@ fn clone_native(root: &Path, url: &str) -> Result<(Vec<String>, usize), LitError
     let branches = remote.list_branches()?;
     let tags = remote.list_refs("tags")?;
     let head = remote.read_head()?;
-    let detached = crate::commands::serve::is_valid_hex_hash(&head);
+    let detached = super::transport_server::is_valid_hex_hash(&head);
     let mut wants: Vec<_> = branches
         .iter()
         .map(|(_, hash)| hash.clone())

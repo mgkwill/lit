@@ -121,6 +121,7 @@ impl SshPipe {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::config::scrub_secret_env(&mut cmd);
 
         let mut child = cmd
             .spawn()

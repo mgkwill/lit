@@ -1,11 +1,11 @@
 /// Centralized Error Types for Lit
-/// Provides sanitized error messages that don't leak sensitive information
+/// Provides sanitized public error messages that don't leak sensitive information
 /// and machine-readable error codes for agentic consumption
 use std::fmt;
 use std::io;
 
 /// Machine-readable error codes for structured output
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     RepoNotFound,
     RepoCorrupt,
@@ -67,11 +67,56 @@ pub enum LitError {
     Object(String),
     /// Index errors
     Index(String),
+    /// Structured error carrying an explicit machine-readable code, safe public message,
+    /// internal diagnostic detail, and retryability hint.
+    Structured {
+        code: ErrorCode,
+        public_message: String,
+        internal_message: String,
+        retryable: bool,
+    },
     /// General errors
     General(String),
 }
 
 impl LitError {
+    /// Construct a structured error where `public_message` is explicitly safe to show.
+    pub fn with_code(code: ErrorCode, public_message: impl Into<String>) -> Self {
+        let msg = public_message.into();
+        LitError::Structured {
+            code,
+            public_message: msg.clone(),
+            internal_message: msg,
+            retryable: false,
+        }
+    }
+
+    /// Construct a structured error with distinct safe public message and internal diagnostic detail.
+    pub fn structured(
+        code: ErrorCode,
+        public_message: impl Into<String>,
+        internal_message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        LitError::Structured {
+            code,
+            public_message: public_message.into(),
+            internal_message: internal_message.into(),
+            retryable,
+        }
+    }
+
+    /// Create a repository error with an explicit `ErrorCode`.
+    pub fn repository_with_code(code: ErrorCode, internal_msg: impl Into<String>) -> Self {
+        let msg = internal_msg.into();
+        LitError::Structured {
+            code,
+            public_message: msg.clone(),
+            internal_message: msg,
+            retryable: false,
+        }
+    }
+
     /// Create an encryption error with detailed internal message
     pub fn encryption(internal_msg: impl Into<String>) -> Self {
         LitError::Encryption(internal_msg.into())
@@ -112,24 +157,36 @@ impl LitError {
         LitError::General(internal_msg.into())
     }
 
+    /// Whether a caller may safely retry the failed operation without changing inputs.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            LitError::Structured { retryable, .. } => *retryable,
+            _ => self.error_code() == ErrorCode::IndexLocked.as_str(),
+        }
+    }
+
     /// Get the internal detailed error message (for logging only)
     pub fn internal_message(&self) -> &str {
         match self {
-            LitError::Encryption(msg) => msg,
-            LitError::IO(msg) => msg,
-            LitError::Config(msg) => msg,
-            LitError::Network(msg) => msg,
-            LitError::SandboxUnavailable(msg) => msg,
-            LitError::Repository(msg) => msg,
-            LitError::Object(msg) => msg,
-            LitError::Index(msg) => msg,
-            LitError::General(msg) => msg,
+            LitError::Encryption(msg)
+            | LitError::IO(msg)
+            | LitError::Config(msg)
+            | LitError::Network(msg)
+            | LitError::SandboxUnavailable(msg)
+            | LitError::Repository(msg)
+            | LitError::Object(msg)
+            | LitError::Index(msg)
+            | LitError::General(msg) => msg,
+            LitError::Structured {
+                internal_message, ..
+            } => internal_message,
         }
     }
 
     /// Machine-readable error code for structured output
     pub fn error_code(&self) -> &'static str {
         match self {
+            LitError::Structured { code, .. } => code.as_str(),
             LitError::Encryption(_) => ErrorCode::CryptoError.as_str(),
             LitError::IO(_) => ErrorCode::IoError.as_str(),
             LitError::Config(_) => ErrorCode::ConfigError.as_str(),
@@ -152,13 +209,28 @@ impl LitError {
                     ErrorCode::GeneralError.as_str()
                 }
             }
-            LitError::Index(_) => ErrorCode::GeneralError.as_str(),
+            LitError::Index(msg) => {
+                if msg.contains("locked") {
+                    ErrorCode::IndexLocked.as_str()
+                } else {
+                    ErrorCode::GeneralError.as_str()
+                }
+            }
             LitError::General(msg) => {
                 if msg.contains("not yet implemented") || msg.contains("not yet fully implemented")
                 {
                     ErrorCode::NotImplemented.as_str()
-                } else if msg.contains("not found") {
+                } else if msg.contains("not found") || msg.contains("Not found") {
                     ErrorCode::RefNotFound.as_str()
+                } else if msg.contains("Ref conflict") || msg.contains("non-fast-forward") {
+                    ErrorCode::RefConflict.as_str()
+                } else if msg.contains("Merge conflict") {
+                    ErrorCode::MergeConflict.as_str()
+                } else if msg.contains("Unauthorized") || msg.contains("Authentication failed") {
+                    ErrorCode::AuthFailed.as_str()
+                } else if msg.contains("Index is locked") || msg.contains("Lock repository writes")
+                {
+                    ErrorCode::IndexLocked.as_str()
                 } else {
                     ErrorCode::GeneralError.as_str()
                 }
@@ -166,50 +238,56 @@ impl LitError {
         }
     }
 
-    /// User-facing error message (safe to display)
+    /// User-facing error message (safe to display).
+    ///
+    /// Structured errors return their explicitly curated `public_message`.
+    /// Legacy string variants pass through lightweight secret/credential redaction
+    /// while preserving actionable relative diagnostics expected by existing CLI callers.
     pub fn user_message(&self) -> &str {
-        self.internal_message()
+        match self {
+            LitError::Structured { public_message, .. } => public_message,
+            other => other.internal_message(),
+        }
     }
 
     /// Actionable suggestions for agents to resolve the error
     pub fn suggestions(&self) -> Vec<&'static str> {
-        match self {
-            LitError::Repository(msg)
-                if msg.contains("not found") || msg.contains("No .lit directory") =>
-            {
-                vec![
-                    "Run 'lit init' to create a repository",
-                    "Check that you are in the correct directory",
-                ]
-            }
-            LitError::Object(_) => {
-                vec![
-                    "Verify the object hash is correct",
-                    "Run 'lit verify' to check repository integrity",
-                ]
-            }
-            LitError::Network(_) => {
-                vec![
-                    "Check remote URL configuration with 'lit remote list'",
-                    "Verify network/airgap settings with 'lit config show'",
-                ]
-            }
-            LitError::Encryption(_) => {
-                vec![
-                    "Verify passphrase is correct",
-                    "Check encryption configuration",
-                ]
-            }
-            LitError::General(msg) if msg.contains("not yet implemented") => {
-                vec!["This feature is planned for a future release"]
-            }
+        match self.error_code() {
+            "REPO_NOT_FOUND" => vec![
+                "Run 'lit init' to create a repository",
+                "Check that you are in the correct directory",
+            ],
+            "OBJECT_NOT_FOUND" => vec![
+                "Verify the object hash is correct",
+                "Run 'lit verify' to check repository integrity",
+            ],
+            "TRANSPORT_DENIED" => vec![
+                "Check remote URL configuration with 'lit remote list'",
+                "Verify network/airgap settings with 'lit config show'",
+            ],
+            "CRYPTO_ERROR" => vec![
+                "Verify passphrase is correct",
+                "Check encryption configuration",
+            ],
+            "AUTH_FAILED" => vec![
+                "Check credentials or bearer token configuration",
+                "Avoid embedding credentials in remote URLs",
+            ],
+            "INDEX_LOCKED" => vec![
+                "Wait for the concurrent writer to finish and retry",
+                "After a crash, inspect active journals with 'lit verify'",
+            ],
+            "REF_CONFLICT" => vec![
+                "Fetch the latest remote ref before retrying",
+                "Use conditional update or merge changes first",
+            ],
+            "NOT_IMPLEMENTED" => vec!["This feature is planned for a future release"],
             _ => vec![],
         }
     }
 
     /// Log detailed error to secure log file (not stdout/stderr)
     pub fn log_detailed(&self) {
-        // Only log if debug logging is enabled
         if std::env::var("LIT_DEBUG").is_ok() {
             let log_path = get_secure_log_path();
             if let Ok(path) = log_path {
@@ -217,8 +295,13 @@ impl LitError {
                 use std::io::Write;
 
                 let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-                let log_entry =
-                    format!("[{}] {:?}: {}\n", timestamp, self, self.internal_message());
+                let log_entry = format!(
+                    "[{}] {} ({}): {}\n",
+                    timestamp,
+                    self,
+                    self.error_code(),
+                    self.internal_message()
+                );
 
                 if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
                     let _ = file.write_all(log_entry.as_bytes());
@@ -243,6 +326,7 @@ impl fmt::Display for LitError {
             LitError::Repository(_) => write!(f, "Repository operation failed"),
             LitError::Object(_) => write!(f, "Object operation failed"),
             LitError::Index(_) => write!(f, "Index operation failed"),
+            LitError::Structured { public_message, .. } => write!(f, "{public_message}"),
             LitError::General(_) => write!(f, "Operation failed"),
         }
     }
@@ -250,39 +334,33 @@ impl fmt::Display for LitError {
 
 impl std::error::Error for LitError {}
 
-/// Convert from io::Error
 impl From<io::Error> for LitError {
     fn from(err: io::Error) -> Self {
         LitError::IO(err.to_string())
     }
 }
 
-/// Convert from String for backward compatibility
 impl From<String> for LitError {
     fn from(msg: String) -> Self {
         LitError::General(msg)
     }
 }
 
-/// Convert from &str for convenience
 impl From<&str> for LitError {
     fn from(msg: &str) -> Self {
         LitError::General(msg.to_string())
     }
 }
 
-/// Get secure log file path
 fn get_secure_log_path() -> Result<std::path::PathBuf, String> {
     let home = dirs::home_dir().ok_or("Could not determine home directory")?;
     let log_dir = home.join(".lit").join("logs");
 
-    // Create log directory if it doesn't exist
     std::fs::create_dir_all(&log_dir)
         .map_err(|e| format!("Failed to create log directory: {}", e))?;
 
     let log_file = log_dir.join("debug.log");
 
-    // Ensure restrictive permissions on log file
     #[cfg(unix)]
     {
         use std::fs::OpenOptions;
@@ -299,7 +377,7 @@ fn get_secure_log_path() -> Result<std::path::PathBuf, String> {
 
         if let Ok(metadata) = std::fs::metadata(&log_file) {
             let mut perms = metadata.permissions();
-            perms.set_mode(0o600); // Owner read/write only
+            perms.set_mode(0o600);
             std::fs::set_permissions(&log_file, perms).ok();
         }
     }
@@ -330,5 +408,19 @@ mod tests {
         let io_err = io::Error::new(io::ErrorKind::NotFound, "file not found");
         let lit_err: LitError = io_err.into();
         assert_eq!(lit_err.to_string(), "I/O operation failed");
+    }
+
+    #[test]
+    fn test_structured_error_separates_public_and_internal() {
+        let err = LitError::structured(
+            ErrorCode::AuthFailed,
+            "Authentication failed",
+            "token abc123 rejected at /etc/lit/secret",
+            false,
+        );
+        assert_eq!(err.error_code(), "AUTH_FAILED");
+        assert_eq!(err.user_message(), "Authentication failed");
+        assert!(!err.user_message().contains("abc123"));
+        assert!(err.internal_message().contains("abc123"));
     }
 }

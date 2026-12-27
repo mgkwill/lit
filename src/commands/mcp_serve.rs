@@ -231,7 +231,7 @@ fn handle_mcp_method(req: &JsonRpcRequest) -> JsonRpcResponse {
                     result: Some(serde_json::json!({
                         "content": [{
                             "type": "text",
-                            "text": e.internal_message().to_string()
+                            "text": e.user_message().to_string()
                         }],
                         "isError": true
                     })),
@@ -303,7 +303,7 @@ fn handle_mcp_method(req: &JsonRpcRequest) -> JsonRpcResponse {
                     result: None,
                     error: Some(JsonRpcError {
                         code: -32602,
-                        message: e.internal_message().to_string(),
+                        message: e.user_message().to_string(),
                         data: None,
                     }),
                 },

@@ -1,4 +1,4 @@
-use crate::core::{find_repo_root, Blob, Object, ObjectHash, TreeEntry};
+use crate::core::{Blob, Object, ObjectHash, TreeEntry};
 use crate::response::StatusResponse;
 use crate::storage::{Index, ObjectStore};
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,14 @@ use walkdir::WalkDir;
 const MAX_WALK_FILES: usize = 50_000;
 
 pub fn execute() -> Result<StatusResponse, crate::errors::LitError> {
-    let repo_root = find_repo_root()?;
+    let ctx = crate::context::RepoContext::discover()?;
+    execute_in(&ctx)
+}
+
+pub fn execute_in(
+    ctx: &crate::context::RepoContext,
+) -> Result<StatusResponse, crate::errors::LitError> {
+    let repo_root = ctx.root.clone();
     let index = Index::load(&repo_root)?;
     let branch = crate::core::get_current_branch(&repo_root).ok();
     let head = crate::core::read_head(&repo_root).ok();

@@ -1,17 +1,14 @@
-#![allow(dead_code)]
-mod commands;
-mod config;
-mod core;
-mod crypto;
-mod errors;
-mod formatter;
-mod network;
-mod ontology;
-mod response;
-mod storage;
-
 use clap::{Parser, Subcommand};
-use formatter::Format;
+use lit::commands;
+use lit::config;
+use lit::core;
+use lit::crypto;
+use lit::errors;
+use lit::formatter::{self, Format};
+use lit::network;
+use lit::ontology;
+use lit::response;
+use lit::{BisectCommands, ConfigCommands, RemoteCommands, StashCommands};
 use std::process;
 
 #[derive(Parser)]
@@ -159,7 +156,7 @@ enum Commands {
     /// Manage set of tracked repositories
     Remote {
         #[command(subcommand)]
-        command: Option<RemoteCommands>,
+        command: Option<CliRemoteCommands>,
     },
 
     /// Update remote refs along with associated objects
@@ -205,7 +202,7 @@ enum Commands {
     /// Show configuration settings
     Config {
         #[command(subcommand)]
-        command: Option<ConfigCommands>,
+        command: Option<CliConfigCommands>,
     },
 
     /// Show changes between commits, working tree, and index
@@ -284,7 +281,7 @@ enum Commands {
     /// Stash changes temporarily
     Stash {
         #[command(subcommand)]
-        command: Option<StashCommands>,
+        command: Option<CliStashCommands>,
     },
 
     /// Reset current HEAD to a specified state
@@ -344,7 +341,7 @@ enum Commands {
     /// Binary search to find the commit that introduced a bug
     Bisect {
         #[command(subcommand)]
-        command: Option<BisectCommands>,
+        command: Option<CliBisectCommands>,
     },
 
     /// Show reference log history
@@ -381,7 +378,7 @@ enum Commands {
     /// Transaction operations (begin/commit/rollback)
     Tx {
         #[command(subcommand)]
-        command: TxCommands,
+        command: CliTxCommands,
     },
 
     /// Atomic add-all + commit in one step
@@ -465,7 +462,7 @@ enum Commands {
     /// Multi-agent swarm coordination
     Swarm {
         #[command(subcommand)]
-        command: SwarmCommands,
+        command: CliSwarmCommands,
     },
 
     // --- Phase 4: Git Interop ---
@@ -488,7 +485,7 @@ enum Commands {
     /// Large File Storage operations
     Lfs {
         #[command(subcommand)]
-        command: LfsCommands,
+        command: CliLfsCommands,
     },
     /// Output the OpenLit ontology for agent discovery
     Ontology,
@@ -525,7 +522,7 @@ enum WorkspaceCommands {
 }
 
 #[derive(Subcommand)]
-enum RemoteCommands {
+enum CliRemoteCommands {
     /// Add a remote
     Add {
         /// Remote name
@@ -549,7 +546,7 @@ enum RemoteCommands {
 }
 
 #[derive(Subcommand)]
-enum ConfigCommands {
+enum CliConfigCommands {
     /// Show all configuration
     Show,
 
@@ -569,7 +566,7 @@ enum ConfigCommands {
 }
 
 #[derive(Subcommand)]
-enum StashCommands {
+enum CliStashCommands {
     /// Save changes to stash
     Push {
         /// Stash message
@@ -593,7 +590,7 @@ enum StashCommands {
 }
 
 #[derive(Subcommand)]
-enum BisectCommands {
+enum CliBisectCommands {
     /// Start bisecting
     Start,
     /// Mark current commit as good
@@ -611,7 +608,7 @@ enum BisectCommands {
 }
 
 #[derive(Subcommand)]
-enum TxCommands {
+enum CliTxCommands {
     /// Begin a new transaction
     Begin,
     /// Commit the current transaction
@@ -621,7 +618,7 @@ enum TxCommands {
 }
 
 #[derive(Subcommand)]
-enum SwarmCommands {
+enum CliSwarmCommands {
     /// Register an agent in the swarm
     Register {
         /// Unique agent identifier
@@ -655,7 +652,7 @@ enum SwarmCommands {
 }
 
 #[derive(Subcommand)]
-enum LfsCommands {
+enum CliLfsCommands {
     /// Track file patterns for LFS
     Track {
         /// Glob patterns to track (e.g., "*.bin", "*.dat")
@@ -773,10 +770,34 @@ fn run() {
         clear_passphrase_file: cli.passphrase_file.is_some(),
     };
 
-    // Load hierarchical config (user global -> repo-local -> env vars)
-    let _config = config::LitConfig::load(core::find_repo_root().ok().as_deref());
+    // Load hierarchical two-class config (preferences + monotonically tightened policy).
+    let (loaded_config, loaded_policy) =
+        match config::LitConfig::load_with_policy(core::find_repo_root().ok().as_deref()) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let early_format = Format::resolve(cli.json, cli.human, cli.output.as_deref());
+                let output = formatter::format_error(&e, "lit", early_format);
+                use std::io::Write;
+                let _ = std::io::stderr().write_all(&output);
+                let _ = std::io::stderr().write_all(b"\n");
+                process::exit(1);
+            }
+        };
 
-    let format = Format::resolve(cli.json, cli.human, cli.output.as_deref());
+    // Enforce unified policy airgap mode immediately across existing validators.
+    if loaded_policy.airgap_enabled {
+        network::AirgapConfig::enable_airgap_mode();
+    }
+
+    let format = Format::resolve(
+        cli.json,
+        cli.human,
+        cli.output
+            .as_deref()
+            .or(Some(loaded_config.core.default_output.as_str())),
+    );
+
+    let cmd_name = cli_command_name(&cli.command);
 
     // Helper macro to run a command, render its response, and handle errors
     // Structured error output uses LitError for machine-readable codes and suggestions
@@ -796,7 +817,7 @@ fn run() {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    let output = formatter::format_error(&e, e.error_code(), format);
+                    let output = formatter::format_error(&e, cmd_name, format);
                     use std::io::Write;
                     let _ = std::io::stderr().write_all(&output);
                     let _ = std::io::stderr().write_all(b"\n");
@@ -844,7 +865,14 @@ fn run() {
             }
         }
         Commands::Show { object } => run!(commands::show::execute(object)),
-        Commands::Remote { command } => run!(commands::remote::execute(command)),
+        Commands::Remote { command } => {
+            let mapped = command.map(|c| match c {
+                CliRemoteCommands::Add { name, url } => RemoteCommands::Add { name, url },
+                CliRemoteCommands::Remove { name } => RemoteCommands::Remove { name },
+                CliRemoteCommands::List { verbose } => RemoteCommands::List { verbose },
+            });
+            run!(commands::remote::execute(mapped))
+        }
         Commands::Push {
             remote,
             branch,
@@ -853,7 +881,14 @@ fn run() {
         Commands::Pull { remote, branch } => run!(commands::pull::execute(remote, branch)),
         Commands::Fetch { remote, branch } => run!(commands::fetch::execute(remote, branch)),
         Commands::Clone { url, directory } => run!(commands::clone::execute(url, directory)),
-        Commands::Config { command } => run!(commands::config::execute(command)),
+        Commands::Config { command } => {
+            let mapped = command.map(|c| match c {
+                CliConfigCommands::Show => ConfigCommands::Show,
+                CliConfigCommands::Get { key } => ConfigCommands::Get { key },
+                CliConfigCommands::Set { key, value } => ConfigCommands::Set { key, value },
+            });
+            run!(commands::config::execute(mapped))
+        }
         Commands::Diff {
             staged,
             stat,
@@ -876,7 +911,16 @@ fn run() {
         Commands::RotateKey => run!(commands::rotate_key::rotate_key()),
 
         // Phase 1.5-1.8
-        Commands::Stash { command } => run!(commands::stash::execute(command)),
+        Commands::Stash { command } => {
+            let mapped = command.map(|c| match c {
+                CliStashCommands::Push { message } => StashCommands::Push { message },
+                CliStashCommands::Pop => StashCommands::Pop,
+                CliStashCommands::Apply { index } => StashCommands::Apply { index },
+                CliStashCommands::List => StashCommands::List,
+                CliStashCommands::Drop { index } => StashCommands::Drop { index },
+            });
+            run!(commands::stash::execute(mapped))
+        }
         Commands::Reset { target, soft, hard } => {
             run!(commands::reset::execute(target, soft, hard))
         }
@@ -898,7 +942,15 @@ fn run() {
             ))
         }
         Commands::Blame { file } => run!(commands::blame::execute(file)),
-        Commands::Bisect { command } => run!(commands::bisect::execute(command)),
+        Commands::Bisect { command } => {
+            let mapped = command.map(|c| match c {
+                CliBisectCommands::Start => BisectCommands::Start,
+                CliBisectCommands::Good { commit } => BisectCommands::Good { commit },
+                CliBisectCommands::Bad { commit } => BisectCommands::Bad { commit },
+                CliBisectCommands::Reset => BisectCommands::Reset,
+            });
+            run!(commands::bisect::execute(mapped))
+        }
         Commands::Reflog { ref_name, count } => run!(commands::reflog::execute(ref_name, count)),
 
         // Phase 2
@@ -922,9 +974,9 @@ fn run() {
             }
         }
         Commands::Tx { command } => match command {
-            TxCommands::Begin => run!(commands::transaction::execute_begin()),
-            TxCommands::Commit => run!(commands::transaction::execute_commit_tx()),
-            TxCommands::Rollback => run!(commands::transaction::execute_rollback()),
+            CliTxCommands::Begin => run!(commands::transaction::execute_begin()),
+            CliTxCommands::Commit => run!(commands::transaction::execute_commit_tx()),
+            CliTxCommands::Rollback => run!(commands::transaction::execute_rollback()),
         },
         Commands::Snapshot {
             message,
@@ -1001,11 +1053,11 @@ fn run() {
             }
         }
         Commands::Swarm { command } => match command {
-            SwarmCommands::Register { agent_id } => {
+            CliSwarmCommands::Register { agent_id } => {
                 run!(commands::swarm::execute_register(agent_id))
             }
-            SwarmCommands::List => run!(commands::swarm::execute_list()),
-            SwarmCommands::LeaseAcquire {
+            CliSwarmCommands::List => run!(commands::swarm::execute_list()),
+            CliSwarmCommands::LeaseAcquire {
                 agent,
                 path,
                 duration,
@@ -1014,10 +1066,10 @@ fn run() {
                     agent, path, duration
                 ))
             }
-            SwarmCommands::LeaseRelease { agent, path } => {
+            CliSwarmCommands::LeaseRelease { agent, path } => {
                 run!(commands::swarm::execute_lease_release(agent, path))
             }
-            SwarmCommands::LeaseList => run!(commands::swarm::execute_lease_list()),
+            CliSwarmCommands::LeaseList => run!(commands::swarm::execute_lease_list()),
         },
         // Phase 4: Git Interop
         Commands::ImportGit { source } => run!(commands::import_git::execute(source)),
@@ -1026,8 +1078,10 @@ fn run() {
         // Phase 5: Performance
         Commands::Gc => run!(commands::gc::execute()),
         Commands::Lfs { command } => match command {
-            LfsCommands::Track { patterns } => run!(commands::lfs::execute_track(patterns)),
-            LfsCommands::Migrate { threshold } => run!(commands::lfs::execute_migrate(threshold)),
+            CliLfsCommands::Track { patterns } => run!(commands::lfs::execute_track(patterns)),
+            CliLfsCommands::Migrate { threshold } => {
+                run!(commands::lfs::execute_migrate(threshold))
+            }
         },
 
         Commands::Ontology => {
@@ -1079,5 +1133,57 @@ fn run() {
             SandboxCommands::List => run!(commands::sandbox::execute_list()),
             SandboxCommands::Destroy { name } => run!(commands::sandbox::execute_destroy(name)),
         },
+    }
+}
+
+fn cli_command_name(command: &Commands) -> &'static str {
+    match command {
+        Commands::Init { .. } => "init",
+        Commands::Add { .. } => "add",
+        Commands::Commit { .. } => "commit",
+        Commands::Status => "status",
+        Commands::Log { .. } => "log",
+        Commands::Branch { .. } => "branch",
+        Commands::Checkout { .. } => "checkout",
+        Commands::Merge { .. } => "merge",
+        Commands::Resolve { .. } => "resolve",
+        Commands::Show { .. } => "show",
+        Commands::Remote { .. } => "remote",
+        Commands::Push { .. } => "push",
+        Commands::Pull { .. } => "pull",
+        Commands::Fetch { .. } => "fetch",
+        Commands::Clone { .. } => "clone",
+        Commands::Config { .. } => "config",
+        Commands::Diff { .. } => "diff",
+        Commands::Tag { .. } => "tag",
+        Commands::RotateKey => "rotate-key",
+        Commands::Stash { .. } => "stash",
+        Commands::Reset { .. } => "reset",
+        Commands::Revert { .. } => "revert",
+        Commands::CherryPick { .. } => "cherry-pick",
+        Commands::Rebase { .. } => "rebase",
+        Commands::Blame { .. } => "blame",
+        Commands::Bisect { .. } => "bisect",
+        Commands::Reflog { .. } => "reflog",
+        Commands::Batch { .. } => "batch",
+        Commands::Tx { .. } => "tx",
+        Commands::Snapshot { .. } => "snapshot",
+        Commands::Search { .. } => "search",
+        Commands::Watch { .. } => "watch",
+        Commands::Verify => "verify",
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Commands::MigrateRepo { .. } => "migrate-repo",
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Commands::Workspace { .. } => "workspace",
+        Commands::Serve { .. } => "serve",
+        Commands::McpServe { .. } => "mcp-serve",
+        Commands::Swarm { .. } => "swarm",
+        Commands::ImportGit { .. } => "import-git",
+        Commands::ExportGit { .. } => "export-git",
+        Commands::Gc => "gc",
+        Commands::Lfs { .. } => "lfs",
+        Commands::Ontology => "ontology",
+        Commands::Schema { .. } => "schema",
+        Commands::Sandbox { .. } => "sandbox",
     }
 }

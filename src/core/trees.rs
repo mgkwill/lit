@@ -1,0 +1,201 @@
+use crate::core::{Object, ObjectHash, Tree, TreeEntry};
+use crate::errors::LitError;
+use crate::storage::ObjectStore;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Build a canonical recursive tree hierarchy from flat repository-relative paths.
+///
+/// Guarantees:
+/// - Deterministic lexicographical entry ordering inside every tree.
+/// - Deep nesting is represented as nested `Tree` objects (never slash-joined leaf names).
+/// - `160000` gitlinks are preserved without requiring the submodule object locally.
+/// - File/directory collisions (e.g. `a` and `a/b`) and invalid path components are rejected.
+pub fn build_flat_tree(
+    store: &ObjectStore,
+    entries: &[(String, TreeEntry)],
+) -> Result<ObjectHash, String> {
+    let mut root_files: BTreeMap<String, TreeEntry> = BTreeMap::new();
+    let mut subdirs: BTreeMap<String, Vec<(String, TreeEntry)>> = BTreeMap::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+
+    for (path, entry) in entries {
+        if path.is_empty() {
+            return Err("Tree entry path cannot be empty".to_string());
+        }
+        if path.starts_with('/') || path.ends_with('/') {
+            return Err(format!("Invalid tree entry path: {path}"));
+        }
+        if let Some((directory, rest)) = path.split_once('/') {
+            validate_component(directory, path)?;
+            if rest.is_empty() {
+                return Err(format!("Invalid tree entry path: {path}"));
+            }
+            if root_files.contains_key(directory) {
+                return Err(format!(
+                    "Path conflict between file '{directory}' and directory '{directory}/'"
+                ));
+            }
+            seen_names.insert(directory.to_owned());
+            subdirs
+                .entry(directory.to_owned())
+                .or_default()
+                .push((rest.to_owned(), entry.clone()));
+        } else {
+            validate_component(path, path)?;
+            if subdirs.contains_key(path) {
+                return Err(format!(
+                    "Path conflict between file '{path}' and directory '{path}/'"
+                ));
+            }
+            if root_files.contains_key(path) {
+                return Err(format!("Duplicate tree entry path: {path}"));
+            }
+            seen_names.insert(path.clone());
+            let mut normalized = entry.clone();
+            normalized.name = path.clone();
+            root_files.insert(path.clone(), normalized);
+        }
+    }
+
+    let mut root_entries = Vec::with_capacity(seen_names.len());
+    for name in seen_names {
+        if let Some(file_entry) = root_files.remove(&name) {
+            root_entries.push(file_entry);
+        } else if let Some(children) = subdirs.remove(&name) {
+            let hash = build_flat_tree(store, &children)?;
+            root_entries.push(TreeEntry {
+                mode: "040000".to_owned(),
+                name,
+                hash,
+                object_type: "tree".to_owned(),
+            });
+        }
+    }
+
+    store.write(&Object::Tree(Tree {
+        entries: root_entries,
+    }))
+}
+
+/// Build a canonical recursive tree from index-style `(path, hash, mode)` triples,
+/// preserving `160000` gitlinks as `object_type = "gitlink"`.
+pub fn build_tree_from_index(
+    store: &ObjectStore,
+    entries: impl IntoIterator<Item = (String, String, String)>,
+) -> Result<ObjectHash, LitError> {
+    let typed: Vec<(String, TreeEntry)> = entries
+        .into_iter()
+        .map(|(path, hash, mode)| {
+            let object_type = if mode == "160000" {
+                "gitlink".to_owned()
+            } else {
+                "blob".to_owned()
+            };
+            (
+                path,
+                TreeEntry {
+                    mode,
+                    name: String::new(),
+                    hash: ObjectHash::from_hex(hash),
+                    object_type,
+                },
+            )
+        })
+        .collect();
+    build_flat_tree(store, &typed).map_err(LitError::object)
+}
+
+fn validate_component(component: &str, full_path: &str) -> Result<(), String> {
+    if component.is_empty() || component == "." || component == ".." || component.contains('\0') {
+        return Err(format!("Invalid tree path component in '{full_path}'"));
+    }
+    if component.eq_ignore_ascii_case(".lit") || component.eq_ignore_ascii_case(".git") {
+        return Err(format!("Reserved metadata path rejected: '{full_path}'"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Blob;
+    use tempfile::TempDir;
+
+    #[test]
+    fn builds_nested_trees_deterministically_with_gitlinks() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".lit/objects")).unwrap();
+        let store = ObjectStore::new(dir.path());
+        let blob_hash = store
+            .write(&Object::Blob(Blob::new(b"hi".to_vec())))
+            .unwrap();
+
+        let entries = vec![
+            (
+                "a/b/c/file.txt".to_string(),
+                TreeEntry {
+                    mode: "100644".to_string(),
+                    name: "ignored".to_string(),
+                    hash: blob_hash.clone(),
+                    object_type: "blob".to_string(),
+                },
+            ),
+            (
+                "submod".to_string(),
+                TreeEntry {
+                    mode: "160000".to_string(),
+                    name: "submod".to_string(),
+                    hash: ObjectHash::from_hex("a".repeat(40)),
+                    object_type: "gitlink".to_string(),
+                },
+            ),
+        ];
+
+        let root_hash = build_flat_tree(&store, &entries).unwrap();
+        let Object::Tree(root) = store.read(&root_hash).unwrap() else {
+            panic!("expected root tree");
+        };
+        assert_eq!(root.entries.len(), 2);
+        assert_eq!(root.entries[0].name, "a");
+        assert_eq!(root.entries[0].object_type, "tree");
+        assert_eq!(root.entries[1].name, "submod");
+        assert_eq!(root.entries[1].object_type, "gitlink");
+        assert_eq!(root.entries[1].mode, "160000");
+
+        let Object::Tree(a) = store.read(&root.entries[0].hash).unwrap() else {
+            panic!("expected tree a");
+        };
+        assert_eq!(a.entries[0].name, "b");
+        let Object::Tree(b) = store.read(&a.entries[0].hash).unwrap() else {
+            panic!("expected tree b");
+        };
+        assert_eq!(b.entries[0].name, "c");
+        let Object::Tree(c) = store.read(&b.entries[0].hash).unwrap() else {
+            panic!("expected tree c");
+        };
+        assert_eq!(c.entries[0].name, "file.txt");
+        assert_eq!(c.entries[0].object_type, "blob");
+    }
+
+    #[test]
+    fn rejects_file_directory_collision() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".lit/objects")).unwrap();
+        let store = ObjectStore::new(dir.path());
+        let h = store
+            .write(&Object::Blob(Blob::new(b"x".to_vec())))
+            .unwrap();
+        let entry = TreeEntry {
+            mode: "100644".into(),
+            name: String::new(),
+            hash: h,
+            object_type: "blob".into(),
+        };
+        let err = build_flat_tree(
+            &store,
+            &[("a".into(), entry.clone()), ("a/b".into(), entry)],
+        )
+        .unwrap_err();
+        assert!(err.contains("conflict"), "unexpected error: {err}");
+    }
+}

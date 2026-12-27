@@ -42,6 +42,7 @@ pub mod status;
 pub mod swarm;
 pub mod tag;
 pub mod transaction;
+pub mod transport_server;
 pub mod verify;
 pub mod watch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

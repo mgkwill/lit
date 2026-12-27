@@ -1,6 +1,4 @@
-use crate::core::{
-    find_repo_root, get_current_branch, read_head, write_ref, Commit, Object, ObjectHash, Tree,
-};
+use crate::core::{get_current_branch, read_head, write_ref, Commit, Object, ObjectHash, Tree};
 use crate::response::CommitResponse;
 use crate::storage::{Index, ObjectStore};
 use std::collections::HashMap;
@@ -9,9 +7,23 @@ pub fn execute(
     message: String,
     author: Option<String>,
 ) -> Result<CommitResponse, crate::errors::LitError> {
-    let repo_root = find_repo_root()?;
-    let _guard = super::transaction::lock_writes(&repo_root)?;
-    execute_locked(&repo_root, message, author)
+    let ctx = crate::context::RepoContext::discover()?;
+    execute_in(&ctx, message, author)
+}
+
+pub fn execute_in(
+    ctx: &crate::context::RepoContext,
+    message: String,
+    author: Option<String>,
+) -> Result<CommitResponse, crate::errors::LitError> {
+    if ctx.principal.as_ref().is_some_and(|p| p.read_only) {
+        return Err(crate::errors::LitError::with_code(
+            crate::errors::ErrorCode::AuthFailed,
+            "Read-only principal cannot modify repository state",
+        ));
+    }
+    let _guard = super::transaction::lock_writes(&ctx.root)?;
+    execute_locked(&ctx.root, message, author)
 }
 
 pub(super) fn execute_locked(

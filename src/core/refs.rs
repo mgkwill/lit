@@ -145,6 +145,184 @@ pub fn read_ref_encrypted(
         .map(|s| s.trim().to_string())
 }
 
+/// Typed state of a repository's `HEAD` reference.
+/// Distinguishes unborn branches, attached branches, and detached commits so
+/// read/decryption/corruption errors never masquerade as initial commits or `main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadState {
+    Unborn { branch: String },
+    Attached { branch: String, target: String },
+    Detached { target: String },
+}
+
+/// Precondition for conditional (compare-and-swap) reference updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedRef {
+    Absent,
+    Exact(String),
+    Any,
+}
+
+fn atomic_write_file(repo_root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Reference path has no parent directory".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed to create ref directory: {e}"))?;
+
+    // Stage outside `.lit/refs/` so concurrent ref enumeration, verify, and
+    // key rotation never observe temporary or phantom reference files.
+    let tmp_dir = get_lit_dir(repo_root).join("tmp");
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed to create staging directory: {e}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
+        .map_err(|e| format!("Failed to create temp reference: {e}"))?;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("Failed to write temp reference: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed to sync temp reference: {e}"))?;
+    tmp.persist(path)
+        .map_err(|e| format!("Failed to persist reference: {}", e.error))?;
+    #[cfg(unix)]
+    {
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("Failed to sync reference directory: {e}"))?;
+    }
+    Ok(())
+}
+
+fn validate_ref_name(ref_name: &str) -> Result<(), String> {
+    if ref_name.is_empty() || ref_name.len() > 256 {
+        return Err(format!("Invalid reference name: '{ref_name}'"));
+    }
+    if ref_name.starts_with('/')
+        || ref_name.ends_with('/')
+        || ref_name.contains("..")
+        || ref_name.contains("//")
+        || ref_name.contains('\\')
+        || ref_name.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(format!("Invalid reference name: '{ref_name}'"));
+    }
+    Ok(())
+}
+
+/// Read HEAD as a typed `HeadState`, preserving real I/O, corruption, and decryption errors.
+pub fn read_head_state(repo_path: &Path) -> Result<HeadState, String> {
+    let head_path = get_lit_dir(repo_path).join("HEAD");
+    if !head_path.exists() {
+        return Err("HEAD not found".to_string());
+    }
+    let content =
+        read_ref_file(repo_path, &head_path).map_err(|e| format!("Failed to read HEAD: {e}"))?;
+    let trimmed = content.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        validate_ref_name(branch)?;
+        let ref_path = get_lit_dir(repo_path)
+            .join("refs")
+            .join("heads")
+            .join(branch);
+        match fs::read(&ref_path) {
+            Ok(bytes) => {
+                let target = decode_ref_bytes(repo_path, &bytes)
+                    .map_err(|e| format!("Failed to read branch '{branch}': {e}"))?;
+                let target = target.trim();
+                if target.is_empty() || !target.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("Malformed branch target in '{branch}'"));
+                }
+                Ok(HeadState::Attached {
+                    branch: branch.to_string(),
+                    target: target.to_string(),
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HeadState::Unborn {
+                branch: branch.to_string(),
+            }),
+            Err(e) => Err(format!("Failed to read branch '{branch}': {e}")),
+        }
+    } else if let Some(ref_name) = trimmed.strip_prefix("ref: ") {
+        let stripped = ref_name.strip_prefix("refs/").unwrap_or(ref_name);
+        validate_ref_name(stripped)?;
+        let target = read_ref(repo_path, stripped)?;
+        if target.is_empty() || !target.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("Malformed ref target in '{stripped}'"));
+        }
+        Ok(HeadState::Detached { target })
+    } else if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Err("Malformed HEAD target".to_string())
+    } else {
+        Ok(HeadState::Detached {
+            target: trimmed.to_string(),
+        })
+    }
+}
+
+/// Atomically write a reference after verifying an explicit expected old value,
+/// serialized under the repository write guard.
+pub fn write_ref_cas(
+    repo_path: &Path,
+    ref_name: &str,
+    expected: ExpectedRef,
+    new_hash: &str,
+) -> Result<(), String> {
+    let _guard = crate::commands::transaction::lock_writes(repo_path)
+        .map_err(|e| e.internal_message().to_string())?;
+    write_ref_cas_locked(repo_path, ref_name, expected, new_hash)
+}
+
+/// Conditional reference update for callers that already hold the repository write guard.
+pub fn write_ref_cas_locked(
+    repo_path: &Path,
+    ref_name: &str,
+    expected: ExpectedRef,
+    new_hash: &str,
+) -> Result<(), String> {
+    validate_ref_name(ref_name)?;
+    require_rotation_complete(repo_path)?;
+    let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
+    let current: Option<String> = match fs::read(&ref_path) {
+        Ok(bytes) => Some(
+            decode_ref_bytes(repo_path, &bytes)
+                .map_err(|e| format!("Failed to read existing reference '{ref_name}': {e}"))?
+                .trim()
+                .to_string(),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Failed to inspect reference '{ref_name}': {e}")),
+    };
+
+    match expected {
+        ExpectedRef::Absent => {
+            if let Some(existing) = current {
+                return Err(format!(
+                    "Ref conflict on '{ref_name}': expected absent, found {existing}"
+                ));
+            }
+        }
+        ExpectedRef::Exact(want) => match current {
+            Some(existing) if existing == want => {}
+            Some(existing) => {
+                return Err(format!(
+                    "Ref conflict on '{ref_name}': expected {want}, found {existing}"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Ref conflict on '{ref_name}': expected {want}, found absent"
+                ));
+            }
+        },
+        ExpectedRef::Any => {}
+    }
+
+    if let Some(parent) = ref_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create ref directory: {e}"))?;
+    }
+    let bytes = encode_ref_file(repo_path, &ref_path, &format!("{new_hash}\n"))?;
+    atomic_write_file(repo_path, &ref_path, &bytes)
+}
+
 /// Write a reference file
 pub fn write_ref(repo_path: &Path, ref_name: &str, hash: &str) -> Result<(), String> {
     let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
@@ -154,7 +332,7 @@ pub fn write_ref(repo_path: &Path, ref_name: &str, hash: &str) -> Result<(), Str
     }
 
     let bytes = encode_ref_file(repo_path, &ref_path, &format!("{hash}\n"))?;
-    fs::write(&ref_path, bytes).map_err(|e| format!("Failed to write reference: {e}"))
+    atomic_write_file(repo_path, &ref_path, &bytes)
 }
 
 /// Write an encrypted reference file
@@ -279,7 +457,7 @@ pub fn update_head(repo_path: &Path, branch: &str) -> Result<(), String> {
         &head_path,
         &format!("ref: refs/heads/{branch}\n"),
     )?;
-    fs::write(&head_path, bytes).map_err(|e| format!("Failed to update HEAD: {e}"))
+    atomic_write_file(repo_path, &head_path, &bytes)
 }
 
 /// Update HEAD to point to a branch (encrypted)
@@ -307,7 +485,7 @@ pub fn set_head_detached(repo_path: &Path, hash: &str) -> Result<(), String> {
     let head_path = get_lit_dir(repo_path).join("HEAD");
 
     let bytes = encode_ref_file(repo_path, &head_path, &format!("{hash}\n"))?;
-    fs::write(&head_path, bytes).map_err(|e| format!("Failed to set HEAD: {e}"))
+    atomic_write_file(repo_path, &head_path, &bytes)
 }
 
 /// Set HEAD to a specific commit (detached, encrypted)

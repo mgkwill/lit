@@ -228,22 +228,9 @@ fn build_types() -> Vec<TypeDef> {
             id: "ObjectHash".to_string(),
             name: "Object Hash".to_string(),
             description:
-                "192-character hex string: SHA3-512 (128 chars) + BLAKE3 (64 chars) concatenated"
+                "192-character hex string: SHA3-512 (128 chars) + BLAKE3 (64 chars) concatenated (or 40-char external SHA-1 for gitlink)"
                     .to_string(),
-            properties: vec![
-                prop(
-                    "sha3_512",
-                    "string",
-                    "First 128 hex characters — SHA3-512 digest",
-                    true,
-                ),
-                prop(
-                    "blake3",
-                    "string",
-                    "Last 64 hex characters — BLAKE3 digest",
-                    true,
-                ),
-            ],
+            properties: vec![],
         },
         TypeDef {
             id: "Commit".to_string(),
@@ -258,6 +245,7 @@ fn build_types() -> Vec<TypeDef> {
                     true,
                 ),
                 prop("author", "string", "Author identity", true),
+                prop("committer", "string", "Committer identity", true),
                 prop(
                     "timestamp",
                     "integer",
@@ -267,14 +255,20 @@ fn build_types() -> Vec<TypeDef> {
                 prop("message", "string", "Commit message", true),
                 prop(
                     "metadata",
-                    "object|null",
+                    "optional<object>",
                     "Optional JSON metadata (agent_id, task_id, confidence, etc.)",
                     false,
                 ),
                 prop(
-                    "signature",
-                    "PQSignature|null",
+                    "pq_signature",
+                    "optional<PQSignature>",
                     "Optional ML-DSA-87 signature",
+                    false,
+                ),
+                prop(
+                    "git_source",
+                    "optional<bytes>",
+                    "Optional raw Git commit bytes preserved for lossless export",
                     false,
                 ),
             ],
@@ -286,29 +280,43 @@ fn build_types() -> Vec<TypeDef> {
             properties: vec![prop(
                 "entries",
                 "TreeEntry[]",
-                "List of entries (files and subdirectories)",
+                "List of entries (files, subdirectories, and gitlinks)",
                 true,
             )],
         },
         TypeDef {
             id: "Blob".to_string(),
             name: "Blob Object".to_string(),
-            description: "File contents stored as a compressed byte sequence".to_string(),
-            properties: vec![prop("data", "bytes", "Compressed file content", true)],
+            description: "File contents stored as a byte sequence".to_string(),
+            properties: vec![prop("content", "bytes", "Raw file content bytes (JSON array of u8 in v1 serialization)", true)],
         },
         TypeDef {
             id: "Tag".to_string(),
             name: "Tag Object".to_string(),
             description: "A named reference to a specific commit, optionally signed".to_string(),
             properties: vec![
-                prop("name", "string", "Tag name", true),
-                prop("target", "ObjectHash", "The tagged commit hash", true),
+                prop("tag_name", "string", "Tag name", true),
+                prop("target", "ObjectHash", "The tagged object hash", true),
+                prop("target_type", "string", "Type of the tagged object (usually 'commit')", true),
                 prop("tagger", "string", "Author of the tag", true),
+                prop("timestamp", "integer", "Unix timestamp (seconds since epoch)", true),
                 prop("message", "string", "Tag message", true),
                 prop(
-                    "signature",
-                    "PQSignature|null",
+                    "pq_signature",
+                    "optional<PQSignature>",
                     "Optional ML-DSA-87 signature",
+                    false,
+                ),
+                prop(
+                    "metadata",
+                    "optional<object>",
+                    "Optional JSON metadata",
+                    false,
+                ),
+                prop(
+                    "git_source",
+                    "optional<bytes>",
+                    "Optional raw Git tag bytes preserved for lossless export",
                     false,
                 ),
             ],
@@ -409,10 +417,10 @@ fn build_types() -> Vec<TypeDef> {
             name: "Tree Entry".to_string(),
             description: "A single entry in a tree object, mapping a name to an object hash".to_string(),
             properties: vec![
-                prop("mode", "string", "File mode: 100644 (normal), 100755 (executable), 040000 (directory)", true),
+                prop("mode", "string", "File mode: 100644 (normal), 100755 (executable), 120000 (symlink), 160000 (gitlink), 040000 (directory)", true),
                 prop("name", "string", "File or directory name", true),
-                prop("hash", "ObjectHash", "Hash of the referenced blob or tree", true),
-                prop("object_type", "string", "Object type: 'blob' or 'tree'", true),
+                prop("hash", "ObjectHash", "Hash of the referenced blob, tree, or external gitlink", true),
+                prop("object_type", "string", "Object type: 'blob', 'tree', or 'gitlink'", true),
             ],
         },
         TypeDef {
@@ -422,6 +430,7 @@ fn build_types() -> Vec<TypeDef> {
             properties: vec![
                 prop("algorithm", "string", "Signature algorithm identifier (ML-DSA-87)", true),
                 prop("signature", "bytes", "Raw signature bytes", true),
+                prop("public_key", "bytes", "Public key bytes used for verification", true),
             ],
         },
         TypeDef {
@@ -948,6 +957,30 @@ fn build_commands() -> Vec<CommandDef> {
             "OntologyResponse", vec![], vec![],
             vec![ex("Get ontology", "lit ontology", serde_json::json!({}))],
             vec![], vec![], true, true),
+        cmd("schema", "Show Schema", "agent", "Generate JSON Schema (draft 2020-12) from the OpenLit ontology",
+            vec![param("command", "string", "Optional command ID for single-command schema", false, None)],
+            "SchemaResponse", vec![], vec![],
+            vec![ex("Full schema", "lit schema", serde_json::json!({}))],
+            vec![], vec![], true, true),
+        cmd("sandbox", "Manage Sandboxes", "agent", "Create, list, destroy, or run commands inside isolated sandboxes",
+            vec![
+                param("subcommand", "string", "init, run, list, or destroy", true, None),
+                param("name", "string", "Sandbox name", false, None),
+                param("strict", "boolean", "Require OS-enforced filesystem and network isolation", false, Some("false")),
+            ],
+            "SandboxResponse", vec!["creates or removes sandbox files", "runs child process"], vec![],
+            vec![ex("List sandboxes", "lit sandbox list", serde_json::json!({}))],
+            vec![], vec![], false, false),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        cmd("migrate-repo", "Migrate Repository", "maintenance", "Inspect, safely copy-migrate, or roll back a native OpenLit repository",
+            vec![
+                param("subcommand", "string", "inspect, copy, or rollback", true, None),
+                param("source", "string", "Source repository path", true, None),
+                param("destination", "string", "Destination path for copy/rollback", false, None),
+            ],
+            "MigrateRepoResponse", vec!["creates verified staging copy on copy/rollback"], vec![],
+            vec![ex("Inspect repository", "lit migrate-repo inspect /path/to/repo", serde_json::json!({}))],
+            vec![], vec![], false, false),
     ]
 }
 
@@ -1305,6 +1338,18 @@ fn build_errors() -> ErrorOntology {
                 false,
                 "This feature is planned for a future release",
             ),
+            errc(
+                "SANDBOX_UNAVAILABLE",
+                "Required strict sandbox isolation is unavailable on this platform or host",
+                false,
+                "Use a supported Linux/macOS host with OS confinement facilities enabled",
+            ),
+            errc(
+                "GENERAL_ERROR",
+                "Operation failed",
+                false,
+                "Inspect the error message and run 'lit verify' if repository state may be inconsistent",
+            ),
         ],
     }
 }
@@ -1423,6 +1468,10 @@ fn ontology_type_to_schema(type_name: &str) -> serde_json::Value {
         }
         "number" | "f64" | "f32" => serde_json::json!({ "type": "number" }),
         "object" => serde_json::json!({ "type": "object" }),
+        "bytes" => serde_json::json!({
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+        }),
         t if t.ends_with("[]") => serde_json::json!({
             "type": "array",
             "items": ontology_type_to_schema(&t[..t.len() - 2])
@@ -1436,14 +1485,34 @@ fn ontology_type_to_schema(type_name: &str) -> serde_json::Value {
         }
         t if t.starts_with("optional<") && t.ends_with('>') => {
             let inner = &t[9..t.len() - 1];
-            let mut schema = ontology_type_to_schema(inner);
-            // Make nullable by allowing null
-            if let Some(obj) = schema.as_object_mut() {
-                if let Some(serde_json::Value::String(ty)) = obj.get("type").cloned() {
-                    obj.insert("type".to_string(), serde_json::json!([ty, "null"]));
+            let schema = ontology_type_to_schema(inner);
+            if schema.get("$ref").is_some() {
+                serde_json::json!({
+                    "anyOf": [schema, { "type": "null" }]
+                })
+            } else {
+                let mut schema = schema;
+                if let Some(obj) = schema.as_object_mut() {
+                    if let Some(serde_json::Value::String(ty)) = obj.get("type").cloned() {
+                        obj.insert("type".to_string(), serde_json::json!([ty, "null"]));
+                    }
                 }
+                schema
             }
-            schema
+        }
+        t if t.contains('|') => {
+            let variants: Vec<serde_json::Value> = t
+                .split('|')
+                .map(|part| {
+                    let trimmed = part.trim();
+                    if trimmed == "null" {
+                        serde_json::json!({ "type": "null" })
+                    } else {
+                        ontology_type_to_schema(trimmed)
+                    }
+                })
+                .collect();
+            serde_json::json!({ "anyOf": variants })
         }
         // Named types become $ref
         other => serde_json::json!({ "$ref": format!("#/$defs/{other}") }),
@@ -1527,7 +1596,19 @@ pub fn generate_schemas() -> serde_json::Value {
     // Build $defs from types
     let mut defs = serde_json::Map::new();
     for td in &ont.types {
-        defs.insert(td.id.clone(), type_def_to_schema(td));
+        if td.id == "ObjectHash" {
+            defs.insert(
+                td.id.clone(),
+                serde_json::json!({
+                    "title": td.name,
+                    "description": td.description,
+                    "type": "string",
+                    "pattern": "^([0-9a-fA-F]{192}|[0-9a-fA-F]{40})$",
+                }),
+            );
+        } else {
+            defs.insert(td.id.clone(), type_def_to_schema(td));
+        }
     }
 
     // Build command schemas
@@ -1576,4 +1657,72 @@ pub fn generate_command_schema(command_id: &str) -> Option<serde_json::Value> {
             "safe": cmd.safe,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_refs(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(r)) = map.get("$ref") {
+                    out.push(r.clone());
+                }
+                for v in map.values() {
+                    collect_refs(v, out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for v in arr {
+                    collect_refs(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn generated_schema_has_no_dangling_refs_and_includes_core_commands() {
+        let schema = generate_schemas();
+        let defs = schema["$defs"].as_object().unwrap();
+        let mut refs = Vec::new();
+        collect_refs(&schema, &mut refs);
+        for r in refs {
+            let name = r.strip_prefix("#/$defs/").expect("local $ref");
+            assert!(defs.contains_key(name), "dangling $ref target: {r}");
+        }
+        assert!(generate_command_schema("schema").is_some());
+        assert!(generate_command_schema("sandbox").is_some());
+        let ontology = get_ontology();
+        let error_codes: Vec<&str> = ontology
+            .errors
+            .categories
+            .iter()
+            .map(|c| c.code.as_str())
+            .collect();
+        for required in [
+            "REPO_NOT_FOUND",
+            "REPO_CORRUPT",
+            "REF_NOT_FOUND",
+            "REF_CONFLICT",
+            "MERGE_CONFLICT",
+            "INDEX_LOCKED",
+            "AUTH_FAILED",
+            "TRANSPORT_DENIED",
+            "SANDBOX_UNAVAILABLE",
+            "CRYPTO_ERROR",
+            "OBJECT_NOT_FOUND",
+            "INVALID_INPUT",
+            "NOT_IMPLEMENTED",
+            "IO_ERROR",
+            "CONFIG_ERROR",
+            "GENERAL_ERROR",
+        ] {
+            assert!(
+                error_codes.contains(&required),
+                "missing ErrorOntology code: {required}"
+            );
+        }
+    }
 }

@@ -80,16 +80,34 @@ impl Index {
         self.save_with_encryption(repo_path, None)
     }
 
-    /// Save index to disk with encryption support
+    /// Save index to disk with encryption support (atomic temp-file + fsync + persist)
     pub fn save_with_encryption(
         &self,
         repo_path: &Path,
         passphrase: Option<&str>,
     ) -> Result<(), String> {
-        let index_path = repo_path.join(".lit").join("index");
+        use std::io::Write;
 
+        let lit_dir = repo_path.join(".lit");
+        let index_path = lit_dir.join("index");
         let data = self.encode(repo_path, passphrase)?;
-        fs::write(&index_path, data).map_err(|e| format!("Failed to write index: {e}"))
+
+        let mut tmp = tempfile::NamedTempFile::new_in(&lit_dir)
+            .map_err(|e| format!("Failed to create temp index: {e}"))?;
+        tmp.write_all(&data)
+            .map_err(|e| format!("Failed to write temp index: {e}"))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("Failed to sync temp index: {e}"))?;
+        tmp.persist(&index_path)
+            .map_err(|e| format!("Failed to persist index: {}", e.error))?;
+        #[cfg(unix)]
+        {
+            fs::File::open(&lit_dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| format!("Failed to sync metadata directory: {e}"))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn encode(

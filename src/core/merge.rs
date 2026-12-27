@@ -503,33 +503,7 @@ pub(crate) fn build_flat_tree(
     store: &ObjectStore,
     entries: &[(String, TreeEntry)],
 ) -> Result<ObjectHash, String> {
-    let mut root_entries = Vec::new();
-    let mut subdirs: HashMap<String, Vec<(String, TreeEntry)>> = HashMap::new();
-    for (path, entry) in entries {
-        if let Some((directory, rest)) = path.split_once('/') {
-            subdirs
-                .entry(directory.to_owned())
-                .or_default()
-                .push((rest.to_owned(), entry.clone()));
-        } else {
-            root_entries.push(TreeEntry {
-                name: path.clone(),
-                ..entry.clone()
-            });
-        }
-    }
-    for (directory, entries) in subdirs {
-        root_entries.push(TreeEntry {
-            mode: "040000".to_owned(),
-            name: directory,
-            hash: build_flat_tree(store, &entries)?,
-            object_type: "tree".to_owned(),
-        });
-    }
-    root_entries.sort_by(|a, b| a.name.cmp(&b.name));
-    store.write(&Object::Tree(Tree {
-        entries: root_entries,
-    }))
+    crate::core::trees::build_flat_tree(store, entries)
 }
 
 #[cfg(test)]

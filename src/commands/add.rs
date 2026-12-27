@@ -1,4 +1,4 @@
-use crate::core::{find_repo_root, Blob, Object};
+use crate::core::{Blob, Object};
 use crate::response::AddResponse;
 use crate::storage::{Index, ObjectStore};
 use std::fs;
@@ -7,15 +7,29 @@ use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 pub fn execute(files: Vec<String>) -> Result<AddResponse, crate::errors::LitError> {
-    let repo_root = find_repo_root()?;
-    let _guard = super::transaction::lock_writes(&repo_root)?;
-    execute_locked(&repo_root, files)
+    let ctx = crate::context::RepoContext::discover()?;
+    execute_in(&ctx, files)
 }
 
-pub(super) fn execute_locked(
-    repo_root: &std::path::Path,
+pub fn execute_in(
+    ctx: &crate::context::RepoContext,
     files: Vec<String>,
 ) -> Result<AddResponse, crate::errors::LitError> {
+    if ctx.principal.as_ref().is_some_and(|p| p.read_only) {
+        return Err(crate::errors::LitError::with_code(
+            crate::errors::ErrorCode::AuthFailed,
+            "Read-only principal cannot modify repository state",
+        ));
+    }
+    let _guard = super::transaction::lock_writes(&ctx.root)?;
+    execute_locked_in(ctx, files)
+}
+
+pub(super) fn execute_locked_in(
+    ctx: &crate::context::RepoContext,
+    files: Vec<String>,
+) -> Result<AddResponse, crate::errors::LitError> {
+    let repo_root = &ctx.root;
     let store = ObjectStore::new(repo_root);
     let mut index = Index::load(repo_root)?;
 
@@ -25,14 +39,7 @@ pub(super) fn execute_locked(
         if file_pattern == "." {
             total_added += add_directory(repo_root, repo_root, &store, &mut index)?;
         } else {
-            let file_path = PathBuf::from(file_pattern);
-            let full_path = if file_path.is_absolute() {
-                file_path
-            } else {
-                std::env::current_dir()
-                    .map_err(|e| format!("Failed to get current directory: {}", e))?
-                    .join(&file_path)
-            };
+            let full_path = ctx.resolve_path(file_pattern)?;
 
             if !full_path.exists() {
                 if !stage_deleted_file(repo_root, &full_path, &mut index) {

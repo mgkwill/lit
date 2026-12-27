@@ -270,11 +270,13 @@ pub(super) fn publish_new_directory(source: &Path, target: &Path) -> Result<(), 
     #[cfg(target_os = "macos")]
     let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
     if result != 0 {
-        return Err(LitError::io(format!(
-            "Cannot publish {}: {}",
-            target.display(),
-            io::Error::last_os_error()
-        )));
+        let os_err = io::Error::last_os_error();
+        return Err(LitError::structured(
+            crate::errors::ErrorCode::IoError,
+            format!("Cannot publish destination: {os_err}"),
+            format!("Cannot publish {}: {os_err}", target.display()),
+            false,
+        ));
     }
     Ok(())
 }

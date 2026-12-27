@@ -1,10 +1,8 @@
-use crate::core::find_repo_root;
 use crate::errors::LitError;
 use crate::response::{BatchOperationResult, BatchResponse, BatchTransactionOutcome};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::io::{self, BufRead};
-use std::path::Path;
 
 #[derive(Deserialize)]
 #[serde(tag = "command", content = "args", rename_all = "snake_case")]
@@ -55,7 +53,8 @@ fn execute_lines(
     dry_run: bool,
     rollback: bool,
 ) -> Result<BatchResponse, LitError> {
-    let root = find_repo_root()?;
+    let ctx = crate::context::RepoContext::discover()?;
+    let root = ctx.root.clone();
     // Read the complete request before running its first operation.
     let lines = input
         .lines()
@@ -69,7 +68,7 @@ fn execute_lines(
     let transaction = (rollback && !dry_run)
         .then(|| super::transaction::BatchTransaction::begin(&root))
         .transpose()?;
-    let locked_root = transaction.as_ref().map(|_| root.as_path());
+    let locked_ctx = transaction.as_ref().map(|_| &ctx);
     let mut results = Vec::new();
     let mut succeeded = 0;
     let mut failed = 0;
@@ -104,7 +103,7 @@ fn execute_lines(
                     } else if dry_run {
                         Ok(serde_json::json!({"dry_run": true}))
                     } else {
-                        apply(operation, locked_root)
+                        apply(operation, locked_ctx)
                             .map_err(|error| (error.error_code(), error.user_message().to_owned()))
                     }
                 });
@@ -200,15 +199,18 @@ impl Operation {
     }
 }
 
-fn apply(operation: Operation, locked_root: Option<&Path>) -> Result<Value, LitError> {
+fn apply(
+    operation: Operation,
+    locked_ctx: Option<&crate::context::RepoContext>,
+) -> Result<Value, LitError> {
     use crate::commands;
     let value = match operation {
-        Operation::Add { files } => serde_json::to_value(match locked_root {
-            Some(root) => commands::add::execute_locked(root, files)?,
+        Operation::Add { files } => serde_json::to_value(match locked_ctx {
+            Some(ctx) => commands::add::execute_locked_in(ctx, files)?,
             None => commands::add::execute(files)?,
         }),
-        Operation::Commit { message, author } => serde_json::to_value(match locked_root {
-            Some(root) => commands::commit::execute_locked(root, message, author)?,
+        Operation::Commit { message, author } => serde_json::to_value(match locked_ctx {
+            Some(ctx) => commands::commit::execute_locked(&ctx.root, message, author)?,
             None => commands::commit::execute(message, author)?,
         }),
         Operation::Status {} => serde_json::to_value(commands::status::execute()?),
@@ -225,8 +227,8 @@ fn apply(operation: Operation, locked_root: Option<&Path>) -> Result<Value, LitE
             message,
             author,
             metadata,
-        } => serde_json::to_value(match locked_root {
-            Some(root) => commands::snapshot::execute_locked(root, message, author, metadata)?,
+        } => serde_json::to_value(match locked_ctx {
+            Some(ctx) => commands::snapshot::execute_locked(&ctx.root, message, author, metadata)?,
             None => commands::snapshot::execute(message, author, metadata)?,
         }),
     };

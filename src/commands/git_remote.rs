@@ -153,6 +153,7 @@ fn git_transport(root: &Path, remote: &GitRemote<'_>) -> Result<Command, LitErro
         .env_remove("GIT_SSL_NO_VERIFY")
         .env_remove("GIT_TRACE_CURL")
         .env_remove("GIT_CURL_VERBOSE");
+    crate::config::scrub_secret_env(&mut command);
     match remote.transport {
         Transport::AuthenticatedHttps => {
             command.args(["-c", "credential.useHttpPath=true"]);
