@@ -89,10 +89,11 @@ jobs:
         shell: bash
         run: python -B tools/release/fetch_minisign.py "$RUNNER_TEMP/minisign" >> "$GITHUB_PATH"
 
-      - name: Verify installer and dependency notices
-        run: |
-          python -B tests/install_script_regression.py
-          python -B tests/dependency_notice_regression.py
+      - name: Verify installer script regressions
+        run: python -B tests/install_script_regression.py
+
+      - name: Verify dependency notice integrity
+        run: python -B tests/dependency_notice_regression.py
 
       - name: Install Linux sandbox and remote test dependencies
         if: runner.os == 'Linux'

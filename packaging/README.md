@@ -8,13 +8,16 @@ truth) rather than hardcoded in workflows or release scripts.
 
 Before rendering any template for a release:
 
-1. Verify every target archive's Minisign signature against the pinned public
-   key in [keys/openlit.pub](../keys/openlit.pub).
-2. Confirm every archive's SHA-256 digest matches the signed `SHA256SUMS` file.
+1. Verify the archive, `SHA256SUMS`, and `RELEASE.json` Minisign signatures
+   against the pinned public key in [keys/openlit.pub](../keys/openlit.pub).
+2. Confirm every archive's SHA-256 digest matches the authenticated `SHA256SUMS`
+   file and `RELEASE.json` identity matches the expected version and commit.
 3. Never populate template digests from unverified downloads.
 
 ```sh
 minisign -V -H -p keys/openlit.pub -m openlit-VERSION-TARGET.tar.gz
+minisign -V -H -p keys/openlit.pub -m SHA256SUMS
+minisign -V -H -p keys/openlit.pub -m RELEASE.json
 sha256sum -c SHA256SUMS
 ```
 

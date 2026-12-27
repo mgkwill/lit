@@ -14,6 +14,8 @@ jobs:
   qualify:
     if: github.repository == 'mgkwill/lit' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/release.yml
+    with:
+      include_static_musl: false
     # No secrets are passed to the five native build/test jobs.
 
   sign:

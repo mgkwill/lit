@@ -431,18 +431,24 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
         assert res.returncode != 0, f'Expected rejection for {label}, got exit 0'
         assert_not_installed(dest_bad)
 
-    # 5. Symlinked install root AND symlinked descendant directory must be refused (H-R1 / M1).
+    # 5. Symlinked install root, trailing /., intermediate component, and descendant symlinks must be refused.
     if not windows:
         dest_sym_outside = root / 'dest-sym-outside'
         dest_sym_outside.mkdir()
         dest_sym_install_root = root / 'dest-sym-install-root'
         dest_sym_install_root.symlink_to(dest_sym_outside)
-        res = run_release_install(
-            command, outside, env, windows, dest_sym_install_root,
-            version=version, base_url=valid_dir.as_uri(), pubkey=good_pub, target=target,
-        )
-        assert res.returncode != 0
+        for bad_dest in (
+            dest_sym_install_root,
+            f'{dest_sym_install_root}/.',
+            dest_sym_install_root / 'nested' / 'root',
+        ):
+            res = run_release_install(
+                command, outside, env, windows, bad_dest,
+                version=version, base_url=valid_dir.as_uri(), pubkey=good_pub, target=target,
+            )
+            assert res.returncode != 0, f'Expected symlink rejection for {bad_dest}'
         assert not (dest_sym_outside / 'bin' / 'lit').exists()
+        assert not (dest_sym_outside / 'nested').exists()
 
         dest_sym_root = root / 'dest-sym-root'
         dest_sym_root.mkdir()

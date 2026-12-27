@@ -96,6 +96,69 @@ ensure_real_directory() {
     fi
 }
 
+is_darwin_system_symlink() {
+    local path="$1"
+    [[ "$(uname -s)" == 'Darwin' ]] || return 1
+    case "$path" in
+        /var|/tmp|/etc)
+            local target
+            target="$(readlink -- "$path" 2>/dev/null || true)"
+            [[ "$target" == "private${path}" ]]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+prepare_safe_install_root() {
+    local raw="$1"
+    [[ -n "$raw" ]] || die 'Install directory must not be empty.' 2
+    local ctrl_re='[[:cntrl:]]'
+    if [[ "$raw" =~ $ctrl_re ]]; then
+        die 'Install directory must not contain control characters.' 2
+    fi
+    # Reject trailing /. or /.. or dot segments before stripping slashes.
+    case "$raw" in
+        .|..|*/.|*/..|*/./*|*/../*|./*|../*)
+            die "Install directory must not contain dot or parent traversal segments: $raw" 2
+            ;;
+    esac
+    local normalized="$raw"
+    while [[ "$normalized" != '/' && "$normalized" == */ ]]; do
+        normalized="${normalized%/}"
+    done
+    if [[ "$normalized" != /* ]]; then
+        normalized="$(pwd -P)/$normalized"
+    fi
+
+    local current=''
+    local rest="${normalized#/}"
+    local segment
+    local IFS='/'
+    for segment in $rest; do
+        [[ -n "$segment" ]] || continue
+        case "$segment" in
+            .|..)
+                die "Install directory must not contain dot or parent traversal segments: $raw" 2
+                ;;
+        esac
+        current="${current}/${segment}"
+        if [[ -L "$current" ]]; then
+            if is_darwin_system_symlink "$current"; then
+                continue
+            fi
+            die "Refusing to install through symlinked path component: $current" 1
+        fi
+        if [[ -e "$current" ]]; then
+            [[ -d "$current" ]] || die "Destination path component is not a directory: $current" 1
+        else
+            mkdir -- "$current"
+        fi
+    done
+    INSTALL_ROOT_RESOLVED="$normalized"
+}
+
 compute_sha256() {
     local file="$1"
     local digest
@@ -177,9 +240,17 @@ import json
 import re
 import sys
 
+def no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise SystemExit(f"RELEASE.json contains duplicate key: {key!r}")
+        obj[key] = value
+    return obj
+
 metadata_file, expected_version, archive_name, actual_sha, expected_commit = sys.argv[1:6]
 with open(metadata_file, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
+    data = json.load(fh, object_pairs_hook=no_duplicate_keys)
 
 required_keys = {"product", "version", "source_commit", "purpose", "archives"}
 if not isinstance(data, dict) or set(data.keys()) != required_keys:
@@ -232,12 +303,12 @@ PYMETA
                 and (.product | type == "string") and .product == "OpenLit"
                 and (.version | type == "string") and .version == $ver
                 and (.purpose | type == "string") and .purpose == "release-candidate"
-                and (.source_commit | type == "string" and test("^[a-f0-9]{40}$"))
+                and (.source_commit | type == "string" and (contains("\n") | not) and test("^[a-f0-9]{40}$"))
                 and ($commit == "" or .source_commit == $commit)
                 and (.archives | type == "object" and length > 0)
                 and (.archives | to_entries | all(
-                    (.key | test("^[A-Za-z0-9._-]+$") and (startswith(".") | not) and (contains("..") | not))
-                    and (.value | type == "string" and test("^[a-f0-9]{64}$"))
+                    (.key | (contains("\n") | not) and test("^[A-Za-z0-9._-]+$") and (startswith(".") | not) and (contains("..") | not))
+                    and (.value | type == "string" and (contains("\n") | not) and test("^[a-f0-9]{64}$"))
                 ))
                 and .archives[$arch] == $sha
             ))
@@ -627,15 +698,11 @@ for expected_file in lit LICENSE NOTICE.md THIRD_PARTY_NOTICES.txt; do
     check_regular_nonempty_file "$extract_dir/$expected_file" "Extracted $expected_file"
 done
 
-# 4. Validate the install root and descendant directories (no symlinks),
+# 4. Validate the install root and every path component (no symlinks),
 #    preflight all targets, stage every file, then publish notices before lit.
-[[ ! -L "$install_root" ]] || die "Refusing to install through symlinked directory: $install_root" 1
-if [[ -e "$install_root" ]]; then
-    [[ -d "$install_root" ]] || die "Destination path is not a directory: $install_root" 1
-else
-    mkdir -p -- "$install_root"
-fi
-ensure_real_directory "$install_root"
+INSTALL_ROOT_RESOLVED=''
+prepare_safe_install_root "$install_root"
+install_root="$INSTALL_ROOT_RESOLVED"
 bin_dir="$install_root/bin"
 share_dir="$install_root/share"
 doc_parent="$share_dir/doc"

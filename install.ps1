@@ -31,6 +31,44 @@ function Assert-RegularNonEmptyFile {
     }
 }
 
+function Prepare-SafeInstallRoot {
+    param([Parameter(Mandatory = $true)][string]$RawPath)
+    if ([string]::IsNullOrWhiteSpace($RawPath)) {
+        throw 'Install directory must not be empty.'
+    }
+    if ($RawPath -match '[\x00-\x1F\x7F]') {
+        throw 'Install directory must not contain control characters.'
+    }
+    if ($RawPath -match '(^|[\\/])\.\.?([\\/]|$)') {
+        throw "Install directory must not contain dot or parent traversal segments: $RawPath"
+    }
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawPath)
+    if (-not [System.IO.Path]::IsPathRooted($resolved)) {
+        throw "Install directory must resolve to an absolute filesystem path: $RawPath"
+    }
+    $trimmed = $resolved.TrimEnd('\', '/')
+    if ([string]::IsNullOrEmpty($trimmed)) {
+        $trimmed = [System.IO.Path]::GetPathRoot($resolved)
+    }
+    $pathRoot = [System.IO.Path]::GetPathRoot($trimmed)
+    Assert-RealDirectory -Path $pathRoot
+    $remainder = $trimmed.Substring($pathRoot.Length)
+    $current = $pathRoot
+    if ($remainder) {
+        foreach ($segment in ($remainder -split '[\\/]+')) {
+            if ([string]::IsNullOrEmpty($segment)) {
+                continue
+            }
+            if ($segment -eq '.' -or $segment -eq '..') {
+                throw "Install directory must not contain dot or parent traversal segments: $RawPath"
+            }
+            $current = Join-Path $current $segment
+            Assert-RealDirectory -Path $current
+        }
+    }
+    return $current
+}
+
 function Assert-RealDirectory {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (Test-Path -LiteralPath $Path) {
@@ -201,7 +239,11 @@ function Verify-ReleaseMetadata {
         [string]$ExpectedCommit
     )
     $raw = [System.IO.File]::ReadAllText($MetadataPath, [System.Text.UTF8Encoding]::new($false, $true))
-    $data = $raw | ConvertFrom-Json
+    $trimmed = $raw.Trim()
+    if (-not $trimmed.StartsWith('{')) {
+        throw 'RELEASE.json must be a single JSON object.'
+    }
+    $data = ConvertFrom-Json -InputObject $raw
     if ($null -eq $data -or $data -isnot [pscustomobject]) {
         throw 'RELEASE.json schema mismatch.'
     }
@@ -219,7 +261,7 @@ function Verify-ReleaseMetadata {
     if ($data.purpose -isnot [string] -or $data.purpose -cne 'release-candidate') {
         throw "RELEASE.json purpose is not release-candidate: $($data.purpose)"
     }
-    if ($data.source_commit -isnot [string] -or $data.source_commit -cnotmatch '^[a-f0-9]{40}$') {
+    if ($data.source_commit -isnot [string] -or $data.source_commit -cnotmatch '\A[a-f0-9]{40}\z') {
         throw 'RELEASE.json source_commit is invalid.'
     }
     if ($ExpectedCommit -and $data.source_commit -cne $ExpectedCommit) {
@@ -236,10 +278,10 @@ function Verify-ReleaseMetadata {
     foreach ($prop in $archiveProps) {
         $k = $prop.Name
         $v = $prop.Value
-        if ($k -cnotmatch '^[A-Za-z0-9._-]+$' -or $k.StartsWith('.') -or $k.Contains('..')) {
+        if ($k -cnotmatch '\A[A-Za-z0-9._-]+\z' -or $k.StartsWith('.') -or $k.Contains('..')) {
             throw "RELEASE.json contains unsafe archive key: $k"
         }
-        if ($v -isnot [string] -or $v -cnotmatch '^[a-f0-9]{64}$') {
+        if ($v -isnot [string] -or $v -cnotmatch '\A[a-f0-9]{64}\z') {
             throw "RELEASE.json contains invalid digest for $k"
         }
         if ($k -ceq $ArchiveName) {
@@ -355,28 +397,43 @@ if (-not $FromRelease) {
 }
 
 # -FromRelease verified binary installation mode
-$resolvedVersion = if ($Version) { $Version } else { Read-CargoVersion }
+if ($PSBoundParameters.ContainsKey('InstallRoot') -and [string]::IsNullOrWhiteSpace($InstallRoot)) {
+    throw '-InstallRoot must not be empty.'
+}
+if ($PSBoundParameters.ContainsKey('Version') -and [string]::IsNullOrWhiteSpace($Version)) {
+    throw '-Version must not be empty.'
+}
+if ($PSBoundParameters.ContainsKey('ReleaseBaseUrl') -and [string]::IsNullOrWhiteSpace($ReleaseBaseUrl)) {
+    throw '-ReleaseBaseUrl must not be empty.'
+}
+if ($PSBoundParameters.ContainsKey('MinisignPubkey') -and [string]::IsNullOrWhiteSpace($MinisignPubkey)) {
+    throw '-MinisignPubkey must not be empty.'
+}
+if ($PSBoundParameters.ContainsKey('Target') -and [string]::IsNullOrWhiteSpace($Target)) {
+    throw '-Target must not be empty.'
+}
+$resolvedVersion = if ($PSBoundParameters.ContainsKey('Version')) { $Version } else { Read-CargoVersion }
 if ($resolvedVersion.StartsWith('v')) {
     $resolvedVersion = $resolvedVersion.Substring(1)
 }
 # Match SHA256SUMS filename grammar (no '+' build metadata).
-if ($resolvedVersion -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+if ($resolvedVersion -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
     throw "Invalid release version: $resolvedVersion"
 }
 
-if ($PSBoundParameters.ContainsKey('SourceCommit') -and $SourceCommit -cnotmatch '^[a-f0-9]{40}$') {
+if ($PSBoundParameters.ContainsKey('SourceCommit') -and $SourceCommit -cnotmatch '\A[a-f0-9]{40}\z') {
     throw "Invalid -SourceCommit SHA (expected 40 lowercase hex chars): $SourceCommit"
 }
 
-$resolvedTarget = if ($Target) { $Target } else { 'x86_64-pc-windows-msvc' }
+$resolvedTarget = if ($PSBoundParameters.ContainsKey('Target')) { $Target } else { 'x86_64-pc-windows-msvc' }
 if ($resolvedTarget -cne 'x86_64-pc-windows-msvc') {
     throw "Unsupported Windows release target: $resolvedTarget"
 }
 
-$pubkeyPath = if ($MinisignPubkey) { $MinisignPubkey } else { Join-Path $PSScriptRoot 'keys\openlit.pub' }
+$pubkeyPath = if ($PSBoundParameters.ContainsKey('MinisignPubkey')) { $MinisignPubkey } else { Join-Path $PSScriptRoot 'keys\openlit.pub' }
 Assert-RegularNonEmptyFile -Path $pubkeyPath -Label 'Minisign public key'
 
-$baseUrl = if ($ReleaseBaseUrl) { $ReleaseBaseUrl } else { "https://github.com/mgkwill/lit/releases/download/v$resolvedVersion" }
+$baseUrl = if ($PSBoundParameters.ContainsKey('ReleaseBaseUrl')) { $ReleaseBaseUrl } else { "https://github.com/mgkwill/lit/releases/download/v$resolvedVersion" }
 $lowerUrl = $baseUrl.ToLowerInvariant()
 if (
     $baseUrl -match '[\s\x00-\x1F\x7F\\?#@{}]' -or
@@ -469,14 +526,9 @@ try {
         Assert-RegularNonEmptyFile -Path (Join-Path $extractDir $name) -Label "Extracted $name"
     }
 
-    # 4. Validate the install root and descendant directories (no symlinks/junctions),
-    #    preflight all targets, stage every file, then publish notices before lit.exe.
-    if (Test-Path -LiteralPath $effectiveRoot) {
-        Assert-RealDirectory -Path $effectiveRoot
-    } else {
-        [void][System.IO.Directory]::CreateDirectory($effectiveRoot)
-        Assert-RealDirectory -Path $effectiveRoot
-    }
+    # 4. Resolve and validate the install root and every ancestor/descendant directory
+    #    (no symlinks/junctions), preflight all targets, stage every file, then publish notices before lit.exe.
+    $effectiveRoot = Prepare-SafeInstallRoot -RawPath $effectiveRoot
     $binDir = Join-Path $effectiveRoot 'bin'
     $shareDir = Join-Path $effectiveRoot 'share'
     $docParent = Join-Path $shareDir 'doc'
