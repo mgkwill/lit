@@ -1,0 +1,964 @@
+[
+  {
+    "commit": "aee03c2177fba0f9aadaa06b8fc47b6756d2e9fd",
+    "committed_utc": "2026-12-27T00:12:08-08:00",
+    "subject": "Pre-Wave: shared RepoContext, two-class config, atomic CAS refs, recursive trees, transport isolation, and schema contract",
+    "records": [
+      {
+        "session_id": "25056e98-d6a8-4ce2-be60-d99cf29d86a6",
+        "line": 1,
+        "utc": "2026-12-27T08:12:44Z",
+        "sha256": "117da39b5030d0a4b663e3d94c85470ac164b16152212d19b6553ddc02a72f97"
+      }
+    ]
+  },
+  {
+    "commit": "6016fa1873c56f943649e9d69c939bd946fca441",
+    "committed_utc": "2026-12-27T00:24:23-08:00",
+    "subject": "Wave 1C: broker packaging, DB schema/mutation-gated sync, non-blocking TLS, ordered shutdown, SIGHUP reload, and observability",
+    "records": [
+      {
+        "session_id": "0e1945ca-3e57-49a0-81b4-aabc2ff87306",
+        "line": 122,
+        "utc": "2026-12-27T08:24:23Z",
+        "sha256": "2138d18bc246f36c4fecb829ad9934d63516a25f5cfa3a3acd84347eed556f4a"
+      }
+    ]
+  },
+  {
+    "commit": "c690f1a23c13272edd48112cf7cdb0ad0ba85847",
+    "committed_utc": "2026-12-27T00:27:53-08:00",
+    "subject": "Wave 1A: TypedEndpoint policy gate, unified config, and hash-chained audit log",
+    "records": [
+      {
+        "session_id": "25056e98-d6a8-4ce2-be60-d99cf29d86a6",
+        "line": 109,
+        "utc": "2026-12-27T08:27:49Z",
+        "sha256": "9bd1ba71716f2341bdf85f3cefd6a6e0b519e7a833a04521c02dd20859bb1803"
+      }
+    ]
+  },
+  {
+    "commit": "40b28b286e1fc2a3fe0e76837aa5b0a6e34d09de",
+    "committed_utc": "2026-12-27T00:30:30-08:00",
+    "subject": "Wave 1B: recursive trees, HeadState, rev-parse, ignore, safe checkout, merge markers, and history correctness",
+    "records": [
+      {
+        "session_id": "2f7c56bb-4c94-4d18-9c9c-dbe788536ad8",
+        "line": 157,
+        "utc": "2026-12-27T08:30:30Z",
+        "sha256": "940db929f6a474bc43dc6fdf51ff8da04665ed9aac14e5a34f0181800082707e"
+      }
+    ]
+  },
+  {
+    "commit": "ce68d842586bcbe453d39171692169e05e9ea2bc",
+    "committed_utc": "2026-12-27T00:34:17-08:00",
+    "subject": "Address Astra 6.3 review findings (C1, H1-H5, M1-M4, L1)",
+    "records": [
+      {
+        "session_id": "0e1945ca-3e57-49a0-81b4-aabc2ff87306",
+        "line": 170,
+        "utc": "2026-12-27T08:34:16Z",
+        "sha256": "e5ac4e022342b032f530613c88418b348034b93145920771f479b4d3e7eddebd"
+      }
+    ]
+  },
+  {
+    "commit": "1f9ce95e785affcde4d3d2e21cf28062a17f761b",
+    "committed_utc": "2026-12-27T00:35:22-08:00",
+    "subject": "Wave 1A: resolve Astra 6.3 review findings (H1-H6, M1, M3-M7, L2)",
+    "records": [
+      {
+        "session_id": "25056e98-d6a8-4ce2-be60-d99cf29d86a6",
+        "line": 154,
+        "utc": "2026-12-27T08:35:22Z",
+        "sha256": "a227fe0828f443d150a5ebee8f8b13f3272e3acdfb71182b523f6a1b96e5339d"
+      }
+    ]
+  },
+  {
+    "commit": "2af60b6971456356200ccf5d45d7941690a41aba",
+    "committed_utc": "2026-12-27T00:40:59-08:00",
+    "subject": "Address Astra 6.3 review: safe transition_tree, 3-way stash, marker resolution, rebase guards, reflog/HEAD/gitlink/tx safety",
+    "records": [
+      {
+        "session_id": "2f7c56bb-4c94-4d18-9c9c-dbe788536ad8",
+        "line": 222,
+        "utc": "2026-12-27T08:40:59Z",
+        "sha256": "8d0805b38ff264390b3c03f58befb9c622bf045b0203aa21ff9cdd4897457abb"
+      }
+    ]
+  },
+  {
+    "commit": "c830486ca94a3d41df116e9b802863b04b27ce6a",
+    "committed_utc": "2026-12-27T00:43:39-08:00",
+    "subject": "Wave 1A: close Astra H-A, H-B, M-A, M-B, M-D, M-E, L-A, and L-B",
+    "records": [
+      {
+        "session_id": "25056e98-d6a8-4ce2-be60-d99cf29d86a6",
+        "line": 185,
+        "utc": "2026-12-27T08:43:39Z",
+        "sha256": "00dbfd4649b78ba3ce35e41c85e1744047394cfdc86a64e42d186e34a22d95ff"
+      }
+    ]
+  },
+  {
+    "commit": "0facb35de89a245127ebb76053e6087c71ffc7d6",
+    "committed_utc": "2026-12-27T00:45:56-08:00",
+    "subject": "Address Astra 6.3 re-review findings (C1-R, H1-H4, M1-M4, L1)",
+    "records": [
+      {
+        "session_id": "0e1945ca-3e57-49a0-81b4-aabc2ff87306",
+        "line": 243,
+        "utc": "2026-12-27T08:45:55Z",
+        "sha256": "c3fdb72bd7f084a71cd37bcac48a413977c1a642403b6be0e66bb9404d641478"
+      }
+    ]
+  },
+  {
+    "commit": "ed7771ff1d5e3ea98162f149270c6812bc2e4405",
+    "committed_utc": "2026-12-27T00:50:15-08:00",
+    "subject": "Wave 1A: unify AirgapValidator dispatcher guard and strict competing-history check",
+    "records": [
+      {
+        "session_id": "25056e98-d6a8-4ce2-be60-d99cf29d86a6",
+        "line": 203,
+        "utc": "2026-12-27T08:50:15Z",
+        "sha256": "635fa39899dcd152fc401b8f0553376c2e9cf43210f1d4114cbb43b296322067"
+      }
+    ]
+  },
+  {
+    "commit": "386faace44b34d04bc58e7995f67426a5c68758d",
+    "committed_utc": "2026-12-27T00:51:35-08:00",
+    "subject": "Fix Clap rebase --continue flag, displaced-backup verification, rebase conflict/FF recovery, read_verified parents, and long reflog names",
+    "records": [
+      {
+        "session_id": "2f7c56bb-4c94-4d18-9c9c-dbe788536ad8",
+        "line": 286,
+        "utc": "2026-12-27T08:51:35Z",
+        "sha256": "2b2aa7b90cc7afd1339b503fbd78c3b2fc610b1c67d149ab70d83bfc6b326b09"
+      }
+    ]
+  },
+  {
+    "commit": "d863a1b6cf9920aafe69f7997bc55fc2642fd883",
+    "committed_utc": "2026-12-27T00:54:54-08:00",
+    "subject": "Close Astra round-3 findings: confirm() logical check, strict malformed revision, explicit unchanged ack, cancelled_before_send, quorum retry validation, LICENSE/NOTICE in Dockerfile",
+    "records": [
+      {
+        "session_id": "0e1945ca-3e57-49a0-81b4-aabc2ff87306",
+        "line": 276,
+        "utc": "2026-12-27T08:54:54Z",
+        "sha256": "4817000400f5479084a3fc5d6caf53217fbf9515c80f9b04e5d7a8153acbe263"
+      }
+    ]
+  },
+  {
+    "commit": "83a2bb5a9ecaa791d5c53aed4a332da09aea0c74",
+    "committed_utc": "2026-12-27T00:57:47-08:00",
+    "subject": "Wave 1A: centralize AuditLog::open_configured and normalize default v2 pair",
+    "records": [
+      {
+        "session_id": "25056e98-d6a8-4ce2-be60-d99cf29d86a6",
+        "line": 224,
+        "utc": "2026-12-27T08:57:47Z",
+        "sha256": "81f426b132786626d7438a9509c73042b2f9e451f3ba8cd5272c43a846001c89"
+      }
+    ]
+  },
+  {
+    "commit": "411d9b5eb2527017dbbc601c0dc92e2de537ba2d",
+    "committed_utc": "2026-12-27T00:58:25-08:00",
+    "subject": "Harden rebase conflict/abort/FF, stash expected_before/prevalidation, missing index guards, non-clobbering rollback, and detached tx guards",
+    "records": [
+      {
+        "session_id": "2f7c56bb-4c94-4d18-9c9c-dbe788536ad8",
+        "line": 322,
+        "utc": "2026-12-27T08:58:23Z",
+        "sha256": "6da0c89b33cb9c699a1117f627f5dd1a93d39bfda72ebed75aa72c222e4ecce7"
+      }
+    ]
+  },
+  {
+    "commit": "2927e70f357d2725181d9e9891ff2921e63d487f",
+    "committed_utc": "2026-12-27T01:00:20-08:00",
+    "subject": "Close final Astra H1/H2/L2/L3 findings: ShutdownCancelled at all guards and strict UTF-8 revision read",
+    "records": [
+      {
+        "session_id": "0e1945ca-3e57-49a0-81b4-aabc2ff87306",
+        "line": 302,
+        "utc": "2026-12-27T09:00:18Z",
+        "sha256": "ddb6e8018fbf9a93539538a099204671c63d0ce443b33f99b0c5ca05d7ff741d"
+      }
+    ]
+  },
+  {
+    "commit": "cae002fbc157b9dbcd4b93bd5a57cf1e9375a6d9",
+    "committed_utc": "2026-12-27T01:04:05-08:00",
+    "subject": "Close final 4 Astra High findings: paused_tree conflict commit, inode-checked rollback, detached rebase tx guard, interactive ancestry check",
+    "records": [
+      {
+        "session_id": "2f7c56bb-4c94-4d18-9c9c-dbe788536ad8",
+        "line": 347,
+        "utc": "2026-12-27T09:04:04Z",
+        "sha256": "7ed5f39241886855f1a56cee9143b65159bfb176fcfaec625fd8ac7327035ef0"
+      }
+    ]
+  },
+  {
+    "commit": "c951ee9ac9ecbe7bb0d8dab94c512c33f1ed909b",
+    "committed_utc": "2026-12-27T01:04:40-08:00",
+    "subject": "Wave 1A: guard audit.v2.v2.log, normalize precedence, and atomically publish audit.key",
+    "records": [
+      {
+        "session_id": "25056e98-d6a8-4ce2-be60-d99cf29d86a6",
+        "line": 246,
+        "utc": "2026-12-27T09:04:39Z",
+        "sha256": "094feff0cff50531154191065be5028d0cfb2f50f01d134d63b7b4d2fd6e71df"
+      }
+    ]
+  },
+  {
+    "commit": "5400c08de8ce7260b80721bf7d33c93d91228a1e",
+    "committed_utc": "2026-12-27T01:07:04-08:00",
+    "subject": "Reject non-regular rebase conflict paths and quarantine-rename before identity check in remove_if_installed",
+    "records": [
+      {
+        "session_id": "2f7c56bb-4c94-4d18-9c9c-dbe788536ad8",
+        "line": 361,
+        "utc": "2026-12-27T09:07:03Z",
+        "sha256": "7ecad5807dbf0b8ae15a774e0a92d642c57e084c98f75f24363618a3a8da3141"
+      }
+    ]
+  },
+  {
+    "commit": "88458c1f1f5c1805ff84351db6b6854a95bfbd5e",
+    "committed_utc": "2026-12-27T01:09:05-08:00",
+    "subject": "Wave 1A: close final Astra M1, M2, and L1 polish items",
+    "records": [
+      {
+        "session_id": "25056e98-d6a8-4ce2-be60-d99cf29d86a6",
+        "line": 261,
+        "utc": "2026-12-27T09:09:05Z",
+        "sha256": "ac20009ac0c0010bf2036bcee3b59561d8e1632d7db26e2c71f8d228d6859916"
+      }
+    ]
+  },
+  {
+    "commit": "569188d0918aa14e19d2e2739a61ca946c6d3999",
+    "committed_utc": "2026-12-27T01:09:07-08:00",
+    "subject": "Return false on non-unix rollback and use atomic hard_link with keep fallback on unix in remove_if_installed",
+    "records": [
+      {
+        "session_id": "2f7c56bb-4c94-4d18-9c9c-dbe788536ad8",
+        "line": 373,
+        "utc": "2026-12-27T09:09:07Z",
+        "sha256": "b9cc08df1b43fd10de43e0c493a0cc2043f220741241c9ad730df2dac89d21f3"
+      }
+    ]
+  },
+  {
+    "commit": "8d6d560bfaa6d3949345b3a940a6906c9059eb4b",
+    "committed_utc": "2026-12-27T01:09:59-08:00",
+    "subject": "Merge branch 'subagent-Wave-1A-Policy---Audit-Builder-self-4999a7f3' into audit_unbuilt_features",
+    "records": [
+      {
+        "session_id": "0dec3d89-487b-40bb-9ee3-43183b8cf38f",
+        "line": 4,
+        "utc": "2026-12-27T09:12:30Z",
+        "sha256": "db21395eb9be873a23b45f7d480148eac7a675a3228e681fbff693a285d86e24"
+      }
+    ]
+  },
+  {
+    "commit": "8229ae2ac36bc70ab505eabdd65ef2d8197755cc",
+    "committed_utc": "2026-12-27T01:09:59-08:00",
+    "subject": "Merge branch 'subagent-Wave-1B-Core-VCS-Correctness-Builder-self-eeddadf3' into audit_unbuilt_features",
+    "records": [
+      {
+        "session_id": "0dec3d89-487b-40bb-9ee3-43183b8cf38f",
+        "line": 1,
+        "utc": "2026-12-27T09:12:25Z",
+        "sha256": "9a24c69e275df8d57d33b62f0da18b65623205a1be08a848d008fc5191db998c"
+      }
+    ]
+  },
+  {
+    "commit": "cf5fb9af51ecfbbbce7acd9628fd00f21028aac4",
+    "committed_utc": "2026-12-27T01:20:38-08:00",
+    "subject": "Wave 2D: hardened LITX stat cache, explicit maintenance GC, linear Myers diff, and watch glob/sub-second detection",
+    "records": [
+      {
+        "session_id": "67961b3e-4033-482a-9d32-5d1b4631d722",
+        "line": 130,
+        "utc": "2026-12-27T09:26:06Z",
+        "sha256": "aa8a6540dd7714a0bfc8b9ad26250a450d167b6c169abb71fd8db56506427282"
+      }
+    ]
+  },
+  {
+    "commit": "d46f1160a23a06b0ecf4570299fcbb9e617b1de8",
+    "committed_utc": "2026-12-27T01:25:02-08:00",
+    "subject": "Wave 2C: persistent signing identity, trust store, v2 canonical signing, and full encryption lifecycle",
+    "records": [
+      {
+        "session_id": "062c3646-ce27-4f9b-9467-1685d51157a7",
+        "line": 167,
+        "utc": "2026-12-27T09:25:01Z",
+        "sha256": "c2ef8b4334887c267ae2c9191151ff44c896bea5b608c7ec4deb59e673490e4c"
+      }
+    ]
+  },
+  {
+    "commit": "b000d32f379d7182cd3674098e799d1d514a246e",
+    "committed_utc": "2026-12-27T01:25:24-08:00",
+    "subject": "Wave 2A: versioned MCP 2025-03-26 Streamable HTTP, bounded pools, SSE isolation, and multi-repo RepoContext routing",
+    "records": [
+      {
+        "session_id": "0dec3d89-487b-40bb-9ee3-43183b8cf38f",
+        "line": 130,
+        "utc": "2026-12-27T09:25:24Z",
+        "sha256": "2b4400520eebf00bfc193e512aa76cd0bd81de2f67403db55d8993d33f8b2acc"
+      }
+    ]
+  },
+  {
+    "commit": "c10968a0157e4b289fc1abdeb67f3045dcfeebee",
+    "committed_utc": "2026-12-27T01:25:42-08:00",
+    "subject": "Wave 2B: Transport v2, hardened daemon/SSH, airgap bundles, and incremental Git interop",
+    "records": [
+      {
+        "session_id": "4780ace9-75bc-4f77-9782-31cd0880c9f7",
+        "line": 163,
+        "utc": "2026-12-27T09:25:42Z",
+        "sha256": "c128278685856a835be58469b9707100baec3820500e568991cc7eaecaf53256"
+      }
+    ]
+  },
+  {
+    "commit": "cd7394419f19ab197dadbbf405c12f368e400398",
+    "committed_utc": "2026-12-27T01:31:52-08:00",
+    "subject": "Wave 2D: fix Astra 6.3 findings (C1, C2, H1-H3, H5-H8, M1-M2, M4-M8, L1-L4)",
+    "records": [
+      {
+        "session_id": "67961b3e-4033-482a-9d32-5d1b4631d722",
+        "line": 187,
+        "utc": "2026-12-27T09:35:34Z",
+        "sha256": "19d30500ff8b8ae35bf155c060cd1b14d3761edb1fb81f5494da4f50fbd94cac"
+      }
+    ]
+  },
+  {
+    "commit": "7d5d2ed69fecc708dd52986a89932e18957aa302",
+    "committed_utc": "2026-12-27T01:32:43-08:00",
+    "subject": "Wave 2C rework: fix Astra H1-H7, M1-M4, L1-L2 findings",
+    "records": [
+      {
+        "session_id": "062c3646-ce27-4f9b-9467-1685d51157a7",
+        "line": 214,
+        "utc": "2026-12-27T09:32:42Z",
+        "sha256": "9a3aacfa4b5cb877f958bf9a05cf6dbd21d4ca7c8a3d6e9a9668595f4042534c"
+      }
+    ]
+  },
+  {
+    "commit": "6a47afb3cc9b197ce754986be47656dcf39d0ae4",
+    "committed_utc": "2026-12-27T01:33:15-08:00",
+    "subject": "Wave 2B: fix Astra C1, H1-H8, M1-M9, and L1-L2 review findings",
+    "records": [
+      {
+        "session_id": "4780ace9-75bc-4f77-9782-31cd0880c9f7",
+        "line": 209,
+        "utc": "2026-12-27T09:33:15Z",
+        "sha256": "7d267d0b64d614a25bf70e7fb1c58c22a0aace1c4976eb08fa6bad71169caa0b"
+      }
+    ]
+  },
+  {
+    "commit": "2c160d534069732b0c721fb948136b3050af3b21",
+    "committed_utc": "2026-12-27T01:33:19-08:00",
+    "subject": "Wave 2A: resolve Astra 6.3 findings (C1, H1-H6, M1/M2/M4/M5/M6, L1)",
+    "records": [
+      {
+        "session_id": "0dec3d89-487b-40bb-9ee3-43183b8cf38f",
+        "line": 189,
+        "utc": "2026-12-27T09:33:19Z",
+        "sha256": "ab32594a180cec6bc7f4dc466f3a722ee2b0c095823ad813240b85d66e8db347"
+      }
+    ]
+  },
+  {
+    "commit": "ff4c32f1cfc03778f5e8d5d309744eb265830ee3",
+    "committed_utc": "2026-12-27T01:38:20-08:00",
+    "subject": "Wave 2D: resolve final Astra 6.3 C1, H1-H3, and Medium findings",
+    "records": [
+      {
+        "session_id": "67961b3e-4033-482a-9d32-5d1b4631d722",
+        "line": 229,
+        "utc": "2026-12-27T09:41:31Z",
+        "sha256": "fa19bfb2140c7fd9618ad3c70b9171c649f9a7bf1e7eb324c8b51b6d16356d40"
+      }
+    ]
+  },
+  {
+    "commit": "47ca8fb8acd9b05428fd7fbfdd3c8c0626c35043",
+    "committed_utc": "2026-12-27T01:40:37-08:00",
+    "subject": "Wave 2A: close Astra re-review findings (H-R1..H-R4, M-R1/M-R2/M-R4/M-R5/M-R6, L-R1)",
+    "records": [
+      {
+        "session_id": "0dec3d89-487b-40bb-9ee3-43183b8cf38f",
+        "line": 223,
+        "utc": "2026-12-27T09:40:36Z",
+        "sha256": "acf7aa67a0b180b4d4c67bf31b5de3d9b25e88c0828f12be78326a229ff3059e"
+      }
+    ]
+  },
+  {
+    "commit": "7082ed64a3f51b8b76ffd61a841fb56594f58a11",
+    "committed_utc": "2026-12-27T01:40:52-08:00",
+    "subject": "Wave 2C round 2: fix Astra H8-H15 and M7-M11 findings",
+    "records": [
+      {
+        "session_id": "062c3646-ce27-4f9b-9467-1685d51157a7",
+        "line": 255,
+        "utc": "2026-12-27T09:40:52Z",
+        "sha256": "ef21181202608cbe85a65192afb6a021bb43ec9d149c5f6b98025897d9b66de0"
+      }
+    ]
+  },
+  {
+    "commit": "1cc74cbf8a2cb10c1e392ace1d11d602356d27be",
+    "committed_utc": "2026-12-27T01:40:56-08:00",
+    "subject": "Wave 2B: close Astra round-2 HIGH-01 through HIGH-07 and MED-01/02/05/07",
+    "records": [
+      {
+        "session_id": "4780ace9-75bc-4f77-9782-31cd0880c9f7",
+        "line": 250,
+        "utc": "2026-12-27T09:40:55Z",
+        "sha256": "b3aa86dd73241366eeaea0308e926c11265cacc9b9f45779b53d791808c4fcbd"
+      }
+    ]
+  },
+  {
+    "commit": "6c377b7d7fea67c247ba08545f9e9a1854ba42a9",
+    "committed_utc": "2026-12-27T01:43:21-08:00",
+    "subject": "Wave 2D: fix remaining Astra 6.3 ref-typing, checkpoint-160000, watch hyphen-range, and dry-run items",
+    "records": [
+      {
+        "session_id": "67961b3e-4033-482a-9d32-5d1b4631d722",
+        "line": 244,
+        "utc": "2026-12-27T09:45:35Z",
+        "sha256": "0fb67c42452ef3c2fb15f342df54227507d9d0e31eac22750ed14d99d72dd2a9"
+      }
+    ]
+  },
+  {
+    "commit": "415ce337a05f1783a9949b9c92f319168a7573f7",
+    "committed_utc": "2026-12-27T01:45:06-08:00",
+    "subject": "Wave 2A: pin RepoEntry identity, fail-closed remotes, strict null/query selectors, bounded pool shutdown, REST multi-root redaction",
+    "records": [
+      {
+        "session_id": "0dec3d89-487b-40bb-9ee3-43183b8cf38f",
+        "line": 258,
+        "utc": "2026-12-27T09:45:05Z",
+        "sha256": "fcff479aa280c532aee384c750b6d828adb06523e48ac8754ba9cb8afa1c7798"
+      }
+    ]
+  },
+  {
+    "commit": "f1fd89e2c8572c337e3812104801b97c3b8355fb",
+    "committed_utc": "2026-12-27T01:47:37-08:00",
+    "subject": "Wave 2C round 3: fix Astra H16, H17, M12-M15, L3-L4 findings",
+    "records": [
+      {
+        "session_id": "062c3646-ce27-4f9b-9467-1685d51157a7",
+        "line": 297,
+        "utc": "2026-12-27T09:47:36Z",
+        "sha256": "e555e9e41fb34afaff15fabd0c19d81bad6612692d02050394d00726ca1297aa"
+      }
+    ]
+  },
+  {
+    "commit": "d4156a108a716b6ae1239d6e534b0799fdf83747",
+    "committed_utc": "2026-12-27T01:47:37-08:00",
+    "subject": "Wave 2D: resolve symref chains/cycles and merge saved-index external gitlinks with tests",
+    "records": [
+      {
+        "session_id": "67961b3e-4033-482a-9d32-5d1b4631d722",
+        "line": 257,
+        "utc": "2026-12-27T09:48:27Z",
+        "sha256": "930a0a8d0a3b5b9abb59a6528d7345b1f730b07440339eeadd72630e92251efe"
+      }
+    ]
+  },
+  {
+    "commit": "9b3bee163a73d1aa81ef19df4808cf019396fd12",
+    "committed_utc": "2026-12-27T01:52:44-08:00",
+    "subject": "Wave 2C round 4: Windows publish_lit_dir, 0700 init stage, .lit/packs symlink & staging guards, tag target check",
+    "records": [
+      {
+        "session_id": "062c3646-ce27-4f9b-9467-1685d51157a7",
+        "line": 314,
+        "utc": "2026-12-27T09:52:43Z",
+        "sha256": "f8fbe5bcb825fe341e4344e61d07499cab71954dd160b26883a0760843ce9b68"
+      }
+    ]
+  },
+  {
+    "commit": "acead6e95d070d01f7211603be2b4d79e3e470bf",
+    "committed_utc": "2026-12-27T01:55:27-08:00",
+    "subject": "Wave 2C round 5: run validate_packs_dir during rotation recovery finish()",
+    "records": [
+      {
+        "session_id": "062c3646-ce27-4f9b-9467-1685d51157a7",
+        "line": 327,
+        "utc": "2026-12-27T09:55:27Z",
+        "sha256": "da9f4c867fa3160efd042f17c9ca1930cbccd008998a9eaff0742a4a5c77168c"
+      }
+    ]
+  },
+  {
+    "commit": "5186d64addaf3f37c0eb65881e920e9c831360c0",
+    "committed_utc": "2026-12-27T01:55:52-08:00",
+    "subject": "Merge branch 'subagent-Wave-2B-Transport-v2---Git-Interop-Builder-self-2874727a' into audit_unbuilt_features",
+    "records": [
+      {
+        "session_id": "6f5bac6c-a990-4a46-a148-c87feb01e103",
+        "line": 4,
+        "utc": "2026-12-27T10:02:36Z",
+        "sha256": "81589852d2fe5d4035729369b75c60c9377c6c810a67cfe7631973e724b4708b"
+      }
+    ]
+  },
+  {
+    "commit": "ee31ff9db34eeb97e7c241f7e6b0d86bb76e6bd2",
+    "committed_utc": "2026-12-27T01:56:13-08:00",
+    "subject": "Merge branch 'subagent-Wave-2A-Agent---MCP-Control-Plane-Builder-self-8b170e0f' into audit_unbuilt_features",
+    "records": [
+      {
+        "session_id": "6f5bac6c-a990-4a46-a148-c87feb01e103",
+        "line": 4,
+        "utc": "2026-12-27T10:02:36Z",
+        "sha256": "81589852d2fe5d4035729369b75c60c9377c6c810a67cfe7631973e724b4708b"
+      }
+    ]
+  },
+  {
+    "commit": "96e386a1e2b3fa97f1d2a5735687136ed497ab1a",
+    "committed_utc": "2026-12-27T01:56:13-08:00",
+    "subject": "Merge branch 'subagent-Wave-2C-Crypto-Identity---Encryption-Builder-self-2ace3a1a' into audit_unbuilt_features",
+    "records": [
+      {
+        "session_id": "6f5bac6c-a990-4a46-a148-c87feb01e103",
+        "line": 4,
+        "utc": "2026-12-27T10:02:36Z",
+        "sha256": "81589852d2fe5d4035729369b75c60c9377c6c810a67cfe7631973e724b4708b"
+      }
+    ]
+  },
+  {
+    "commit": "5814acb9d655fb1c31178fa8a0934f05362ced43",
+    "committed_utc": "2026-12-27T02:02:07-08:00",
+    "subject": "Wave 2 integration: align FIFO add lock test, daemon --token test, and explicit ephemeral tag signing test",
+    "records": [
+      {
+        "session_id": "6f5bac6c-a990-4a46-a148-c87feb01e103",
+        "line": 1,
+        "utc": "2026-12-27T10:02:32Z",
+        "sha256": "8a9c1f56d2c06d4b0a960fe1f54169874830db30cc6411b92c6e099ab6d43d09"
+      }
+    ]
+  },
+  {
+    "commit": "d216f965030bf829a2e75544c676670708d9fe0f",
+    "committed_utc": "2026-12-27T02:06:28-08:00",
+    "subject": "Add verified release install mode, single-source versioning, and CI lanes",
+    "records": [
+      {
+        "session_id": "55c751b7-9a72-4b40-90bd-3a493950641d",
+        "line": 87,
+        "utc": "2026-12-27T10:06:28Z",
+        "sha256": "c9bd49495f71bbdfd00150442251a8c81e94d1fddc5820a801fdd898d6514cd4"
+      }
+    ]
+  },
+  {
+    "commit": "e69d79f5bcaab02dea7fae5288018a8d6924b34c",
+    "committed_utc": "2026-12-27T02:09:30-08:00",
+    "subject": "Wave 3B: sandbox resource caps, diff/apply, Landlock fallback, Windows parity, and index.cache migration hygiene",
+    "records": [
+      {
+        "session_id": "63d7398a-ed83-4fcf-a688-db06b3c5522b",
+        "line": 76,
+        "utc": "2026-12-27T10:09:30Z",
+        "sha256": "2dddbf607c643e0e9f4008cca14e741984ecb350a73d9746ad40f709c44c7427"
+      }
+    ]
+  },
+  {
+    "commit": "645a449e6a9005561d629b08c3f8a9c236eaec36",
+    "committed_utc": "2026-12-27T02:11:54-08:00",
+    "subject": "Harden release installer verification and workflow pins after Astra review",
+    "records": [
+      {
+        "session_id": "55c751b7-9a72-4b40-90bd-3a493950641d",
+        "line": 123,
+        "utc": "2026-12-27T10:11:54Z",
+        "sha256": "862d1a2e3171b3d34c3a6118ba777194e7b1860bee341e0cc20a1645b9ad5af1"
+      }
+    ]
+  },
+  {
+    "commit": "4f5199f3738c8cc4b60a7c69b3b4f3eae7274a50",
+    "committed_utc": "2026-12-27T02:11:59-08:00",
+    "subject": "Wave 3A: ForgeAdapter, LocalSandboxForgeAdapter, v4 artifact proposals, decoupled pi_pilot, and lit workspace/swarm broker CLI",
+    "records": [
+      {
+        "session_id": "6f5bac6c-a990-4a46-a148-c87feb01e103",
+        "line": 140,
+        "utc": "2026-12-27T10:11:58Z",
+        "sha256": "c2ad4581a04bf951caa4e00f1ec155f7494cf175b97969fa8a81eead3c696f8c"
+      }
+    ]
+  },
+  {
+    "commit": "7b2b19c9c63d765038cf086edd01d3cd9f50574e",
+    "committed_utc": "2026-12-27T02:17:11-08:00",
+    "subject": "Wave 3B: address Astra 6.3 C1-C3, H1-H7, M1-M5, and L1-L2 findings",
+    "records": [
+      {
+        "session_id": "63d7398a-ed83-4fcf-a688-db06b3c5522b",
+        "line": 112,
+        "utc": "2026-12-27T10:17:10Z",
+        "sha256": "102bcc25b24fb568efa906d78de5d913527eebf195b880e88fadb893ca3afa62"
+      }
+    ]
+  },
+  {
+    "commit": "d067907373ac6d536f3a0c08e9650006d98bbad4",
+    "committed_utc": "2026-12-27T02:17:21-08:00",
+    "subject": "Validate install root, harden metadata/URL/NUL checks, and stage atomically",
+    "records": [
+      {
+        "session_id": "55c751b7-9a72-4b40-90bd-3a493950641d",
+        "line": 151,
+        "utc": "2026-12-27T10:17:21Z",
+        "sha256": "f9ca56add330afb093113b37b950e8621ad233886cd9dc399f43ef68fbaa1308"
+      }
+    ]
+  },
+  {
+    "commit": "696d78e67c6c6faa5c8c04785b2deb1a8aab445f",
+    "committed_utc": "2026-12-27T02:21:08-08:00",
+    "subject": "Validate full install root path chain, bind PS params, and split CI steps",
+    "records": [
+      {
+        "session_id": "55c751b7-9a72-4b40-90bd-3a493950641d",
+        "line": 173,
+        "utc": "2026-12-27T10:21:08Z",
+        "sha256": "a0798e838cc73e9c5112b13ec49c09abfe3f5bd957bab39e18206500a10dea2c"
+      }
+    ]
+  },
+  {
+    "commit": "4e0091f47126b2a9263189d6e51dc861b74c78ff",
+    "committed_utc": "2026-12-27T02:21:10-08:00",
+    "subject": "Wave 3A round 2: fix all Astra 6.3 Critical/High findings (C1, H1-H8, M2-M5, M7, L1)",
+    "records": [
+      {
+        "session_id": "6f5bac6c-a990-4a46-a148-c87feb01e103",
+        "line": 216,
+        "utc": "2026-12-27T10:21:10Z",
+        "sha256": "36b1ded41203c6b764ce1c7fee1c1729020ef2651b525b4e843735e824496b4f"
+      }
+    ]
+  },
+  {
+    "commit": "69c121d8f2d112ff15b688a55d34689d4a218895",
+    "committed_utc": "2026-12-27T02:23:39-08:00",
+    "subject": "Eliminate globbing in path validation and tighten PowerShell root/param checks",
+    "records": [
+      {
+        "session_id": "55c751b7-9a72-4b40-90bd-3a493950641d",
+        "line": 190,
+        "utc": "2026-12-27T10:23:39Z",
+        "sha256": "713b2ebb2fd50804733fcdda176185f8a84e7b0621e10f924be7f7706e570b43"
+      }
+    ]
+  },
+  {
+    "commit": "8600905de08633f78120199beb754a2d5d899da6",
+    "committed_utc": "2026-12-27T02:24:45-08:00",
+    "subject": "Wave 3B: address Astra round 2 C-R1, H-R1..H-R6, M-R1..M-R2/M-R4, and L-R2",
+    "records": [
+      {
+        "session_id": "63d7398a-ed83-4fcf-a688-db06b3c5522b",
+        "line": 154,
+        "utc": "2026-12-27T10:24:44Z",
+        "sha256": "3378e9a1265f9229e5ddbaa94d609f86b6ac47c56f987b5294484e59136b5d9e"
+      }
+    ]
+  },
+  {
+    "commit": "3097d71b0d39239633086f6f50b8e5001fcb90d5",
+    "committed_utc": "2026-12-27T02:25:14-08:00",
+    "subject": "Place globdir fixture in cwd so glob-root symlink test catches expansion",
+    "records": [
+      {
+        "session_id": "55c751b7-9a72-4b40-90bd-3a493950641d",
+        "line": 199,
+        "utc": "2026-12-27T10:25:08Z",
+        "sha256": "a01792ca1f0fda6a343330dd05f058b929da1bdc7b11dd571135f59861619213"
+      }
+    ]
+  },
+  {
+    "commit": "68ad32c3d2356ff730e16d5a3e61dfd4eb077104",
+    "committed_utc": "2026-12-27T02:30:43-08:00",
+    "subject": "Wave 3A round 3: resolve remaining Astra 6.3 findings (C1, H2, H4-H7, H9, M2-M4, M6, L1, L3)",
+    "records": [
+      {
+        "session_id": "6f5bac6c-a990-4a46-a148-c87feb01e103",
+        "line": 282,
+        "utc": "2026-12-27T10:30:43Z",
+        "sha256": "249863cbab6649efd5d4c922edfb8840df97fd0d2011cf6908ed4b13a4b4cbc9"
+      }
+    ]
+  },
+  {
+    "commit": "cbe26b6b8829665e66c3bada8530bb2f5efea6ed",
+    "committed_utc": "2026-12-27T02:31:28-08:00",
+    "subject": "Wave 3B: address Astra round 3 C-R1, H-R1..H-R5, init race, and lazy legacy intent",
+    "records": [
+      {
+        "session_id": "63d7398a-ed83-4fcf-a688-db06b3c5522b",
+        "line": 195,
+        "utc": "2026-12-27T10:31:27Z",
+        "sha256": "b9e1f4ac57b2512d50c4cdb3adaa9e940233976988a9ed998e7dd46092352a90"
+      }
+    ]
+  },
+  {
+    "commit": "7cb62b01f7c12a8e5fa29e34894d4afe0929d53a",
+    "committed_utc": "2026-12-27T02:39:36-08:00",
+    "subject": "Wave 3A round 4: resolve HIGH-01..03, HIGH-05..08, HIGH-10, M1, L2, L3 from Astra 6.3 review",
+    "records": [
+      {
+        "session_id": "6f5bac6c-a990-4a46-a148-c87feb01e103",
+        "line": 333,
+        "utc": "2026-12-27T10:39:36Z",
+        "sha256": "0e2a25451d8ea4ea11788bf815f17a408582b2daee36d91ce5ad77d69803db7a"
+      }
+    ]
+  },
+  {
+    "commit": "5a07c26ad276cf9ac14d5ccaf339f051ad6d5805",
+    "committed_utc": "2026-12-27T02:39:59-08:00",
+    "subject": "Merge branch 'subagent-Wave-3B-Cross-Platform-Isolation-Builder-self-56103877' into audit_unbuilt_features",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 556,
+        "utc": "2026-12-27T10:50:57Z",
+        "sha256": "3addb325e7484c3520d70f02fe79a53e1558eccfa6434e0c2ec331cab678bad0"
+      }
+    ]
+  },
+  {
+    "commit": "13b1e2282045944103a36b663b75cf8cf9b12eec",
+    "committed_utc": "2026-12-27T02:39:59-08:00",
+    "subject": "Merge branch 'subagent-Wave-3A-ForgeAdapter---Broker-CLI-Builder-self-237737c3' into audit_unbuilt_features",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 556,
+        "utc": "2026-12-27T10:50:57Z",
+        "sha256": "3addb325e7484c3520d70f02fe79a53e1558eccfa6434e0c2ec331cab678bad0"
+      }
+    ]
+  },
+  {
+    "commit": "4a5c7192febefef86bff14bdae988204711c54f7",
+    "committed_utc": "2026-12-27T02:44:56-08:00",
+    "subject": "CI: add forge_adapter_regression.py to queue-coordinator job",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 471,
+        "utc": "2026-12-27T10:44:55Z",
+        "sha256": "42f679401d58209e0ea88905991ed86c03cfe5a3b85e03648b5f1c1246b60854"
+      }
+    ]
+  },
+  {
+    "commit": "33462ecb1b84b9314f1e5984d8bc294d15734dca",
+    "committed_utc": "2026-12-27T02:58:28-08:00",
+    "subject": "Fix final Astra cross-wave findings (C1, H1-H7) and add regressions",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 685,
+        "utc": "2026-12-27T10:58:28Z",
+        "sha256": "611d72c383c51b27edda6935cfdc56a2d90fe7d3aab1c4b5433a9f40519d4670"
+      }
+    ]
+  },
+  {
+    "commit": "b45dc565a51e740928674c4eb1b70f59365edb68",
+    "committed_utc": "2026-12-27T03:07:23-08:00",
+    "subject": "Close remaining Astra round-2 findings (C1, H2-H7, LFS staging & batch)",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 777,
+        "utc": "2026-12-27T11:07:23Z",
+        "sha256": "29c2648cc9b333b45a58fb43b3afca72fcdfa99c9375a995ca1c4b2326408507"
+      }
+    ]
+  },
+  {
+    "commit": "f2763f836fe5fdad0f9b0821a4568404dad9844a",
+    "committed_utc": "2026-12-27T03:13:56-08:00",
+    "subject": "Serialize broker artifact pruning and bound encrypted LFS stage frames",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 824,
+        "utc": "2026-12-27T11:13:56Z",
+        "sha256": "ad1fca5d600f71aebc45be108024fce7cc0fe5f9fbd50364d77831c2e29f0a21"
+      }
+    ]
+  },
+  {
+    "commit": "58f2dcc728094695435b588283e208221d8fbe9d",
+    "committed_utc": "2026-12-27T08:22:18-08:00",
+    "subject": "Merge remote-tracking branch 'origin/main' into audit_unbuilt_features",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 856,
+        "utc": "2026-12-27T16:22:21Z",
+        "sha256": "2c2c038557c4def86b2dcd548d0d2bad74867543c4506da32148576aa3d0950b"
+      }
+    ]
+  },
+  {
+    "commit": "9f42503c3d6a2088878a0bbc35c657a77875997c",
+    "committed_utc": "2026-12-27T08:41:50-08:00",
+    "subject": "Fix Windows clippy lints in PR #2 CI",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 907,
+        "utc": "2026-12-27T16:41:50Z",
+        "sha256": "dc8d0cf55e02f993c0007a43368fc1921369f6724ec61d8d01297f29db4a1e8c"
+      }
+    ]
+  },
+  {
+    "commit": "fb072b31a994b7185be47184e45378eac9e7aaff",
+    "committed_utc": "2026-12-27T08:57:33-08:00",
+    "subject": "Remove unused mut on startup in windows sandbox",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 924,
+        "utc": "2026-12-27T16:57:33Z",
+        "sha256": "e50f640c8c1b2d31db9526231ab6a55719e9839473d65cd67b7df983349ef530"
+      }
+    ]
+  },
+  {
+    "commit": "6bc2b1936d06eb73fb119007a2646514535a1b5d",
+    "committed_utc": "2026-12-27T09:13:55-08:00",
+    "subject": "Fail closed when audit log ancestor is not a directory on Windows",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 947,
+        "utc": "2026-12-27T17:13:55Z",
+        "sha256": "5f0976f74622bf688a80dd8503cc51eacfe02838c5a2c66ecfb3cffdff3b02db"
+      }
+    ]
+  },
+  {
+    "commit": "75d8b58b78228b00d3716c86e37b44c8bce97271",
+    "committed_utc": "2026-12-27T09:32:46-08:00",
+    "subject": "Handle Windows delete-pending loose objects and drive-letter file URLs",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 995,
+        "utc": "2026-12-27T17:32:46Z",
+        "sha256": "ff4db633eab44e7055e962edbeef323df39747182ef9c53a627e8247239d4cb8"
+      }
+    ]
+  },
+  {
+    "commit": "3c911a1de4471b0a467cfcd44f90b9decce8deee",
+    "committed_utc": "2026-12-27T09:50:37-08:00",
+    "subject": "Use Windows extended-length paths for 192-char object, LFS, and rotation I/O",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 1034,
+        "utc": "2026-12-27T17:50:37Z",
+        "sha256": "4b3ce9d58bedc1b448b7f0440edc9b3d1b373ab60514ad2a35d98aadcbabca7d"
+      }
+    ]
+  },
+  {
+    "commit": "e78735952d4bf7b5bbef5de19b4737898169fd93",
+    "committed_utc": "2026-12-27T10:11:26-08:00",
+    "subject": "Read chunked 413 response concurrently to prevent Windows TCP RST drop",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 1048,
+        "utc": "2026-12-27T18:11:23Z",
+        "sha256": "ec147b5f3bdbbd92411b9f3d4386d094ef599e05d2dc1f0d084a96c10a41cfb9"
+      }
+    ]
+  },
+  {
+    "commit": "501e2f88bdeeb13239da6cdd0e202ce011a6b4f6",
+    "committed_utc": "2026-12-27T10:33:27-08:00",
+    "subject": "Retry transient Windows AccessDenied when persisting refs concurrently",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 1079,
+        "utc": "2026-12-27T18:33:26Z",
+        "sha256": "d977f6e36fe60c79c2330ec1b997b3e52caa7de0275997516bdfb4cd451e6495"
+      }
+    ]
+  },
+  {
+    "commit": "7dc9f2a77b0cb96ee9a4cedd04f1aa3e795bbf92",
+    "committed_utc": "2026-12-27T10:52:37-08:00",
+    "subject": "Honor HOME/USERPROFILE override in tilde expansion for audit and network paths",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 1160,
+        "utc": "2026-12-27T18:52:37Z",
+        "sha256": "cab2375c8951fff883fbea161b3b5237c4e6c61dc7614bbd2e22e2a97c91efa8"
+      }
+    ]
+  },
+  {
+    "commit": "983aad3a4612513cf96f844edfcf14f4f68f2c86",
+    "committed_utc": "2026-12-27T11:27:17-08:00",
+    "subject": "Merge pull request #2 from mgkwill/audit_unbuilt_features",
+    "records": [
+      {
+        "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+        "line": 1186,
+        "utc": "2026-12-27T19:42:18Z",
+        "sha256": "eb5c59db4e44c4b6d0b3fc1bc913b57421b0094f43dc0d1bc1c270a443ccb1bc"
+      }
+    ]
+  }
+]

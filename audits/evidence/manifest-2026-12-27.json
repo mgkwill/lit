@@ -1,0 +1,643 @@
+{
+  "schema_version": 1,
+  "mit_baseline": "98c59bb2dbebcf7f575993a4ad89e1300a578c83",
+  "prior_archive_manifest": "manifest.json",
+  "prior_archive_projected_boundary": "db4b9530952e0b2a1ee8a1090dfb5e2463d5b717",
+  "external_uncovered_commits": [
+    {
+      "commit": "298930a1e82ac2a362a382ea5119ecbc14033fb1",
+      "committed_utc": "2026-11-21T20:27:01-08:00",
+      "subject": "Audit OpenLit 0.1.0 provenance and preserve complete development history",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    },
+    {
+      "commit": "f3f017beec4ef0f85e1c843429291e47821e5d00",
+      "committed_utc": "2026-11-21T23:00:24-08:00",
+      "subject": "Sanitize infrastructure history and preserve original evidence identities",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    },
+    {
+      "commit": "34844ece7df241ac128b0fa34a6916bff811d421",
+      "committed_utc": "2026-11-21T23:05:27-08:00",
+      "subject": "Record fresh-clone verification of sanitized history",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    },
+    {
+      "commit": "53cfbe512257b894778255258ee19e5839de507b",
+      "committed_utc": "2026-11-22T08:36:55-08:00",
+      "subject": "Prepare OpenLit 0.1.1 with verified archive attribution",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    },
+    {
+      "commit": "777acec2002a69b2429c91a58f9f8371f12724bd",
+      "committed_utc": "2026-11-22T08:39:00-08:00",
+      "subject": "Align active guides with the OpenLit 0.1.1 candidate",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    },
+    {
+      "commit": "d37505aa96588533140f61ceb461aeb0dcf96eea",
+      "committed_utc": "2026-11-22T08:54:40-08:00",
+      "subject": "Record verified OpenLit 0.1.1 signed candidate",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    },
+    {
+      "commit": "54aecb8a6ea107e20f954dbe6c30a1fdd2bc6071",
+      "committed_utc": "2026-11-22T09:24:38-08:00",
+      "subject": "Document OpenLit 0.1.1 publication and verified public downloads",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    },
+    {
+      "commit": "41c8f10eb16959a7ace7ccebc96fd63703f83873",
+      "committed_utc": "2026-12-12T17:21:42-08:00",
+      "subject": "Test clean merges that break an application and block unchecked publication",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    },
+    {
+      "commit": "9c91bb23c4f46fad7693ea1fb8b119015fdff0ec",
+      "committed_utc": "2026-12-12T17:28:19-08:00",
+      "subject": "Require full CI on the merge-group SHA before approving the candidate",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    },
+    {
+      "commit": "748922bd723e1447cae1403c7bd113450eb8940e",
+      "committed_utc": "2026-12-12T19:28:07-08:00",
+      "subject": "Merge pull request #1 from mgkwill/codex/merge-interaction-tests",
+      "reason": "Authored in external Codex session outside this Antigravity transcript custody."
+    }
+  ],
+  "commit_range_base": "748922bd723e1447cae1403c7bd113450eb8940e",
+  "source_boundary": "983aad3a4612513cf96f844edfcf14f4f68f2c86",
+  "commit_record_index": "commit-records-2026-12-27.json",
+  "export_format": "Minimized Antigravity JSONL record exports, gzip mtime=0; bodies, thinking text, and tool arguments/outputs withheld. Not verbatim transcripts.",
+  "originals_custody": "Unaltered local transcript_full.jsonl files remain outside Git under operator custody; no absolute local paths are recorded in this manifest.",
+  "redaction_policy": {
+    "body-withheld": "Every message body, thinking block, tool argument/result, screenshot, and local path is withheld. Only fixed allowlisted structural fields and SHA-256 hashes remain.",
+    "policy_mentions": "Boolean category detection, not quotation or proof of compliance."
+  },
+  "original_records": 4558,
+  "sessions": [
+    {
+      "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+      "classification": "implementation",
+      "original_name": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        1186
+      ],
+      "original_records": 1186,
+      "original_bytes": 3755238,
+      "original_sha256": "56c63fbfe1b1624317c1c4ddebf4ed7bde036af2d6058cf61efd1fb76e152146",
+      "first_utc": "2026-12-27T06:17:27Z",
+      "last_utc": "2026-12-27T19:42:18Z",
+      "export_file": "implementation/antigravity-2026-12-27/8f16996c-dcfb-4412-b0b7-786a43e4d5e3.jsonl.gz",
+      "export_bytes": 73511,
+      "export_sha256": "7dbaa697b36e1c9bb5e38c9dd23c096db368bf4865c04e00c57c3be4c6843791",
+      "uncompressed_sha256": "f5092c343b9bee0424235aa834774a2d05957e18a44ee88d1b290600254899e8",
+      "record_types": {
+        "USER_INPUT": 5,
+        "PLANNER_RESPONSE": 374,
+        "GENERIC": 699,
+        "SYSTEM_MESSAGE": 106,
+        "CHECKPOINT": 2
+      },
+      "redactions": {
+        "body-withheld": 1186
+      },
+      "role_label": "Coordinator",
+      "commits_observed": [
+        "5a07c26ad276cf9ac14d5ccaf339f051ad6d5805",
+        "13b1e2282045944103a36b663b75cf8cf9b12eec",
+        "4a5c7192febefef86bff14bdae988204711c54f7",
+        "33462ecb1b84b9314f1e5984d8bc294d15734dca",
+        "b45dc565a51e740928674c4eb1b70f59365edb68",
+        "f2763f836fe5fdad0f9b0821a4568404dad9844a",
+        "58f2dcc728094695435b588283e208221d8fbe9d",
+        "9f42503c3d6a2088878a0bbc35c657a77875997c",
+        "fb072b31a994b7185be47184e45378eac9e7aaff",
+        "6bc2b1936d06eb73fb119007a2646514535a1b5d",
+        "75d8b58b78228b00d3716c86e37b44c8bce97271",
+        "3c911a1de4471b0a467cfcd44f90b9decce8deee",
+        "e78735952d4bf7b5bbef5de19b4737898169fd93",
+        "501e2f88bdeeb13239da6cdd0e202ce011a6b4f6",
+        "7dc9f2a77b0cb96ee9a4cedd04f1aa3e795bbf92",
+        "983aad3a4612513cf96f844edfcf14f4f68f2c86"
+      ]
+    },
+    {
+      "session_id": "23dad376-9007-40ff-8a8e-1bcad59d011c",
+      "classification": "implementation-audit",
+      "original_name": "23dad376-9007-40ff-8a8e-1bcad59d011c-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        108
+      ],
+      "original_records": 108,
+      "original_bytes": 725838,
+      "original_sha256": "d85076b7ecb7e6aed8f18acce5e4a4d72c8f84e4643e369c61169309f96b9564",
+      "first_utc": "2026-12-27T06:19:07Z",
+      "last_utc": "2026-12-27T06:26:37Z",
+      "export_file": "implementation/antigravity-2026-12-27/23dad376-9007-40ff-8a8e-1bcad59d011c.jsonl.gz",
+      "export_bytes": 6484,
+      "export_sha256": "5e383ffbabd2f457fee02f9b6ccec087a597c999dbb3a1169806e7f6e365fd3f",
+      "uncompressed_sha256": "4ec9fe01066eb78a367cd9f91c78256c600335fc21ff3a6c14ad8a8a30ed6799",
+      "record_types": {
+        "SYSTEM_MESSAGE": 1,
+        "PLANNER_RESPONSE": 22,
+        "GENERIC": 85
+      },
+      "redactions": {
+        "body-withheld": 108
+      },
+      "role_label": "Crypto & Security Auditor",
+      "commits_observed": []
+    },
+    {
+      "session_id": "33616213-0525-44e8-bec8-95b55b3c29da",
+      "classification": "implementation-audit",
+      "original_name": "33616213-0525-44e8-bec8-95b55b3c29da-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        139
+      ],
+      "original_records": 139,
+      "original_bytes": 579115,
+      "original_sha256": "fa243936d262cc4366d6dd2195cce2a90e26e462d98ff31c9ff2198187c7ab68",
+      "first_utc": "2026-12-27T06:19:07Z",
+      "last_utc": "2026-12-27T06:28:50Z",
+      "export_file": "implementation/antigravity-2026-12-27/33616213-0525-44e8-bec8-95b55b3c29da.jsonl.gz",
+      "export_bytes": 8227,
+      "export_sha256": "6760a3d2f5b1bb993e385372106f6b821f441b78bfba02d6899af60760840249",
+      "uncompressed_sha256": "bae2aa4e09bee362deb6d428da0f3d06bf78d8e88126c638e7fb1f499640ec86",
+      "record_types": {
+        "SYSTEM_MESSAGE": 2,
+        "PLANNER_RESPONSE": 25,
+        "GENERIC": 112
+      },
+      "redactions": {
+        "body-withheld": 139
+      },
+      "role_label": "Static Sweep & Drift Auditor",
+      "commits_observed": []
+    },
+    {
+      "session_id": "43bfd018-9e3e-4c1c-b140-02f90ab0cbf6",
+      "classification": "implementation-audit",
+      "original_name": "43bfd018-9e3e-4c1c-b140-02f90ab0cbf6-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        89
+      ],
+      "original_records": 89,
+      "original_bytes": 586035,
+      "original_sha256": "bcb3becef671cb31864c3c4cacf992f597acb08bd16d18b6037b033bc2778ff0",
+      "first_utc": "2026-12-27T06:19:07Z",
+      "last_utc": "2026-12-27T06:24:01Z",
+      "export_file": "implementation/antigravity-2026-12-27/43bfd018-9e3e-4c1c-b140-02f90ab0cbf6.jsonl.gz",
+      "export_bytes": 5546,
+      "export_sha256": "7bacf48f421947b1002fc6150671a699894c5b286a4d7f37db09271f0f9a3f57",
+      "uncompressed_sha256": "df0ffed63809c522e032ca5e83655f3bcb281256430d9acfb82d75104badebb6",
+      "record_types": {
+        "SYSTEM_MESSAGE": 1,
+        "PLANNER_RESPONSE": 22,
+        "GENERIC": 66
+      },
+      "redactions": {
+        "body-withheld": 89
+      },
+      "role_label": "Broker & Ops Auditor",
+      "commits_observed": []
+    },
+    {
+      "session_id": "44775ca9-a5ed-4681-b895-b897e45a6172",
+      "classification": "implementation-audit",
+      "original_name": "44775ca9-a5ed-4681-b895-b897e45a6172-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        85
+      ],
+      "original_records": 85,
+      "original_bytes": 556175,
+      "original_sha256": "50f35b0a8453b21ee8f1ef56b56b49af09be1f8be97a30df3b1f7d2c9c52e091",
+      "first_utc": "2026-12-27T06:19:05Z",
+      "last_utc": "2026-12-27T06:23:44Z",
+      "export_file": "implementation/antigravity-2026-12-27/44775ca9-a5ed-4681-b895-b897e45a6172.jsonl.gz",
+      "export_bytes": 5111,
+      "export_sha256": "47d695095005f4f833f467420d75ab488aa07fbee84ad70846927a4a108a1ddd",
+      "uncompressed_sha256": "7b20cf9961a82ac939a789042e8d02515101ccfe9709b66625fca261b8b8e044",
+      "record_types": {
+        "SYSTEM_MESSAGE": 1,
+        "PLANNER_RESPONSE": 16,
+        "GENERIC": 68
+      },
+      "redactions": {
+        "body-withheld": 85
+      },
+      "role_label": "Core VCS & Storage Auditor",
+      "commits_observed": []
+    },
+    {
+      "session_id": "6135d343-4caf-443a-949e-c4ed7ac0a372",
+      "classification": "implementation-audit",
+      "original_name": "6135d343-4caf-443a-949e-c4ed7ac0a372-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        84
+      ],
+      "original_records": 84,
+      "original_bytes": 568977,
+      "original_sha256": "d6dda6314767ab1925f5bdc14694bddefee575e2b880dfaad17fa0ca511f7eec",
+      "first_utc": "2026-12-27T06:19:06Z",
+      "last_utc": "2026-12-27T06:24:48Z",
+      "export_file": "implementation/antigravity-2026-12-27/6135d343-4caf-443a-949e-c4ed7ac0a372.jsonl.gz",
+      "export_bytes": 5145,
+      "export_sha256": "921951170126d1725357e82e87095678e9fe303899a6e282f9d8886691c63a4d",
+      "uncompressed_sha256": "7bc4236189f494fff4528841d4547ed6651b2dfb88b35075e51dd637539d3387",
+      "record_types": {
+        "SYSTEM_MESSAGE": 1,
+        "PLANNER_RESPONSE": 18,
+        "GENERIC": 65
+      },
+      "redactions": {
+        "body-withheld": 84
+      },
+      "role_label": "Networking & Git Interop Auditor",
+      "commits_observed": []
+    },
+    {
+      "session_id": "6e1e7ab7-fe83-4270-b04a-cfd78f004138",
+      "classification": "implementation-audit",
+      "original_name": "6e1e7ab7-fe83-4270-b04a-cfd78f004138-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        64
+      ],
+      "original_records": 64,
+      "original_bytes": 569219,
+      "original_sha256": "5ad11724f207581a9cf9ce537b7d1cd318df182be128cc8db68359f4a346b526",
+      "first_utc": "2026-12-27T06:19:06Z",
+      "last_utc": "2026-12-27T06:23:27Z",
+      "export_file": "implementation/antigravity-2026-12-27/6e1e7ab7-fe83-4270-b04a-cfd78f004138.jsonl.gz",
+      "export_bytes": 3993,
+      "export_sha256": "957ce17ddd18611dbeede716e8e3dd6237ae44fdd7c87cc2806008e439da6216",
+      "uncompressed_sha256": "276b1009bca5d9e739fdd12d0cb346cbb046c76bb8033aa208f5f1013e24860e",
+      "record_types": {
+        "SYSTEM_MESSAGE": 1,
+        "PLANNER_RESPONSE": 14,
+        "GENERIC": 49
+      },
+      "redactions": {
+        "body-withheld": 64
+      },
+      "role_label": "Agent & Sandbox Auditor",
+      "commits_observed": []
+    },
+    {
+      "session_id": "25056e98-d6a8-4ce2-be60-d99cf29d86a6",
+      "classification": "implementation",
+      "original_name": "25056e98-d6a8-4ce2-be60-d99cf29d86a6-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        264
+      ],
+      "original_records": 264,
+      "original_bytes": 1070808,
+      "original_sha256": "cd86f801c239dfb63e637a90e96d3ef93e755b9c5dfe0c2ebbe311931e41e9c2",
+      "first_utc": "2026-12-27T08:12:44Z",
+      "last_utc": "2026-12-27T09:09:14Z",
+      "export_file": "implementation/antigravity-2026-12-27/25056e98-d6a8-4ce2-be60-d99cf29d86a6.jsonl.gz",
+      "export_bytes": 16575,
+      "export_sha256": "c2c60ef7ef98fa7f0716ad6ce0257ee202d5b1498ef1f7ff5559317d3e688993",
+      "uncompressed_sha256": "161f54540873d9a2bee9dd3bf2a3f7fbf1a0618e7a4bf683850d0981cc339d08",
+      "record_types": {
+        "SYSTEM_MESSAGE": 18,
+        "PLANNER_RESPONSE": 86,
+        "GENERIC": 160
+      },
+      "redactions": {
+        "body-withheld": 264
+      },
+      "role_label": "Wave 1A Policy & Audit Builder",
+      "commits_observed": [
+        "aee03c2177fba0f9aadaa06b8fc47b6756d2e9fd",
+        "c690f1a23c13272edd48112cf7cdb0ad0ba85847",
+        "1f9ce95e785affcde4d3d2e21cf28062a17f761b",
+        "c830486ca94a3d41df116e9b802863b04b27ce6a",
+        "ed7771ff1d5e3ea98162f149270c6812bc2e4405",
+        "83a2bb5a9ecaa791d5c53aed4a332da09aea0c74",
+        "c951ee9ac9ecbe7bb0d8dab94c512c33f1ed909b",
+        "88458c1f1f5c1805ff84351db6b6854a95bfbd5e"
+      ]
+    },
+    {
+      "session_id": "2f7c56bb-4c94-4d18-9c9c-dbe788536ad8",
+      "classification": "implementation",
+      "original_name": "2f7c56bb-4c94-4d18-9c9c-dbe788536ad8-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        380
+      ],
+      "original_records": 380,
+      "original_bytes": 1483485,
+      "original_sha256": "c7781bab42b48bf184d8f821d512ecdbd0601b03b931478ff06000646508c58a",
+      "first_utc": "2026-12-27T08:12:46Z",
+      "last_utc": "2026-12-27T09:09:50Z",
+      "export_file": "implementation/antigravity-2026-12-27/2f7c56bb-4c94-4d18-9c9c-dbe788536ad8.jsonl.gz",
+      "export_bytes": 23313,
+      "export_sha256": "e58021ff39fb6510ebf02cdad9fbe9017894cc13c844c9baf9874b0f655f111b",
+      "uncompressed_sha256": "d3a3bb44d41024aca5ce0a062d4c4ff6191d950a703cc23d00b171a9423fdc43",
+      "record_types": {
+        "SYSTEM_MESSAGE": 19,
+        "PLANNER_RESPONSE": 107,
+        "GENERIC": 254
+      },
+      "redactions": {
+        "body-withheld": 380
+      },
+      "role_label": "Wave 1B Core VCS Correctness Builder",
+      "commits_observed": [
+        "40b28b286e1fc2a3fe0e76837aa5b0a6e34d09de",
+        "2af60b6971456356200ccf5d45d7941690a41aba",
+        "386faace44b34d04bc58e7995f67426a5c68758d",
+        "411d9b5eb2527017dbbc601c0dc92e2de537ba2d",
+        "cae002fbc157b9dbcd4b93bd5a57cf1e9375a6d9",
+        "5400c08de8ce7260b80721bf7d33c93d91228a1e",
+        "569188d0918aa14e19d2e2739a61ca946c6d3999"
+      ]
+    },
+    {
+      "session_id": "0e1945ca-3e57-49a0-81b4-aabc2ff87306",
+      "classification": "implementation",
+      "original_name": "0e1945ca-3e57-49a0-81b4-aabc2ff87306-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        310
+      ],
+      "original_records": 310,
+      "original_bytes": 944568,
+      "original_sha256": "5ccc83680798a0e5ee0c3b8e61c5aa77acb9814dfcb06414a509abe893167a2b",
+      "first_utc": "2026-12-27T08:12:47Z",
+      "last_utc": "2026-12-27T09:02:43Z",
+      "export_file": "implementation/antigravity-2026-12-27/0e1945ca-3e57-49a0-81b4-aabc2ff87306.jsonl.gz",
+      "export_bytes": 19738,
+      "export_sha256": "803e783acdb34c3bfa2d15ca5a9d7d68468fa0d9a771aad36e8133236b250c90",
+      "uncompressed_sha256": "0b81a27604c698945e8817d0131e8ebf56dc231fdf1fbd0111b282ad9f42e27c",
+      "record_types": {
+        "SYSTEM_MESSAGE": 17,
+        "PLANNER_RESPONSE": 109,
+        "GENERIC": 184
+      },
+      "redactions": {
+        "body-withheld": 310
+      },
+      "role_label": "Wave 1C Broker Ops & Packaging Builder",
+      "commits_observed": [
+        "6016fa1873c56f943649e9d69c939bd946fca441",
+        "ce68d842586bcbe453d39171692169e05e9ea2bc",
+        "0facb35de89a245127ebb76053e6087c71ffc7d6",
+        "d863a1b6cf9920aafe69f7997bc55fc2642fd883",
+        "2927e70f357d2725181d9e9891ff2921e63d487f"
+      ]
+    },
+    {
+      "session_id": "0dec3d89-487b-40bb-9ee3-43183b8cf38f",
+      "classification": "implementation",
+      "original_name": "0dec3d89-487b-40bb-9ee3-43183b8cf38f-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        265
+      ],
+      "original_records": 265,
+      "original_bytes": 1196394,
+      "original_sha256": "d1b0702a54a40a911081cd98c49233f8943458b39286fee7297ccc01ab1d2ce4",
+      "first_utc": "2026-12-27T09:12:25Z",
+      "last_utc": "2026-12-27T09:47:12Z",
+      "export_file": "implementation/antigravity-2026-12-27/0dec3d89-487b-40bb-9ee3-43183b8cf38f.jsonl.gz",
+      "export_bytes": 17017,
+      "export_sha256": "c1c53fe7d60414b3f259c442845af9cde333a4cbd5674e533b1f2d7c9699b11e",
+      "uncompressed_sha256": "f0aa863ccab39496da0750b9d2a1338043296b7e912cf70ef8e92024a7fd44a5",
+      "record_types": {
+        "SYSTEM_MESSAGE": 16,
+        "PLANNER_RESPONSE": 94,
+        "GENERIC": 155
+      },
+      "redactions": {
+        "body-withheld": 265
+      },
+      "role_label": "Wave 2A Agent & MCP Control Plane Builder",
+      "commits_observed": [
+        "8d6d560bfaa6d3949345b3a940a6906c9059eb4b",
+        "8229ae2ac36bc70ab505eabdd65ef2d8197755cc",
+        "b000d32f379d7182cd3674098e799d1d514a246e",
+        "2c160d534069732b0c721fb948136b3050af3b21",
+        "47ca8fb8acd9b05428fd7fbfdd3c8c0626c35043",
+        "415ce337a05f1783a9949b9c92f319168a7573f7"
+      ]
+    },
+    {
+      "session_id": "4780ace9-75bc-4f77-9782-31cd0880c9f7",
+      "classification": "implementation",
+      "original_name": "4780ace9-75bc-4f77-9782-31cd0880c9f7-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        253
+      ],
+      "original_records": 253,
+      "original_bytes": 1265704,
+      "original_sha256": "a8e1ab59cf34c7fcffae40515be9ea29d59f181c69cd49766a704ad283a0fc6b",
+      "first_utc": "2026-12-27T09:12:26Z",
+      "last_utc": "2026-12-27T09:41:10Z",
+      "export_file": "implementation/antigravity-2026-12-27/4780ace9-75bc-4f77-9782-31cd0880c9f7.jsonl.gz",
+      "export_bytes": 15921,
+      "export_sha256": "4f5e09819209bc5091401a3e3a67e05dc1a66ac3433c7e028f1f26c6f8ad3fc7",
+      "uncompressed_sha256": "3320ce50d6327d85e5ee3827c60f0fd7918cc7886fa9504026d66cdff31807f7",
+      "record_types": {
+        "SYSTEM_MESSAGE": 13,
+        "PLANNER_RESPONSE": 77,
+        "GENERIC": 163
+      },
+      "redactions": {
+        "body-withheld": 253
+      },
+      "role_label": "Wave 2B Transport v2 & Git Interop Builder",
+      "commits_observed": [
+        "c10968a0157e4b289fc1abdeb67f3045dcfeebee",
+        "6a47afb3cc9b197ce754986be47656dcf39d0ae4",
+        "1cc74cbf8a2cb10c1e392ace1d11d602356d27be"
+      ]
+    },
+    {
+      "session_id": "062c3646-ce27-4f9b-9467-1685d51157a7",
+      "classification": "implementation",
+      "original_name": "062c3646-ce27-4f9b-9467-1685d51157a7-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        330
+      ],
+      "original_records": 330,
+      "original_bytes": 1364564,
+      "original_sha256": "508521d286272bcf99c7b74d65774957a8019e193afb8ae1a55d021d75f5df6c",
+      "first_utc": "2026-12-27T09:12:26Z",
+      "last_utc": "2026-12-27T09:55:41Z",
+      "export_file": "implementation/antigravity-2026-12-27/062c3646-ce27-4f9b-9467-1685d51157a7.jsonl.gz",
+      "export_bytes": 21063,
+      "export_sha256": "05e9c997a57f35ceda2e5b8887d6cd167c2e1a8c947d49a9de4563044a9a20e2",
+      "uncompressed_sha256": "fcfd24f75eefd788d4e4481eb4cfa2e8893b6809dc2af62008ec51e88de48767",
+      "record_types": {
+        "SYSTEM_MESSAGE": 18,
+        "PLANNER_RESPONSE": 113,
+        "GENERIC": 199
+      },
+      "redactions": {
+        "body-withheld": 330
+      },
+      "role_label": "Wave 2C Crypto Identity & Encryption Builder",
+      "commits_observed": [
+        "d46f1160a23a06b0ecf4570299fcbb9e617b1de8",
+        "7d5d2ed69fecc708dd52986a89932e18957aa302",
+        "7082ed64a3f51b8b76ffd61a841fb56594f58a11",
+        "f1fd89e2c8572c337e3812104801b97c3b8355fb",
+        "9b3bee163a73d1aa81ef19df4808cf019396fd12",
+        "acead6e95d070d01f7211603be2b4d79e3e470bf"
+      ]
+    },
+    {
+      "session_id": "67961b3e-4033-482a-9d32-5d1b4631d722",
+      "classification": "implementation",
+      "original_name": "67961b3e-4033-482a-9d32-5d1b4631d722-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        262
+      ],
+      "original_records": 262,
+      "original_bytes": 1151973,
+      "original_sha256": "4b45e4bb8c6f664b2c10e54ade0bd30c94b947408b60d500cbcf155a1326a0a6",
+      "first_utc": "2026-12-27T09:12:27Z",
+      "last_utc": "2026-12-27T09:48:40Z",
+      "export_file": "implementation/antigravity-2026-12-27/67961b3e-4033-482a-9d32-5d1b4631d722.jsonl.gz",
+      "export_bytes": 16577,
+      "export_sha256": "c63996835fc9c9f7371ff56a2332a8f1d03564655e94c14b8d01ac3cb8bb2229",
+      "uncompressed_sha256": "f99088858c34784caf71dea5e610c93918911c29d2815a373cc01229da4eab51",
+      "record_types": {
+        "SYSTEM_MESSAGE": 17,
+        "PLANNER_RESPONSE": 88,
+        "GENERIC": 157
+      },
+      "redactions": {
+        "body-withheld": 262
+      },
+      "role_label": "Wave 2D Stat Cache, GC & Diff Builder",
+      "commits_observed": [
+        "cf5fb9af51ecfbbbce7acd9628fd00f21028aac4",
+        "cd7394419f19ab197dadbbf405c12f368e400398",
+        "ff4c32f1cfc03778f5e8d5d309744eb265830ee3",
+        "6c377b7d7fea67c247ba08545f9e9a1854ba42a9",
+        "d4156a108a716b6ae1239d6e534b0799fdf83747"
+      ]
+    },
+    {
+      "session_id": "6f5bac6c-a990-4a46-a148-c87feb01e103",
+      "classification": "implementation",
+      "original_name": "6f5bac6c-a990-4a46-a148-c87feb01e103-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        336
+      ],
+      "original_records": 336,
+      "original_bytes": 1256905,
+      "original_sha256": "3f1c52b36063a74a1251f4673e4fdc97c904e50095cfaf3219a9888f5af25bf4",
+      "first_utc": "2026-12-27T10:02:32Z",
+      "last_utc": "2026-12-27T10:39:50Z",
+      "export_file": "implementation/antigravity-2026-12-27/6f5bac6c-a990-4a46-a148-c87feb01e103.jsonl.gz",
+      "export_bytes": 21844,
+      "export_sha256": "5be6a2f5f5593e5cce418dc7cd90300f7bc26c857288f04196c4c38181fe728e",
+      "uncompressed_sha256": "812360a89de48505f2bc6b671bdb6fe1f3ae897bfa1cf8941f5f64a52bde5c12",
+      "record_types": {
+        "SYSTEM_MESSAGE": 15,
+        "PLANNER_RESPONSE": 121,
+        "GENERIC": 200
+      },
+      "redactions": {
+        "body-withheld": 336
+      },
+      "role_label": "Wave 3A ForgeAdapter & Broker-CLI Builder",
+      "commits_observed": [
+        "5186d64addaf3f37c0eb65881e920e9c831360c0",
+        "ee31ff9db34eeb97e7c241f7e6b0d86bb76e6bd2",
+        "96e386a1e2b3fa97f1d2a5735687136ed497ab1a",
+        "5814acb9d655fb1c31178fa8a0934f05362ced43",
+        "4f5199f3738c8cc4b60a7c69b3b4f3eae7274a50",
+        "4e0091f47126b2a9263189d6e51dc861b74c78ff",
+        "68ad32c3d2356ff730e16d5a3e61dfd4eb077104",
+        "7cb62b01f7c12a8e5fa29e34894d4afe0929d53a"
+      ]
+    },
+    {
+      "session_id": "63d7398a-ed83-4fcf-a688-db06b3c5522b",
+      "classification": "implementation",
+      "original_name": "63d7398a-ed83-4fcf-a688-db06b3c5522b-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        199
+      ],
+      "original_records": 199,
+      "original_bytes": 1019697,
+      "original_sha256": "d77884d5aeaaeb2fd597af4ef239ddce07f7a929251469ef9d4711b4c5550f62",
+      "first_utc": "2026-12-27T10:02:33Z",
+      "last_utc": "2026-12-27T10:31:40Z",
+      "export_file": "implementation/antigravity-2026-12-27/63d7398a-ed83-4fcf-a688-db06b3c5522b.jsonl.gz",
+      "export_bytes": 12704,
+      "export_sha256": "b72daa65ecc25187bb9bc66b6984dceb4d1db1c866af82e7cd5d62680b04bcd3",
+      "uncompressed_sha256": "f7419ce7230d7fa7f8c55c1331d7b64d5514307a21d3849009f2648490a953b5",
+      "record_types": {
+        "SYSTEM_MESSAGE": 12,
+        "PLANNER_RESPONSE": 67,
+        "GENERIC": 120
+      },
+      "redactions": {
+        "body-withheld": 199
+      },
+      "role_label": "Wave 3B Cross-Platform Isolation Builder",
+      "commits_observed": [
+        "e69d79f5bcaab02dea7fae5288018a8d6924b34c",
+        "7b2b19c9c63d765038cf086edd01d3cd9f50574e",
+        "8600905de08633f78120199beb754a2d5d899da6",
+        "cbe26b6b8829665e66c3bada8530bb2f5efea6ed"
+      ]
+    },
+    {
+      "session_id": "55c751b7-9a72-4b40-90bd-3a493950641d",
+      "classification": "implementation",
+      "original_name": "55c751b7-9a72-4b40-90bd-3a493950641d-transcript_full.jsonl",
+      "original_record_boundary": [
+        1,
+        204
+      ],
+      "original_records": 204,
+      "original_bytes": 620271,
+      "original_sha256": "7baf9d48092c4dd7d6267d2b65cdc91214b97bd43e8a6b04bf91f8d15579f90f",
+      "first_utc": "2026-12-27T10:02:33Z",
+      "last_utc": "2026-12-27T10:25:35Z",
+      "export_file": "implementation/antigravity-2026-12-27/55c751b7-9a72-4b40-90bd-3a493950641d.jsonl.gz",
+      "export_bytes": 12772,
+      "export_sha256": "b9289c0910d0cbab6f31e2bcdb101ad2ab4cb5c550b90c602b5bdf38054dc1d4",
+      "uncompressed_sha256": "a3a75b296e23ad4f764dde540aec91a59f0da2b55990b60816a8c7817491bbc9",
+      "record_types": {
+        "SYSTEM_MESSAGE": 12,
+        "PLANNER_RESPONSE": 62,
+        "GENERIC": 130
+      },
+      "redactions": {
+        "body-withheld": 204
+      },
+      "role_label": "Wave 3C Verified Distribution & CI Builder",
+      "commits_observed": [
+        "d216f965030bf829a2e75544c676670708d9fe0f",
+        "645a449e6a9005561d629b08c3f8a9c236eaec36",
+        "d067907373ac6d536f3a0c08e9650006d98bbad4",
+        "696d78e67c6c6faa5c8c04785b2deb1a8aab445f",
+        "69c121d8f2d112ff15b688a55d34689d4a218895",
+        "3097d71b0d39239633086f6f50b8e5001fcb90d5"
+      ]
+    }
+  ]
+}
