@@ -932,10 +932,16 @@ impl EffectivePolicy {
             .audit_log_path
             .as_deref()
             .filter(|p| !is_legacy_airgap_log_path(p));
-        let network_is_default = matches!(
-            network.audit_log_path.as_deref(),
-            None | Some("~/.lit/audit.log")
-        );
+        let default_log = AuditLog::default_log_path().ok();
+        let network_is_default = match network.audit_log_path.as_deref() {
+            None | Some("~/.lit/audit.log") => true,
+            Some(p) => {
+                let pb = PathBuf::from(shellexpand::tilde(p).as_ref());
+                default_log
+                    .as_ref()
+                    .is_some_and(|dl| pb == *dl || pb == dl.with_file_name("audit.v2.log"))
+            }
+        };
         let audit_log_path = if network_is_default {
             airgap_custom_path
                 .map(str::to_string)
@@ -1202,7 +1208,7 @@ pub fn enforce_endpoint_policy(
                 let (code, public) = if e.starts_with("Ambiguous audit history") {
                     (
                         ErrorCode::ConfigError,
-                        "Ambiguous audit history: default audit log contains entries while a different audit_log_path is configured.",
+                        "Ambiguous audit history detected; migrate explicitly or configure a single audit_log_path.",
                     )
                 } else {
                     (

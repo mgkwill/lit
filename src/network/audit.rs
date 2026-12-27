@@ -498,19 +498,28 @@ impl AuditLog {
         if let Some(path) = override_path {
             return Ok(PathBuf::from(shellexpand::tilde(path).as_ref()));
         }
-        let net_path = crate::network::NetworkConfig::load()?.audit_log_path;
+        let default_log = Self::default_log_path()?;
+        let default_v2 = companion_v2_log_path(&default_log);
+        let net_raw = crate::network::NetworkConfig::load()?.audit_log_path;
+        let net_resolved = net_raw.as_deref().map(|p| {
+            let pb = PathBuf::from(shellexpand::tilde(p).as_ref());
+            if pb == default_v2 {
+                default_log.clone()
+            } else {
+                pb
+            }
+        });
         let airgap_custom = crate::network::AirgapConfig::load()?
             .audit_log_path
             .filter(|p| !crate::network::endpoint::is_legacy_airgap_log_path(p));
-        let selected = match net_path.as_deref() {
-            None | Some("~/.lit/audit.log") => airgap_custom.or(net_path),
-            Some(_) => net_path,
+        let selected = match &net_resolved {
+            None => airgap_custom.map(|p| PathBuf::from(shellexpand::tilde(&p).as_ref())),
+            Some(p) if *p == default_log => airgap_custom
+                .map(|ap| PathBuf::from(shellexpand::tilde(&ap).as_ref()))
+                .or_else(|| Some(default_log.clone())),
+            Some(p) => Some(p.clone()),
         };
-        let resolved = resolve_log_path(selected.as_deref())?;
-        // Treat `~/.lit/audit.v2.log` as part of the default history pair so we
-        // never derive `audit.v2.v2.log` or abandon `~/.lit/audit.log`.
-        let default_log = Self::default_log_path()?;
-        let default_v2 = companion_v2_log_path(&default_log);
+        let resolved = selected.unwrap_or_else(|| default_log.clone());
         if resolved == default_v2 {
             Ok(default_log)
         } else {
@@ -529,9 +538,9 @@ impl AuditLog {
         Ok(resolved)
     }
 
-    /// Strict fail-closed check: when using a custom configured audit path distinct
-    /// from `~/.lit/audit.log`, refuse if either default candidate is non-empty,
-    /// non-regular (e.g. symlink), or unreadable.
+    /// Strict fail-closed check: refuse if any competing default candidate
+    /// (`~/.lit/audit.log`, `~/.lit/audit.v2.log`, or historical `~/.lit/audit.v2.v2.log`)
+    /// is non-empty, non-regular (e.g. symlink), or unreadable.
     pub fn check_no_competing_default_history(resolved: &Path) -> Result<(), String> {
         let default_log = Self::default_log_path()?;
         Self::check_no_competing_default_history_at(&default_log, resolved)
@@ -541,14 +550,14 @@ impl AuditLog {
         default_log: &Path,
         resolved: &Path,
     ) -> Result<(), String> {
-        if resolved == default_log {
-            return Ok(());
-        }
         let default_v2 = companion_v2_log_path(default_log);
-        let candidates: &[&Path] = if resolved == default_v2 {
-            &[default_log]
+        let legacy_v2_v2 = companion_v2_log_path(&default_v2);
+        let candidates: Vec<&Path> = if resolved == default_log {
+            vec![legacy_v2_v2.as_path()]
+        } else if resolved == default_v2 {
+            vec![default_log, legacy_v2_v2.as_path()]
         } else {
-            &[default_log, &default_v2]
+            vec![default_log, default_v2.as_path(), legacy_v2_v2.as_path()]
         };
         for candidate in candidates {
             match inspect_regular_file(candidate)? {
@@ -889,37 +898,54 @@ fn get_or_create_signing_key(key_path: &Path) -> Result<Zeroizing<Vec<u8>>, Stri
     use aes_gcm::aead::rand_core::RngCore;
     use aes_gcm::aead::OsRng;
 
+    if matches!(inspect_regular_file(key_path)?, FileInspection::Exists(_)) {
+        return read_signing_key(key_path);
+    }
+
     let mut candidate = Zeroizing::new(vec![0u8; KEY_LEN]);
     OsRng.fill_bytes(&mut candidate);
 
+    // Stage the full key with 0600 permissions before atomically linking it into
+    // place so concurrent readers can never observe an empty or partial key file.
+    let parent = key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(".audit.key.tmp.{}", uuid::Uuid::new_v4()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Atomically create the key with owner-only permissions (no post-write chmod race).
         opts.mode(0o600);
     }
+    let mut tmp = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed to stage signing key: {}", e))?;
+    if let Err(e) = tmp.write_all(&candidate).and_then(|()| tmp.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write signing key: {}", e));
+    }
+    drop(tmp);
 
-    match opts.open(key_path) {
-        Ok(mut file) => {
-            file.write_all(&candidate)
-                .map_err(|e| format!("Failed to write signing key: {}", e))?;
-            file.sync_all()
-                .map_err(|e| format!("Failed to sync signing key: {}", e))?;
-            #[cfg(windows)]
-            {
-                let mut perms = fs::metadata(key_path)
-                    .map_err(|e| format!("Failed to get key file metadata: {}", e))?
-                    .permissions();
-                perms.set_readonly(true);
-                fs::set_permissions(key_path, perms)
-                    .map_err(|e| format!("Failed to set key file permissions: {}", e))?;
-            }
-            Ok(candidate)
+    #[cfg(windows)]
+    {
+        let mut perms = fs::metadata(&tmp_path)
+            .map_err(|e| format!("Failed to get key file metadata: {}", e))?
+            .permissions();
+        perms.set_readonly(true);
+        if let Err(e) = fs::set_permissions(&tmp_path, perms) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to set key file permissions: {}", e));
         }
+    }
+
+    let link_res = fs::hard_link(&tmp_path, key_path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(candidate),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => read_signing_key(key_path),
-        Err(e) => Err(format!("Failed to create signing key: {}", e)),
+        Err(e) => Err(format!("Failed to publish signing key: {}", e)),
     }
 }
 
@@ -1323,6 +1349,12 @@ mod tests {
         fs::write(&default_log, "existing").unwrap();
         assert!(
             AuditLog::check_no_competing_default_history_at(&default_log, &default_v2).is_err()
+        );
+        // Historical audit.v2.v2.log must also trigger competing-history guard even for default_log.
+        let legacy_v2_v2 = companion_v2_log_path(&default_v2);
+        fs::write(&legacy_v2_v2, "historical").unwrap();
+        assert!(
+            AuditLog::check_no_competing_default_history_at(&default_log, &default_log).is_err()
         );
     }
 
