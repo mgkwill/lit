@@ -1,5 +1,6 @@
 use crate::core::{find_repo_root, Object, ObjectHash, TreeEntry};
-use crate::response::{VerifyResponse, VerifyResult};
+use crate::crypto::signatures::{AllowedSigners, SignatureStatus};
+use crate::response::{SignatureSummary, VerifyResponse, VerifyResult};
 use crate::storage::ObjectStore;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,7 +14,14 @@ pub fn execute() -> Result<VerifyResponse, crate::errors::LitError> {
 pub fn execute_with_options(
     include_audit: bool,
 ) -> Result<VerifyResponse, crate::errors::LitError> {
-    let mut response = at(&find_repo_root()?, None);
+    execute_with_full_options(include_audit, None)
+}
+
+pub fn execute_with_full_options(
+    include_audit: bool,
+    allowed_signers: Option<&Path>,
+) -> Result<VerifyResponse, crate::errors::LitError> {
+    let mut response = at_with_signers(&find_repo_root()?, None, allowed_signers);
     if include_audit {
         match super::audit::verify(None) {
             Ok(audit_resp) => {
@@ -50,11 +58,70 @@ pub(super) fn at(
     repo_root: &Path,
     legacy_refs: Option<&BTreeMap<String, String>>,
 ) -> VerifyResponse {
+    at_with_signers(repo_root, legacy_refs, None)
+}
+
+fn at_with_signers(
+    repo_root: &Path,
+    legacy_refs: Option<&BTreeMap<String, String>>,
+    allowed_signers: Option<&Path>,
+) -> VerifyResponse {
     let store = ObjectStore::new(repo_root);
 
     let mut checks = Vec::new();
-    let (objects_checked, graph) = verify_objects(&store, legacy_refs.is_some(), &mut checks);
-    let (refs_checked, roots) = verify_refs(repo_root, &graph, legacy_refs, &mut checks);
+    let mut sig_summary = SignatureSummary::default();
+    let trust = AllowedSigners::load(allowed_signers, Some(repo_root));
+    let mut signed_tag_names: HashMap<ObjectHash, String> = HashMap::new();
+    let (objects_checked, graph) = verify_objects(
+        &store,
+        legacy_refs.is_some(),
+        trust.as_ref().ok(),
+        &mut sig_summary,
+        &mut signed_tag_names,
+        &mut checks,
+    );
+    let mut tag_ref_targets: Vec<(String, ObjectHash)> = Vec::new();
+    let (refs_checked, roots) = verify_refs(
+        repo_root,
+        &graph,
+        legacy_refs,
+        &mut tag_ref_targets,
+        &mut checks,
+    );
+    // Bind every signed tag object's embedded `tag_name` to the ref under `tags/`.
+    for (ref_short, target_hash) in &tag_ref_targets {
+        if let Some(signed_name) = signed_tag_names.get(target_hash) {
+            if signed_name != ref_short {
+                sig_summary.invalid += 1;
+                checks.push(check(
+                    format!("signature:tag_ref:{ref_short}"),
+                    Err(format!(
+                        "Signed tag name '{signed_name}' does not match ref 'tags/{ref_short}'"
+                    )),
+                ));
+            }
+        }
+    }
+    match &trust {
+        Ok(_) => {
+            let summary = format!(
+                "{} trusted, {} untrusted, {} revoked, {} unsigned, {} invalid",
+                sig_summary.valid_trusted,
+                sig_summary.valid_untrusted,
+                sig_summary.revoked,
+                sig_summary.unsigned,
+                sig_summary.invalid
+            );
+            if sig_summary.invalid > 0 || sig_summary.revoked > 0 {
+                checks.push(check("signatures", Err(summary)));
+            } else {
+                checks.push(check("signatures", Ok(summary)));
+            }
+        }
+        Err(err) => {
+            checks.push(check("signatures", Err(err.clone())));
+        }
+    }
     verify_dag(&graph, &roots, &mut checks);
 
     let index =
@@ -93,6 +160,7 @@ pub(super) fn at(
         refs_checked,
         message,
         audit: None,
+        signatures: Some(sig_summary),
     }
 }
 
@@ -120,9 +188,65 @@ impl ObjectLinks {
     }
 }
 
+fn record_object_signature(
+    hash: &ObjectHash,
+    kind: &str,
+    sig_opt: Option<&crate::crypto::signatures::PQSignature>,
+    verify_res: Result<&'static str, String>,
+    trust: Option<&AllowedSigners>,
+    summary: &mut SignatureSummary,
+    checks: &mut Vec<VerifyResult>,
+) {
+    let Some(sig) = sig_opt else {
+        summary.unsigned += 1;
+        return;
+    };
+    let Some(trust) = trust else {
+        return;
+    };
+    let status = match verify_res {
+        Ok(scheme) => trust.classify_verified(sig, scheme),
+        Err(reason) => SignatureStatus::Invalid { reason },
+    };
+    match status {
+        SignatureStatus::ValidTrusted { .. } => summary.valid_trusted += 1,
+        SignatureStatus::ValidUntrusted { .. } => summary.valid_untrusted += 1,
+        SignatureStatus::Revoked {
+            fingerprint,
+            identity,
+            reason,
+            ..
+        } => {
+            summary.revoked += 1;
+            checks.push(check(
+                format!("signature:{}:{}", kind, hash.short()),
+                Err(format!(
+                    "revoked signer {}{}",
+                    identity.as_deref().unwrap_or(&fingerprint[..16]),
+                    reason
+                        .as_deref()
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default()
+                )),
+            ));
+        }
+        SignatureStatus::Unsigned => summary.unsigned += 1,
+        SignatureStatus::Invalid { reason } => {
+            summary.invalid += 1;
+            checks.push(check(
+                format!("signature:{}:{}", kind, hash.short()),
+                Err(format!("invalid signature: {reason}")),
+            ));
+        }
+    }
+}
+
 fn verify_objects(
     store: &ObjectStore,
     migration: bool,
+    trust: Option<&AllowedSigners>,
+    sig_summary: &mut SignatureSummary,
+    signed_tag_names: &mut HashMap<ObjectHash, String>,
     checks: &mut Vec<VerifyResult>,
 ) -> (usize, HashMap<ObjectHash, ObjectLinks>) {
     let mut graph = HashMap::new();
@@ -133,14 +257,47 @@ fn verify_objects(
         let links = match object {
             Ok(Object::Blob(_)) => ObjectLinks::Blob,
             Ok(Object::Tree(tree)) => ObjectLinks::Tree(tree.entries),
-            Ok(Object::Commit(commit)) => ObjectLinks::Commit {
-                tree: commit.tree,
-                parents: commit.parents,
-            },
-            Ok(Object::Tag(tag)) => ObjectLinks::Tag {
-                target: tag.target,
-                target_type: tag.target_type,
-            },
+            Ok(Object::Commit(commit)) => {
+                let res = if commit.pq_signature.is_some() {
+                    commit.verify_signature_with_scheme()
+                } else {
+                    Ok("")
+                };
+                record_object_signature(
+                    hash,
+                    "commit",
+                    commit.pq_signature.as_ref(),
+                    res,
+                    trust,
+                    sig_summary,
+                    checks,
+                );
+                ObjectLinks::Commit {
+                    tree: commit.tree,
+                    parents: commit.parents,
+                }
+            }
+            Ok(Object::Tag(tag)) => {
+                let res = if tag.pq_signature.is_some() {
+                    signed_tag_names.insert(hash.clone(), tag.tag_name.clone());
+                    tag.verify_signature_with_scheme()
+                } else {
+                    Ok("")
+                };
+                record_object_signature(
+                    hash,
+                    "tag",
+                    tag.pq_signature.as_ref(),
+                    res,
+                    trust,
+                    sig_summary,
+                    checks,
+                );
+                ObjectLinks::Tag {
+                    target: tag.target,
+                    target_type: tag.target_type,
+                }
+            }
             Err(error) => {
                 checks.push(check(format!("object:{}", hash.short()), Err(error)));
                 return;
@@ -170,6 +327,7 @@ fn verify_refs(
     repo_root: &Path,
     graph: &HashMap<ObjectHash, ObjectLinks>,
     legacy_refs: Option<&BTreeMap<String, String>>,
+    tag_ref_targets: &mut Vec<(String, ObjectHash)>,
     checks: &mut Vec<VerifyResult>,
 ) -> (usize, Vec<ObjectHash>) {
     let before = checks.len();
@@ -181,7 +339,12 @@ fn verify_refs(
         for (name, value) in refs {
             count += 1;
             match verify_ref_target(value, name, graph) {
-                Ok(hash) => roots.push(hash),
+                Ok(hash) => {
+                    if let Some(tag_short) = name.strip_prefix("tags/") {
+                        tag_ref_targets.push((tag_short.to_string(), hash.clone()));
+                    }
+                    roots.push(hash);
+                }
                 Err(error) => checks.push(check(format!("ref:{name}"), Err(error))),
             }
         }
@@ -236,7 +399,12 @@ fn verify_refs(
                 count += 1;
                 let result = read_ref_root(repo_root, entry.path(), &name, graph);
                 match result {
-                    Ok(hash) => roots.push(hash),
+                    Ok(hash) => {
+                        if let Some(tag_short) = name.strip_prefix("tags/") {
+                            tag_ref_targets.push((tag_short.to_string(), hash.clone()));
+                        }
+                        roots.push(hash);
+                    }
                     Err(error) => checks.push(check(format!("ref:{name}"), Err(error))),
                 }
             }

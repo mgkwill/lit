@@ -1,8 +1,104 @@
-use crate::crypto::signatures::PQSignature;
+use crate::crypto::signatures::{PQSignature, SigningBackend};
 use blake3;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_512};
+use std::collections::BTreeMap;
 use std::fmt;
+
+/// Metadata key recording the canonical signing payload version.
+/// Unsigned objects and legacy v1 signatures omit this key so `Object::to_bytes()`
+/// remains byte-for-byte identical.
+pub const SIGNATURE_VERSION_KEY: &str = "lit_signature_version";
+/// Canonical domain-separated signing payload version 2.
+pub const SIGNATURE_VERSION_V2: u64 = 2;
+
+const SIG_DOMAIN_COMMIT_V2: &[u8] = b"lit-sig-v2\0commit\0";
+const SIG_DOMAIN_TAG_V2: &[u8] = b"lit-sig-v2\0tag\0";
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn push_opt_bytes(out: &mut Vec<u8>, opt: Option<&[u8]>) {
+    match opt {
+        Some(bytes) => {
+            out.push(1);
+            push_len_prefixed(out, bytes);
+        }
+        None => out.push(0),
+    }
+}
+
+fn canonical_json_bytes(value: &serde_json::Value, out: &mut Vec<u8>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&str, &serde_json::Value> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push(b'{');
+            for (i, (k, v)) in sorted.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                let key_json =
+                    serde_json::to_vec(k).expect("JSON string key serialization cannot fail");
+                out.extend_from_slice(&key_json);
+                out.push(b':');
+                canonical_json_bytes(v, out);
+            }
+            out.push(b'}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                canonical_json_bytes(item, out);
+            }
+            out.push(b']');
+        }
+        scalar => {
+            let encoded =
+                serde_json::to_vec(scalar).expect("JSON scalar serialization cannot fail");
+            out.extend_from_slice(&encoded);
+        }
+    }
+}
+
+fn mark_signature_version_v2(metadata: &mut Option<serde_json::Value>) {
+    match metadata {
+        None | Some(serde_json::Value::Null) => {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                SIGNATURE_VERSION_KEY.to_string(),
+                serde_json::Value::from(SIGNATURE_VERSION_V2),
+            );
+            *metadata = Some(serde_json::Value::Object(map));
+        }
+        Some(serde_json::Value::Object(map)) => {
+            map.insert(
+                SIGNATURE_VERSION_KEY.to_string(),
+                serde_json::Value::from(SIGNATURE_VERSION_V2),
+            );
+        }
+        // Preserve non-object user metadata without clobbering it; v2 verification
+        // still accepts canonical v2 payloads for unmarked objects.
+        Some(_) => {}
+    }
+}
+
+fn declared_signature_version(metadata: &Option<serde_json::Value>) -> Result<Option<u64>, String> {
+    let Some(serde_json::Value::Object(map)) = metadata else {
+        return Ok(None);
+    };
+    let Some(val) = map.get(SIGNATURE_VERSION_KEY) else {
+        return Ok(None);
+    };
+    val.as_u64()
+        .ok_or_else(|| format!("Malformed '{SIGNATURE_VERSION_KEY}' metadata field"))
+        .map(Some)
+}
 
 /// Object hash type (SHA3-512 + BLAKE3 composite)
 /// Uses NIST-approved SHA-3 as primary hash with BLAKE3 for quantum resistance
@@ -199,30 +295,76 @@ impl Commit {
         }
     }
 
-    /// Sign this commit with post-quantum signature
-    pub fn sign(&mut self, keypair: &crate::crypto::signatures::PQKeyPair) {
-        // Serialize commit data (excluding signature)
-        let mut commit_data = self.clone();
-        commit_data.pq_signature = None;
-        let data = serde_json::to_vec(&commit_data).expect("Failed to serialize commit");
-
-        // Generate quantum-resistant signature
-        self.pq_signature = Some(keypair.sign(&data));
+    /// Build the canonical domain-separated v2 signing payload for this commit.
+    pub fn canonical_signing_payload_v2(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(SIG_DOMAIN_COMMIT_V2);
+        push_len_prefixed(&mut out, self.tree.as_str().as_bytes());
+        out.extend_from_slice(&(self.parents.len() as u64).to_be_bytes());
+        for parent in &self.parents {
+            push_len_prefixed(&mut out, parent.as_str().as_bytes());
+        }
+        push_len_prefixed(&mut out, self.author.as_bytes());
+        push_len_prefixed(&mut out, self.committer.as_bytes());
+        out.extend_from_slice(&self.timestamp.to_be_bytes());
+        push_len_prefixed(&mut out, self.message.as_bytes());
+        match &self.metadata {
+            Some(meta) if !meta.is_null() => {
+                let mut encoded = Vec::new();
+                canonical_json_bytes(meta, &mut encoded);
+                push_opt_bytes(&mut out, Some(&encoded));
+            }
+            _ => push_opt_bytes(&mut out, None),
+        }
+        push_opt_bytes(&mut out, self.git_source.as_deref());
+        out
     }
 
-    /// Verify post-quantum signature
+    /// Sign this commit with a canonical v2 domain-separated post-quantum signature.
+    pub fn sign(&mut self, keypair: &crate::crypto::signatures::PQKeyPair) {
+        mark_signature_version_v2(&mut self.metadata);
+        let payload = self.canonical_signing_payload_v2();
+        self.pq_signature = Some(keypair.sign(&payload));
+    }
+
+    /// Sign this commit using any [`SigningBackend`] implementation.
+    pub fn sign_with_backend(&mut self, backend: &dyn SigningBackend) -> Result<(), String> {
+        mark_signature_version_v2(&mut self.metadata);
+        let payload = self.canonical_signing_payload_v2();
+        self.pq_signature = Some(backend.sign(&payload)?);
+        Ok(())
+    }
+
+    /// Verify post-quantum signature (strict v2 when marked; legacy v1 fallback only if unmarked).
     pub fn verify_signature(&self) -> Result<(), String> {
-        match &self.pq_signature {
-            Some(sig) => {
-                // Reconstruct commit without signature
+        self.verify_signature_with_scheme().map(|_| ())
+    }
+
+    /// Verify post-quantum signature and report which payload scheme matched (`"v2"` or `"v1-legacy"`).
+    pub fn verify_signature_with_scheme(&self) -> Result<&'static str, String> {
+        let Some(sig) = &self.pq_signature else {
+            return Err("Commit is not signed".to_string());
+        };
+        let declared = declared_signature_version(&self.metadata)?;
+        match declared {
+            Some(SIGNATURE_VERSION_V2) => {
+                let payload = self.canonical_signing_payload_v2();
+                sig.verify(&payload)?;
+                Ok("v2")
+            }
+            Some(other) => Err(format!("Unsupported signature payload version: {other}")),
+            None => {
+                let v2_payload = self.canonical_signing_payload_v2();
+                if sig.verify(&v2_payload).is_ok() {
+                    return Ok("v2");
+                }
                 let mut commit_data = self.clone();
                 commit_data.pq_signature = None;
-                let data = serde_json::to_vec(&commit_data)
+                let legacy_data = serde_json::to_vec(&commit_data)
                     .map_err(|e| format!("Failed to serialize: {}", e))?;
-
-                sig.verify(&data)
+                sig.verify(&legacy_data)?;
+                Ok("v1-legacy")
             }
-            None => Err("Commit is not signed".to_string()),
         }
     }
 }
@@ -274,25 +416,73 @@ impl Tag {
         }
     }
 
-    /// Sign this tag with post-quantum signature
-    pub fn sign(&mut self, keypair: &crate::crypto::signatures::PQKeyPair) {
-        let mut tag_data = self.clone();
-        tag_data.pq_signature = None;
-        let data = serde_json::to_vec(&tag_data).expect("Failed to serialize tag");
-        self.pq_signature = Some(keypair.sign(&data));
+    /// Build the canonical domain-separated v2 signing payload for this tag.
+    pub fn canonical_signing_payload_v2(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(SIG_DOMAIN_TAG_V2);
+        push_len_prefixed(&mut out, self.target.as_str().as_bytes());
+        push_len_prefixed(&mut out, self.target_type.as_bytes());
+        push_len_prefixed(&mut out, self.tag_name.as_bytes());
+        push_len_prefixed(&mut out, self.tagger.as_bytes());
+        out.extend_from_slice(&self.timestamp.to_be_bytes());
+        push_len_prefixed(&mut out, self.message.as_bytes());
+        match &self.metadata {
+            Some(meta) if !meta.is_null() => {
+                let mut encoded = Vec::new();
+                canonical_json_bytes(meta, &mut encoded);
+                push_opt_bytes(&mut out, Some(&encoded));
+            }
+            _ => push_opt_bytes(&mut out, None),
+        }
+        push_opt_bytes(&mut out, self.git_source.as_deref());
+        out
     }
 
-    /// Verify post-quantum signature
+    /// Sign this tag with a canonical v2 domain-separated post-quantum signature.
+    pub fn sign(&mut self, keypair: &crate::crypto::signatures::PQKeyPair) {
+        mark_signature_version_v2(&mut self.metadata);
+        let payload = self.canonical_signing_payload_v2();
+        self.pq_signature = Some(keypair.sign(&payload));
+    }
+
+    /// Sign this tag using any [`SigningBackend`] implementation.
+    pub fn sign_with_backend(&mut self, backend: &dyn SigningBackend) -> Result<(), String> {
+        mark_signature_version_v2(&mut self.metadata);
+        let payload = self.canonical_signing_payload_v2();
+        self.pq_signature = Some(backend.sign(&payload)?);
+        Ok(())
+    }
+
+    /// Verify post-quantum signature (strict v2 when marked; legacy v1 fallback only if unmarked).
     pub fn verify_signature(&self) -> Result<(), String> {
-        match &self.pq_signature {
-            Some(sig) => {
+        self.verify_signature_with_scheme().map(|_| ())
+    }
+
+    /// Verify post-quantum signature and report which payload scheme matched (`"v2"` or `"v1-legacy"`).
+    pub fn verify_signature_with_scheme(&self) -> Result<&'static str, String> {
+        let Some(sig) = &self.pq_signature else {
+            return Err("Tag is not signed".to_string());
+        };
+        let declared = declared_signature_version(&self.metadata)?;
+        match declared {
+            Some(SIGNATURE_VERSION_V2) => {
+                let payload = self.canonical_signing_payload_v2();
+                sig.verify(&payload)?;
+                Ok("v2")
+            }
+            Some(other) => Err(format!("Unsupported signature payload version: {other}")),
+            None => {
+                let v2_payload = self.canonical_signing_payload_v2();
+                if sig.verify(&v2_payload).is_ok() {
+                    return Ok("v2");
+                }
                 let mut tag_data = self.clone();
                 tag_data.pq_signature = None;
-                let data = serde_json::to_vec(&tag_data)
+                let legacy_data = serde_json::to_vec(&tag_data)
                     .map_err(|e| format!("Failed to serialize: {}", e))?;
-                sig.verify(&data)
+                sig.verify(&legacy_data)?;
+                Ok("v1-legacy")
             }
-            None => Err("Tag is not signed".to_string()),
         }
     }
 }

@@ -18,8 +18,8 @@ pub(super) struct KeyState {
 
 impl KeyState {
     pub(super) fn new(id: &[u8; 32]) -> Result<Self, String> {
-        let home =
-            dirs::home_dir().ok_or("Cannot locate home directory for encryption key state")?;
+        let home = super::signatures::resolve_home_dir()
+            .map_err(|_| "Cannot locate home directory for encryption key state")?;
         Ok(Self {
             directory: home.join(".lit/key-state"),
             id: hex::encode(id),
@@ -221,6 +221,14 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
 fn persist(path: &Path, data: &impl Serialize) -> Result<(), String> {
     let directory = path.parent().ok_or("Key state path has no parent")?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(state_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(state_error)?;
+    }
     serde_json::to_writer(&mut temporary, data).map_err(state_error)?;
     temporary.flush().map_err(state_error)?;
     temporary.as_file().sync_all().map_err(state_error)?;

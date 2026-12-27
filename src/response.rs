@@ -775,6 +775,14 @@ pub enum TagResponse {
         valid: bool,
         algorithm: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature_status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheme: Option<String>,
     },
 }
 
@@ -797,10 +805,16 @@ impl CommandResponse for TagResponse {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RotateKeyResponse {
     pub objects_rotated: usize,
     pub refs_rotated: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub lfs_objects_rotated: usize,
 }
 
 impl CommandResponse for RotateKeyResponse {
@@ -808,10 +822,122 @@ impl CommandResponse for RotateKeyResponse {
         "rotate-key"
     }
     fn human_readable(&self) -> String {
-        format!(
-            "Passphrase rotation complete!\n  {} objects re-encrypted\n  {} refs re-encrypted\n  Old passphrase is no longer valid.\n",
-            self.objects_rotated, self.refs_rotated
-        )
+        if self.lfs_objects_rotated > 0 {
+            format!(
+                "Passphrase rotation complete!\n  {} objects re-encrypted\n  {} refs re-encrypted\n  {} LFS objects re-encrypted\n  Old passphrase is no longer valid.\n",
+                self.objects_rotated, self.refs_rotated, self.lfs_objects_rotated
+            )
+        } else {
+            format!(
+                "Passphrase rotation complete!\n  {} objects re-encrypted\n  {} refs re-encrypted\n  Old passphrase is no longer valid.\n",
+                self.objects_rotated, self.refs_rotated
+            )
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeyInfoEntry {
+    pub name: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub public_key_hex: String,
+    pub created_at: String,
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_status: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action")]
+pub enum KeyResponse {
+    #[serde(rename = "generate")]
+    Generate { key: KeyInfoEntry, message: String },
+    #[serde(rename = "list")]
+    List { keys: Vec<KeyInfoEntry> },
+    #[serde(rename = "export")]
+    Export { key: KeyInfoEntry },
+    #[serde(rename = "trust")]
+    Trust {
+        identity: String,
+        fingerprint: String,
+        algorithm: String,
+        allowed_signers: String,
+        message: String,
+    },
+    #[serde(rename = "revoke")]
+    Revoke {
+        fingerprint: String,
+        allowed_signers: String,
+        reason: Option<String>,
+        message: String,
+    },
+    #[serde(rename = "enable_encryption")]
+    EnableEncryption {
+        key_file: String,
+        objects_encrypted: usize,
+        refs_encrypted: usize,
+        lfs_objects_encrypted: usize,
+        message: String,
+    },
+    #[serde(rename = "add_recipient")]
+    AddRecipient {
+        recipient: String,
+        recipients: Vec<String>,
+        message: String,
+    },
+    #[serde(rename = "remove_recipient")]
+    RemoveRecipient {
+        recipient: String,
+        recipients: Vec<String>,
+        message: String,
+    },
+    #[serde(rename = "list_recipients")]
+    ListRecipients { recipients: Vec<String> },
+}
+
+impl CommandResponse for KeyResponse {
+    fn command_name(&self) -> &'static str {
+        "key"
+    }
+    fn human_readable(&self) -> String {
+        match self {
+            KeyResponse::Generate { message, .. }
+            | KeyResponse::Trust { message, .. }
+            | KeyResponse::Revoke { message, .. }
+            | KeyResponse::EnableEncryption { message, .. }
+            | KeyResponse::AddRecipient { message, .. }
+            | KeyResponse::RemoveRecipient { message, .. } => format!("{message}\n"),
+            KeyResponse::List { keys } => {
+                if keys.is_empty() {
+                    return "No signing keys configured\n".to_string();
+                }
+                let mut out = String::new();
+                for k in keys {
+                    let marker = if k.is_default { "* " } else { "  " };
+                    let trust = k.trust_status.as_deref().unwrap_or("unknown");
+                    out.push_str(&format!(
+                        "{}{} {} {} ({})\n",
+                        marker,
+                        k.name,
+                        k.algorithm,
+                        &k.fingerprint[..16.min(k.fingerprint.len())],
+                        trust
+                    ));
+                }
+                out
+            }
+            KeyResponse::Export { key } => {
+                serde_json::to_string_pretty(key).unwrap_or_default() + "\n"
+            }
+            KeyResponse::ListRecipients { recipients } => {
+                if recipients.is_empty() {
+                    "No recipients\n".to_string()
+                } else {
+                    recipients.iter().map(|r| format!("{r}\n")).collect()
+                }
+            }
+        }
     }
 }
 
@@ -1296,6 +1422,15 @@ impl CommandResponse for AuditVerifyResponse {
     }
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct SignatureSummary {
+    pub valid_trusted: usize,
+    pub valid_untrusted: usize,
+    pub revoked: usize,
+    pub unsigned: usize,
+    pub invalid: usize,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct VerifyResponse {
     pub valid: bool,
@@ -1305,6 +1440,8 @@ pub struct VerifyResponse {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditVerifyResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signatures: Option<SignatureSummary>,
 }
 
 impl CommandResponse for VerifyResponse {
