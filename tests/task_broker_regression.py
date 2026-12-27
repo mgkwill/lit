@@ -683,6 +683,7 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(len(self.call('admin', '/status')['proposals']), 30)
 
     def test_queued_registration_survives_restart_and_rechecks_reassignment(self):
+        self.config['shutdown_timeout_seconds'] = 1.0
         self.forge.block_publication = True
         self.start()
         blocking = self.publication('blocking')
@@ -1098,6 +1099,187 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(result.returncode,1)
             self.assertEqual(json.loads(result.stderr)['error'],error)
             self.assertFalse(path.exists())
+
+    def test_stalled_tcp_handshake_does_not_block_health(self):
+        import socket
+        self.start()
+        port = json.loads((self.root / 'ready.json').read_text())['port']
+        stalled = []
+        try:
+            for _ in range(3):
+                sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+                stalled.append(sock)
+            started = time.monotonic()
+            health = self.call('admin', '/health')
+            elapsed = time.monotonic() - started
+            self.assertEqual(health['service'], 'lit-task-broker')
+            self.assertLess(elapsed, 2.0, f'/health blocked by stalled TLS clients ({elapsed:.2f}s)')
+        finally:
+            for sock in stalled:
+                sock.close()
+
+    def test_sigterm_graceful_shutdown_releases_lock_and_logs_completion(self):
+        self.start()
+        self.assign()
+        self.process.send_signal(signal.SIGTERM)
+        code = self.process.wait(timeout=5)
+        self.assertEqual(code, 0)
+        lines = [json.loads(line) for line in (self.root / 'service.log').read_text().splitlines() if line.strip()]
+        events = [entry.get('event') for entry in lines]
+        self.assertIn('shutdown_complete', events)
+        shutdown_event = next(entry for entry in lines if entry.get('event') == 'shutdown_complete')
+        self.assertTrue(shutdown_event['drained_http'])
+        self.assertTrue(shutdown_event['drained_worker'])
+        # Lock must be released so a restarted broker starts cleanly immediately.
+        (self.root / 'ready.json').unlink()
+        self.start()
+        self.assertEqual(self.call('admin', '/health')['api_version'], 3)
+
+    def test_revoke_client_cli_and_sighup_reload_update_principals_and_owners(self):
+        self.start()
+        self.assertEqual(self.call('worker', '/claims')['claims'], [])
+        claim = self.assign(0, owner='worker[bot]')
+        self.assertEqual(claim['owner'], 'worker[bot]')
+
+        cli = CLI.with_name('broker_cli.py')
+        backup_dir = self.root / 'backups'
+        revoked = subprocess.run(
+            [sys.executable, '-B', str(cli), 'revoke-client',
+             '--config', str(self.path), '--cert', str(self.pki / 'worker.crt'),
+             '--backup-dir', str(backup_dir)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(revoked.returncode, 0, revoked.stderr)
+        receipt = json.loads(revoked.stdout)
+        backup_path = Path(receipt['backup'])
+        self.assertTrue(backup_path.is_file())
+        self.assertEqual(backup_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(receipt['remaining_owners'], ['second[bot]'])
+
+        self.process.send_signal(signal.SIGHUP)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if 'allowlist_reloaded' in (self.root / 'service.log').read_text():
+                break
+            time.sleep(0.05)
+        self.assertIn('allowlist_reloaded', (self.root / 'service.log').read_text())
+
+        # Revoked cert is denied immediately without restart.
+        self.call('worker', '/claims', expected=403)
+        # Derived worker owner set is atomically updated; /assign rejects revoked owner.
+        self.call('admin', '/assign', {
+            'task': 'task-2', 'expect': 0, 'owner': 'worker[bot]',
+            'base': 'c' * 40, 'request': 'post-revoke-assign',
+        }, expected=400)
+        # Other worker cert still works normally.
+        self.assertEqual(self.call('other', '/claims')['claims'], [])
+
+        # Invalid config during SIGHUP must fail safe and keep existing allowlist.
+        saved_config = self.path.read_text()
+        self.path.write_text('{not valid json')
+        self.path.chmod(0o600)
+        self.process.send_signal(signal.SIGHUP)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if 'reload_failed' in (self.root / 'service.log').read_text():
+                break
+            time.sleep(0.05)
+        self.assertIn('reload_failed', (self.root / 'service.log').read_text())
+        self.assertEqual(self.call('other', '/claims')['claims'], [])
+        self.path.write_text(saved_config)
+        self.path.chmod(0o600)
+
+    def test_authenticated_prometheus_metrics_and_structured_json_logs(self):
+        self.start()
+        claim = self.assign()
+        self.call('worker', '/health')
+        self.call('worker', '/metrics', expected=403)
+
+        def fetch_metrics(name, headers=None):
+            ctx = ssl.create_default_context(cafile=str(self.pki / 'ca.crt'))
+            ctx.load_cert_chain(str(self.pki / (name + '.crt')), str(self.pki / (name + '.key')))
+            req = Request(self.url + '/metrics', headers=headers or {})
+            try:
+                with urlopen(req, context=ctx, timeout=5) as resp:
+                    return resp.status, resp.headers.get('Content-Type'), resp.headers.get('X-Request-ID'), resp.read().decode()
+            except HTTPError as err:
+                code = err.code
+                body = err.read().decode()
+                err.close()
+                return code, None, None, body
+
+        code, ctype, req_id, body = fetch_metrics('admin', {'X-Request-ID': 'corr-test-123'})
+        self.assertEqual(code, 200)
+        self.assertIn('text/plain', ctype)
+        self.assertEqual(req_id, 'corr-test-123')
+        for metric in (
+            'lit_broker_requests_total',
+            'lit_broker_errors_total',
+            'lit_broker_request_duration_seconds_bucket',
+            'lit_broker_active_connections',
+            'lit_broker_queue_depth',
+            'lit_broker_mutation_revision',
+            'lit_broker_schema_version',
+            'lit_broker_replica_sync_total',
+            'lit_broker_replica_sync_skips_total',
+        ):
+            self.assertIn(metric, body)
+        self.assertNotIn(claim['capability'], body)
+        self.assertNotIn('good', body)
+
+        # Observer is allowed; browser Origin is rejected.
+        obs_code, *_ = fetch_metrics('observer')
+        self.assertEqual(obs_code, 200)
+        origin_code, *_ = fetch_metrics('admin', {'Origin': 'https://example.invalid'})
+        self.assertEqual(origin_code, 403)
+
+        # Every emitted log line must be valid JSON with no leaked capabilities/tokens.
+        raw_log = (self.root / 'service.log').read_text()
+        self.assertNotIn(claim['capability'], raw_log)
+        parsed = [json.loads(line) for line in raw_log.splitlines() if line.strip()]
+        http_logs = [entry for entry in parsed if entry.get('event') == 'http_request']
+        self.assertTrue(any(entry.get('request_id') == 'corr-test-123' for entry in http_logs))
+        self.assertTrue(all('ts' in entry and 'event' in entry for entry in parsed))
+
+    def test_broker_cli_init_pki_and_doctor(self):
+        cli = CLI.with_name('broker_cli.py')
+        pki_dir = self.root / 'generated-pki'
+        init = subprocess.run(
+            [sys.executable, '-B', str(cli), 'init-pki',
+             '--out-dir', str(pki_dir), '--worker', 'worker-a[bot]', '--days', '30'],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(init.returncode, 0, init.stderr)
+        data = json.loads(init.stdout)
+        self.assertEqual(pki_dir.stat().st_mode & 0o777, 0o700)
+        for key_path in (data['ca_key'], data['server']['key'], data['scheduler']['key'],
+                         data['observer']['key'], data['workers']['worker-a[bot]']['key']):
+            self.assertEqual(Path(key_path).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(data['principals']), 3)
+
+        self.start()
+        doctor_ok = subprocess.run(
+            [sys.executable, '-B', str(cli), 'doctor', '--config', str(self.path)],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(doctor_ok.returncode, 0, doctor_ok.stdout + doctor_ok.stderr)
+        self.assertTrue(json.loads(doctor_ok.stdout)['ok'])
+
+        # Sidecar presence must fail doctor.
+        sidecar = Path(self.config['state']) / 'queue.sqlite-wal'
+        sidecar.touch()
+        try:
+            doctor_bad = subprocess.run(
+                [sys.executable, '-B', str(cli), 'doctor', '--config', str(self.path)],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(doctor_bad.returncode, 1)
+            report = json.loads(doctor_bad.stdout)
+            self.assertFalse(report['ok'])
+            self.assertTrue(any(f['check'] == 'sqlite_sidecars' for f in report['failures']))
+        finally:
+            sidecar.unlink()
 
 
 if __name__ == '__main__':

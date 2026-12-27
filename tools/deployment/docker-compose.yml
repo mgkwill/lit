@@ -1,0 +1,104 @@
+services:
+  replica:
+    build:
+      context: ../..
+      dockerfile: tools/deployment/Dockerfile
+    command: ["replica", "--config", "/etc/lit-task-broker-replica/config.json"]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 768m
+    volumes:
+      - ${REPLICA_CONFIG_DIR:-./secrets/replica}:/etc/lit-task-broker-replica:ro
+      - replica-state:/var/lib/lit-task-broker-replica
+    tmpfs:
+      - /tmp:mode=0700,size=64m
+    networks:
+      - broker-internal
+    restart: unless-stopped
+
+  broker:
+    build:
+      context: ../..
+      dockerfile: tools/deployment/Dockerfile
+    command: ["serve", "--config", "/etc/lit-task-broker/config.json", "--ready-file", "/var/lib/lit-task-broker/ready.json"]
+    depends_on:
+      - replica
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 768m
+    ports:
+      - "127.0.0.1:19443:19443"
+    volumes:
+      - ${BROKER_CONFIG_DIR:-./secrets/broker}:/etc/lit-task-broker:ro
+      - broker-state:/var/lib/lit-task-broker
+    tmpfs:
+      - /tmp:mode=0700,size=64m
+    networks:
+      - broker-internal
+    restart: unless-stopped
+
+  observer:
+    build:
+      context: ../..
+      dockerfile: tools/deployment/Dockerfile
+    command:
+      [
+        "observer",
+        "--url", "${BROKER_URL:-https://broker:19443}",
+        "--cert", "/etc/lit-task-broker-observer/observer.crt",
+        "--key", "/etc/lit-task-broker-observer/observer.key",
+        "--ca", "/etc/lit-task-broker-observer/ca.crt",
+        "--manifest", "/etc/lit-task-broker-observer/manifest.json",
+        "--github-app", "/etc/lit-task-broker-observer/observer-app.json",
+      ]
+    depends_on:
+      - broker
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    volumes:
+      - ${OBSERVER_CONFIG_DIR:-./secrets/observer}:/etc/lit-task-broker-observer:ro
+    tmpfs:
+      - /tmp:mode=0700,size=16m
+    networks:
+      - broker-internal
+    restart: unless-stopped
+
+  backup:
+    build:
+      context: ../..
+      dockerfile: tools/deployment/Dockerfile
+    command: ["backup", "--config", "/etc/lit-task-broker-backup/config.json"]
+    profiles: ["backup"]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 768m
+    volumes:
+      - ${BACKUP_CONFIG_DIR:-./secrets/backup}:/etc/lit-task-broker-backup:ro
+      - backup-vault:/var/lib/lit-task-broker-backup
+    tmpfs:
+      - /tmp:mode=0700,size=64m
+    networks:
+      - broker-internal
+    restart: "no"
+
+volumes:
+  broker-state:
+  replica-state:
+  backup-vault:
+
+networks:
+  broker-internal:
+    driver: bridge

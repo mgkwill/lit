@@ -1,0 +1,285 @@
+"""Centralized SQLite schema initialization, busy timeout, and mutation revision tracking.
+
+SQLite WAL mode is intentionally NOT used. Authority state relies on rollback
+journal mode with synchronous=FULL so sidecars (-wal, -shm, -journal) remain
+detectable and rejected by checkpoint, replica, and failover invariants.
+"""
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+
+SCHEMA_VERSION = 2
+CORE_SCHEMA_VERSION = 1
+BUSY_TIMEOUT_MS = 5000
+
+CORE_TABLES = (
+    'metadata',
+    'proposals',
+    'actions',
+    'integrations',
+    'events',
+    'tasks',
+    'claims',
+    'task_dependencies',
+    'task_path_hints',
+)
+
+ADMISSION_TABLES = (
+    'publication_jobs',
+    'registration_jobs',
+    'publication_heads',
+)
+
+BROKER_TABLES = CORE_TABLES + ('publications',) + ADMISSION_TABLES
+
+SIDECAR_SUFFIXES = ('-wal', '-shm', '-journal')
+
+_CORE_DDL = """
+CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS proposals (
+    number INTEGER PRIMARY KEY, spec TEXT NOT NULL, phase TEXT NOT NULL,
+    stale_since REAL, entry_id TEXT);
+CREATE TABLE IF NOT EXISTS actions (
+    id INTEGER PRIMARY KEY, number INTEGER NOT NULL, kind TEXT NOT NULL,
+    status TEXT NOT NULL, entry_id TEXT, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS integrations (
+    number INTEGER PRIMARY KEY, receipt TEXT, reason TEXT, retry_after REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY, number INTEGER, kind TEXT NOT NULL,
+    data TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks(task TEXT PRIMARY KEY, generation INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS claims(
+    claim TEXT PRIMARY KEY, task TEXT NOT NULL, generation INTEGER NOT NULL,
+    owner TEXT NOT NULL, base TEXT NOT NULL, phase TEXT NOT NULL,
+    proposal INTEGER UNIQUE, request TEXT UNIQUE NOT NULL, request_spec TEXT NOT NULL,
+    UNIQUE(task,generation));
+CREATE TABLE IF NOT EXISTS task_dependencies(
+    task TEXT NOT NULL, prerequisite TEXT NOT NULL, PRIMARY KEY(task,prerequisite));
+CREATE TABLE IF NOT EXISTS task_path_hints(
+    task TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(task,path));
+"""
+
+_PUBLICATION_DDL = """
+CREATE TABLE IF NOT EXISTS publications(
+    claim TEXT PRIMARY KEY, request TEXT UNIQUE NOT NULL,
+    digest TEXT NOT NULL, phase TEXT NOT NULL, receipt TEXT);
+"""
+
+_ADMISSION_DDL = """
+CREATE TABLE IF NOT EXISTS publication_jobs(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, claim TEXT UNIQUE NOT NULL,
+    owner TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
+    phase TEXT NOT NULL, error TEXT, next_at REAL NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS registration_jobs(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, claim TEXT UNIQUE NOT NULL,
+    owner TEXT NOT NULL, spec TEXT NOT NULL, phase TEXT NOT NULL, error TEXT);
+CREATE TABLE IF NOT EXISTS publication_heads(
+    claim TEXT PRIMARY KEY, head TEXT NOT NULL);
+"""
+
+_BUMP_SQL = (
+    "INSERT INTO metadata(key, value) VALUES ('mutation_revision', '1') "
+    "ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(metadata.value AS INTEGER) + 1 AS TEXT);"
+)
+
+
+def _trigger_ddl(table):
+    if table == 'metadata':
+        return f"""
+CREATE TRIGGER IF NOT EXISTS tr_mutrev_metadata_ins
+AFTER INSERT ON metadata
+WHEN NEW.key != 'mutation_revision'
+BEGIN
+    {_BUMP_SQL}
+END;
+CREATE TRIGGER IF NOT EXISTS tr_mutrev_metadata_upd
+AFTER UPDATE ON metadata
+WHEN NEW.key != 'mutation_revision' OR OLD.key != 'mutation_revision'
+BEGIN
+    {_BUMP_SQL}
+END;
+CREATE TRIGGER IF NOT EXISTS tr_mutrev_metadata_del
+AFTER DELETE ON metadata
+WHEN OLD.key != 'mutation_revision'
+BEGIN
+    {_BUMP_SQL}
+END;
+"""
+    return f"""
+CREATE TRIGGER IF NOT EXISTS tr_mutrev_{table}_ins
+AFTER INSERT ON {table}
+BEGIN
+    {_BUMP_SQL}
+END;
+CREATE TRIGGER IF NOT EXISTS tr_mutrev_{table}_upd
+AFTER UPDATE ON {table}
+BEGIN
+    {_BUMP_SQL}
+END;
+CREATE TRIGGER IF NOT EXISTS tr_mutrev_{table}_del
+AFTER DELETE ON {table}
+BEGIN
+    {_BUMP_SQL}
+END;
+"""
+
+
+def has_sidecars(db_path):
+    path = Path(db_path)
+    return any(path.with_name(path.name + suffix).exists() for suffix in SIDECAR_SUFFIXES)
+
+
+def connect(root, *, readonly=False):
+    root = Path(root)
+    if readonly:
+        path = (root / 'queue.sqlite').resolve()
+        db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)
+    else:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root.chmod(0o700)
+        db = sqlite3.connect(root / 'queue.sqlite')
+    db.row_factory = sqlite3.Row
+    db.execute(f'PRAGMA busy_timeout={BUSY_TIMEOUT_MS}')
+    if not readonly:
+        db.execute('PRAGMA synchronous=FULL')
+    return db
+
+
+def read_journal_mode(db):
+    row = db.execute('PRAGMA journal_mode').fetchone()
+    return row[0].lower() if row and row[0] else ''
+
+
+def read_user_version(db):
+    row = db.execute('PRAGMA user_version').fetchone()
+    return int(row[0]) if row else 0
+
+
+def read_schema_version(db):
+    try:
+        row = db.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if not row:
+        return None
+    try:
+        return int(row[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def read_mutation_revision(db):
+    try:
+        row = db.execute("SELECT value FROM metadata WHERE key='mutation_revision'").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if not row:
+        return None
+    try:
+        return int(row[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def read_mutation_revision_path(db_path):
+    path = Path(db_path)
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute(f'PRAGMA busy_timeout={BUSY_TIMEOUT_MS}')
+        return read_mutation_revision(db)
+
+
+def bump_mutation_revision(db):
+    db.execute(_BUMP_SQL)
+
+
+def _install_triggers(db, tables):
+    existing = {
+        name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    for table in tables:
+        if table in existing:
+            db.executescript(_trigger_ddl(table))
+
+
+def _ensure_metadata_defaults(db, version):
+    db.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('mutation_revision', '0')")
+    current = read_schema_version(db)
+    if current is None:
+        db.execute("INSERT INTO metadata(key, value) VALUES ('schema_version', ?)", (str(version),))
+    elif current < version:
+        db.execute("UPDATE metadata SET value=? WHERE key='schema_version'", (str(version),))
+
+
+def _needs_trigger_install(db, tables):
+    existing_tables = {
+        name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    existing_triggers = {
+        name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
+    }
+    for table in tables:
+        if table not in existing_tables:
+            return True
+        for suffix in ('ins', 'upd', 'del'):
+            if f'tr_mutrev_{table}_{suffix}' not in existing_triggers:
+                return True
+    return False
+
+
+def initialize_core(db):
+    """Initialize core coordinator + ownership tables and mutation triggers once."""
+    if read_journal_mode(db) == 'wal':
+        raise ValueError('SQLite WAL mode is not permitted for broker authority state')
+    current_user_ver = read_user_version(db)
+    current_schema_ver = read_schema_version(db)
+    if (current_user_ver >= CORE_SCHEMA_VERSION
+            and current_schema_ver is not None
+            and current_schema_ver >= CORE_SCHEMA_VERSION
+            and not _needs_trigger_install(db, CORE_TABLES)):
+        return
+    with db:
+        db.executescript(_CORE_DDL)
+        _ensure_metadata_defaults(db, CORE_SCHEMA_VERSION)
+        _install_triggers(db, CORE_TABLES)
+        if current_user_ver < CORE_SCHEMA_VERSION:
+            db.execute(f'PRAGMA user_version={CORE_SCHEMA_VERSION}')
+
+
+def initialize_admission(db):
+    """Initialize admission tables and attach mutation triggers to existing broker tables."""
+    if read_journal_mode(db) == 'wal':
+        raise ValueError('SQLite WAL mode is not permitted for broker authority state')
+    with db:
+        db.executescript(_ADMISSION_DDL)
+        if read_schema_version(db) is None and _table_exists(db, 'metadata'):
+            db.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('mutation_revision', '0')")
+        _install_triggers(db, ('publications',) + ADMISSION_TABLES)
+
+
+def _table_exists(db, table):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone() is not None
+
+
+def initialize_broker(db):
+    """Initialize full broker schema, triggers, and metadata under the exclusive authority lock."""
+    if read_journal_mode(db) == 'wal':
+        raise ValueError('SQLite WAL mode is not permitted for broker authority state')
+    previous_version = read_schema_version(db)
+    with db:
+        db.executescript(_CORE_DDL)
+        db.executescript(_PUBLICATION_DDL)
+        db.executescript(_ADMISSION_DDL)
+        _ensure_metadata_defaults(db, SCHEMA_VERSION)
+        _install_triggers(db, BROKER_TABLES)
+        # If upgrading from an older schema version that predates mutation_revision,
+        # advance the revision so the next replica sync uploads the upgraded schema.
+        if previous_version is not None and previous_version < SCHEMA_VERSION:
+            bump_mutation_revision(db)
+        if read_user_version(db) < SCHEMA_VERSION:
+            db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+    return read_mutation_revision(db)

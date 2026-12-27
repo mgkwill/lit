@@ -209,6 +209,157 @@ class ReplicaTests(unittest.TestCase):
             self.assertEqual(authority.call('/head')['epoch'],3)
             self.assertFalse(saved.exists())
 
+    def test_mutation_gated_sync_skips_clean_reads_and_triggers_on_writes(self):
+        import broker_db
+        broker_root = self.path.parent
+        with queue.database(broker_root) as db:
+            broker_db.initialize_broker(db)
+            self.assertNotEqual(broker_db.read_journal_mode(db), 'wal')
+            initial_rev = broker_db.read_mutation_revision(db)
+            self.assertIsNotNone(initial_rev)
+
+        class LocalClient:
+            def call(inner, route, data=None, epoch=None, revision=None, binary=False):
+                return self.authority.request('primary', route, data or b'', epoch or 1, revision if revision is not None else 0)
+        with patch.object(replica, 'Client', return_value=LocalClient()):
+            client_replica = replica.BrokerReplica({'url': 'https://replica.invalid', 'ca': str(self.root / 'ca'), 'cert': str(self.root / 'c'), 'key': str(self.root / 'k'), 'actor': 'primary'}, broker_root)
+        # Re-bootstrap replica with the upgraded broker schema snapshot.
+        (self.root/'replica-mut').mkdir()
+        self.authority = replica.Authority(self.root/'replica-mut', BINDING, lambda: self.provider,
+                                           lambda: ('read-only-fixture', 100), lambda: ('broker-read-only', 100))
+        self.authority.request('manager', '/bootstrap', b'{"holder":"primary"}\n' + self.path.read_bytes(), 0, -1)
+        client_replica.state = self.authority.request('primary', '/head', b'', 1, 0)
+
+        # First sync performs a backup to establish the baseline revision.
+        backup_calls = 0
+        orig_connect = replica.sqlite3.connect
+
+        class ConnProxy:
+            def __init__(self, inner):
+                object.__setattr__(self, '_inner', inner)
+
+            def backup(self, target, *a, **kw):
+                nonlocal backup_calls
+                backup_calls += 1
+                return self._inner.backup(target._inner if isinstance(target, ConnProxy) else target, *a, **kw)
+
+            def __enter__(self):
+                return self._inner.__enter__()
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def __setattr__(self, name, value):
+                return setattr(self._inner, name, value)
+
+        def counting_connect(*args, **kwargs):
+            return ConnProxy(orig_connect(*args, **kwargs))
+
+        with patch.object(replica.sqlite3, 'connect', side_effect=counting_connect):
+            self.assertTrue(client_replica.sync())
+            self.assertEqual(backup_calls, 1)
+            uploads_after_baseline = client_replica.sync_uploads
+            rev_after_baseline = client_replica.state['revision']
+
+            # Pure read GET (no mutations) MUST skip sqlite3.backup().
+            with closing(broker_db.connect(broker_root, readonly=True)) as db:
+                _ = db.execute('SELECT * FROM proposals').fetchall()
+            self.assertFalse(client_replica.sync())
+            self.assertFalse(client_replica.sync())
+            self.assertEqual(backup_calls, 1)
+            self.assertEqual(client_replica.sync_skips, 2)
+
+            # Forced pre-provider sync MUST execute sqlite3.backup() even when clean.
+            self.assertTrue(client_replica.sync(force=True))
+            self.assertEqual(backup_calls, 2)
+
+            # Mutation MUST bump mutation_revision and trigger backup + upload.
+            with queue.database(broker_root) as db, db:
+                db.execute("INSERT INTO metadata VALUES ('test_marker', 'v1')")
+                self.assertGreater(broker_db.read_mutation_revision(db), initial_rev)
+            self.assertTrue(client_replica.sync())
+            self.assertEqual(backup_calls, 3)
+            self.assertEqual(client_replica.sync_uploads, uploads_after_baseline + 1)
+            self.assertEqual(client_replica.state['revision'], rev_after_baseline + 1)
+
+            # Another clean sync skips again.
+            self.assertFalse(client_replica.sync())
+            self.assertEqual(backup_calls, 3)
+            self.assertEqual(client_replica.sync_skips, 3)
+
+            # Pending buffered snapshot MUST flush before skipping.
+            client_replica.pending = self.path.read_bytes()
+            with queue.database(broker_root) as db, db:
+                db.execute("UPDATE metadata SET value='v2' WHERE key='test_marker'")
+            self.assertTrue(client_replica.sync())
+            self.assertEqual(backup_calls, 4)
+
+            # Regressed mutation_revision MUST fail closed with ReplicaUnavailable.
+            with closing(orig_connect(self.path)) as db, db:
+                db.execute("UPDATE metadata SET value='0' WHERE key='mutation_revision'")
+            with self.assertRaises(replica.ReplicaUnavailable):
+                client_replica.sync()
+
+    def test_mutation_revision_triggers_cover_every_broker_table(self):
+        import broker_db
+        tmp_dir = self.root / 'trigger-check'
+        with queue.database(tmp_dir) as db:
+            broker_db.initialize_broker(db)
+            def rev():
+                return broker_db.read_mutation_revision(db)
+
+            last = rev()
+            mutations = [
+                ("INSERT INTO metadata VALUES ('k1','v1')", ()),
+                ("UPDATE metadata SET value='v2' WHERE key='k1'", ()),
+                ("DELETE FROM metadata WHERE key='k1'", ()),
+                ("INSERT INTO proposals VALUES (1,'{}','registered',NULL,NULL)", ()),
+                ("UPDATE proposals SET phase='queued' WHERE number=1", ()),
+                ("DELETE FROM proposals WHERE number=1", ()),
+                ("INSERT INTO actions VALUES (1,1,'enqueue','pending',NULL,0.0)", ()),
+                ("UPDATE actions SET status='observed' WHERE id=1", ()),
+                ("DELETE FROM actions WHERE id=1", ()),
+                ("INSERT INTO integrations VALUES (1,NULL,'pending',0.0)", ()),
+                ("UPDATE integrations SET reason='done' WHERE number=1", ()),
+                ("DELETE FROM integrations WHERE number=1", ()),
+                ("INSERT INTO events VALUES (1,1,'kind','{}',0.0)", ()),
+                ("UPDATE events SET kind='kind2' WHERE id=1", ()),
+                ("DELETE FROM events WHERE id=1", ()),
+                ("INSERT INTO tasks VALUES ('t1',1)", ()),
+                ("UPDATE tasks SET generation=2 WHERE task='t1'", ()),
+                ("DELETE FROM tasks WHERE task='t1'", ()),
+                ("INSERT INTO claims VALUES ('" + 'a'*32 + "','t1',1,'w','"+'b'*40+"','active',NULL,'r1','[]')", ()),
+                ("UPDATE claims SET phase='revoked' WHERE claim='" + 'a'*32 + "'", ()),
+                ("DELETE FROM claims WHERE claim='" + 'a'*32 + "'", ()),
+                ("INSERT INTO task_dependencies VALUES ('t2','t1')", ()),
+                ("UPDATE task_dependencies SET prerequisite='t3' WHERE task='t2'", ()),
+                ("DELETE FROM task_dependencies WHERE task='t2'", ()),
+                ("INSERT INTO task_path_hints VALUES ('t1','a/b')", ()),
+                ("UPDATE task_path_hints SET path='a/c' WHERE task='t1'", ()),
+                ("DELETE FROM task_path_hints WHERE task='t1'", ()),
+                ("INSERT INTO publications VALUES ('" + 'a'*32 + "','r1','d1','pending',NULL)", ()),
+                ("UPDATE publications SET phase='published' WHERE claim='" + 'a'*32 + "'", ()),
+                ("DELETE FROM publications WHERE claim='" + 'a'*32 + "'", ()),
+                ("INSERT INTO publication_jobs(claim,owner,digest,payload,phase,error,next_at) VALUES ('" + 'a'*32 + "','w','d1','{}','queued',NULL,0)", ()),
+                ("UPDATE publication_jobs SET phase='running' WHERE claim='" + 'a'*32 + "'", ()),
+                ("DELETE FROM publication_jobs WHERE claim='" + 'a'*32 + "'", ()),
+                ("INSERT INTO registration_jobs(claim,owner,spec,phase,error) VALUES ('" + 'a'*32 + "','w','{}','queued',NULL)", ()),
+                ("UPDATE registration_jobs SET phase='done' WHERE claim='" + 'a'*32 + "'", ()),
+                ("DELETE FROM registration_jobs WHERE claim='" + 'a'*32 + "'", ()),
+                ("INSERT INTO publication_heads VALUES ('" + 'a'*32 + "','" + 'c'*40 + "')", ()),
+                ("UPDATE publication_heads SET head='" + 'd'*40 + "' WHERE claim='" + 'a'*32 + "'", ()),
+                ("DELETE FROM publication_heads WHERE claim='" + 'a'*32 + "'", ()),
+            ]
+            for sql, params in mutations:
+                with db:
+                    db.execute(sql, params)
+                current = rev()
+                self.assertGreater(current, last, f'mutation_revision did not bump for: {sql}')
+                last = current
+
 
 if __name__=='__main__':
     unittest.main()

@@ -24,23 +24,22 @@ class Rejected(RuntimeError):
         super().__init__(code)
 
 
-def initialize(db):
-    db.execute('''CREATE TABLE IF NOT EXISTS publication_jobs(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, claim TEXT UNIQUE NOT NULL,
-        owner TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
-        phase TEXT NOT NULL, error TEXT, next_at REAL NOT NULL DEFAULT 0)''')
-    db.execute("""CREATE TABLE IF NOT EXISTS registration_jobs(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, claim TEXT UNIQUE NOT NULL,
-        owner TEXT NOT NULL, spec TEXT NOT NULL, phase TEXT NOT NULL, error TEXT)""")
-    db.execute('''CREATE TABLE IF NOT EXISTS publication_heads(
-        claim TEXT PRIMARY KEY, head TEXT NOT NULL)''')
+def classify_inflight(db):
     # Published receipts are authoritative; everything else running at restart
-    # is uncertain. Queued jobs have no external intent and remain executable.
+    # or shutdown drain is uncertain. Queued jobs have no external intent and
+    # remain executable.
     with db:
-        db.execute("""UPDATE publication_jobs SET phase=CASE WHEN EXISTS(
+        cursor = db.execute("""UPDATE publication_jobs SET phase=CASE WHEN EXISTS(
             SELECT 1 FROM publications p WHERE p.claim=publication_jobs.claim
             AND p.phase='published' AND p.digest=publication_jobs.digest) THEN 'done' ELSE 'unknown' END,
             error='publication_outcome_unknown' WHERE phase='running'""")
+    return cursor.rowcount
+
+
+def initialize(db):
+    import broker_db
+    broker_db.initialize_admission(db)
+    classify_inflight(db)
 
 
 def request(body):

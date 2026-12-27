@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import ssl
 import socket
@@ -19,6 +20,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener
 
+import broker_db
+import broker_observability as obs
 import github_queue_coordinator as queue
 from github_app_credentials import InstallationToken
 from task_broker_checkpoint import staging_file, verify_checkpoint
@@ -60,6 +63,7 @@ class Authority:
     def db(self):
         db = sqlite3.connect(self.root / 'replica.sqlite')
         db.row_factory = sqlite3.Row
+        db.execute(f'PRAGMA busy_timeout={broker_db.BUSY_TIMEOUT_MS}')
         db.execute('PRAGMA synchronous=FULL')
         return db
 
@@ -208,9 +212,23 @@ class BrokerReplica:
     def __init__(self, settings, root):
         self.client = Client(settings)
         self.actor = settings['actor']
-        self.root = root
+        self.root = Path(root)
         self.state = None
         self.pending = None
+        self._last_synced_revision = None
+        self._last_synced_stat = None
+        self.sync_backups = 0
+        self.sync_uploads = 0
+        self.sync_skips = 0
+        self.sync_errors = 0
+
+    def stats(self):
+        return {
+            'backups': self.sync_backups,
+            'uploads': self.sync_uploads,
+            'skips': self.sync_skips,
+            'errors': self.sync_errors,
+        }
 
     def restore(self, manifest):
         head = self.client.call('/head')
@@ -233,6 +251,8 @@ class BrokerReplica:
             finally:
                 os.close(directory)
         self.state = head
+        self._last_synced_revision = None
+        self._last_synced_stat = None
 
     def confirm(self):
         if self.pending is not None:
@@ -243,24 +263,68 @@ class BrokerReplica:
     def flush(self):
         if self.pending is None:
             return
-        result = self.send('/checkpoint',self.pending)
+        try:
+            result = self.send('/checkpoint',self.pending)
+        except BaseException:
+            self.sync_errors += 1
+            raise
         if (result['epoch'] != self.state['epoch'] or result['holder'] != self.actor
                 or result['sha256'] != digest(self.pending)):
+            self.sync_errors += 1
             raise ReplicaUnavailable('replica acknowledged different authority')
         self.state = result
         self.pending = None
+        self.sync_uploads += 1
 
-    def sync(self):
+    def _file_signature(self, path):
+        info = path.stat()
+        return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+    def sync(self, *, force=False):
         self.flush()
-        with tempfile.TemporaryDirectory(dir=self.root) as directory:
-            path = Path(directory)/'snapshot.sqlite'
-            with closing(sqlite3.connect(self.root/'queue.sqlite')) as source, closing(sqlite3.connect(path)) as target:
-                source.backup(target)
-            self.pending = path.read_bytes()
-        if digest(self.pending) == self.state['sha256']:
-            self.pending = None
-        else:
-            self.flush()
+        db_path = self.root / 'queue.sqlite'
+        # Check mutation_revision and file identity before executing a full backup.
+        # Pure read GETs and no-op ticks skip sqlite3.backup() safely.
+        rev_before = None
+        sig_before = None
+        try:
+            if not broker_db.has_sidecars(db_path):
+                rev_before = broker_db.read_mutation_revision_path(db_path)
+                sig_before = self._file_signature(db_path)
+        except (OSError, sqlite3.Error):
+            rev_before = None
+            sig_before = None
+        if (rev_before is not None and self._last_synced_revision is not None
+                and rev_before < self._last_synced_revision):
+            self.sync_errors += 1
+            raise ReplicaUnavailable('local mutation revision regressed')
+        if (not force and self.pending is None
+                and rev_before is not None and sig_before is not None
+                and rev_before == self._last_synced_revision
+                and sig_before == self._last_synced_stat):
+            self.sync_skips += 1
+            return False
+        try:
+            with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                path = Path(directory)/'snapshot.sqlite'
+                with closing(sqlite3.connect(db_path)) as source, closing(sqlite3.connect(path)) as target:
+                    source.execute(f'PRAGMA busy_timeout={broker_db.BUSY_TIMEOUT_MS}')
+                    source.backup(target)
+                self.pending = path.read_bytes()
+            self.sync_backups += 1
+            if digest(self.pending) == self.state['sha256']:
+                self.pending = None
+            else:
+                self.flush()
+            if rev_before is not None and sig_before is not None:
+                self._last_synced_revision = rev_before
+                self._last_synced_stat = sig_before
+            return True
+        except ReplicaUnavailable:
+            raise
+        except (OSError, sqlite3.Error):
+            self.sync_errors += 1
+            raise
 
     def send(self, path, data=None):
         return self.client.call(path,data,epoch=self.state['epoch'],revision=self.state['revision'])
@@ -278,14 +342,20 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def dispatch(self):
-        actor = self.server.actors.get(digest(self.connection.getpeercert(binary_form=True)))
-        if actor is None or self.headers.get('Origin'):
-            return self.reply(403,{'error':'forbidden'})
-        get = ('/head','/snapshot','/backup','/reader','/broker-reader')
-        post = ('/bootstrap','/checkpoint','/promote','/provider')
-        if self.path not in (get if self.command=='GET' else post):
-            return self.reply(404,{'error':'unknown_replica_operation'})
+        started = time.monotonic()
+        request_id = obs.normalize_request_id(self.headers.get('X-Request-ID'))
+        self._request_id = request_id
+        self._response_status = None
+        self._error_code = None
+        actor = None
         try:
+            actor = self.server.actors.get(digest(self.connection.getpeercert(binary_form=True)))
+            if actor is None or self.headers.get('Origin'):
+                return self.reply(403,{'error':'forbidden'})
+            get = ('/head','/snapshot','/backup','/reader','/broker-reader')
+            post = ('/bootstrap','/checkpoint','/promote','/provider')
+            if self.path not in (get if self.command=='GET' else post):
+                return self.reply(404,{'error':'unknown_replica_operation'})
             length = int(self.headers.get('Content-Length','0'))
             if not 0<=length<=MAX_SNAPSHOT or len(self.headers.get_all('Content-Length',[]))>1 or self.headers.get('Transfer-Encoding'):
                 raise Rejected('invalid replica request length')
@@ -301,13 +371,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(409,{'error':'replica_request_rejected'})
         except (OSError,RuntimeError):
             return self.reply(503,{'error':'replica_unavailable'})
+        finally:
+            obs.log_event(
+                'replica_http_request',
+                request_id=request_id,
+                method=self.command,
+                route=urlsplit(self.path).path,
+                status=self._response_status or 500,
+                actor=actor or 'anonymous',
+                duration_ms=round((time.monotonic() - started) * 1000.0, 3),
+                error=self._error_code,
+            )
 
     def reply(self, code, data, provider=False):
+        self._response_status = code
+        if isinstance(data, dict) and 'error' in data:
+            self._error_code = data['error']
         raw = data if isinstance(data,bytes) else queue.encoded(data).encode()
         self.send_response(code)
         self.send_header('Content-Type','application/octet-stream' if isinstance(data,bytes) else 'application/json')
         self.send_header('Content-Length',str(len(raw)))
         self.send_header('Cache-Control','no-store')
+        self.send_header('X-Request-ID', getattr(self, '_request_id', ''))
         if provider:
             self.send_header('X-Lit-Provider','github')
         self.end_headers()
@@ -369,6 +454,10 @@ def main():
     with state_lock(root,'replica-service.lock','replica already running'), Server((config['listen'],config['port']),Handler) as server:
         server.tls = ctx
         server.slots = threading.BoundedSemaphore(16)
+        server.handshake_slots = threading.BoundedSemaphore(8)
+        server.handshake_timeout = config.get('handshake_timeout_seconds', 5.0)
+        server.request_timeout = config.get('request_timeout_seconds', 30.0)
+        server.stopping = threading.Event()
         if quorum:
             from task_broker_quorum import EtcdStore, QuorumAuthority
             server.authority = QuorumAuthority(root,config['manifest'],EtcdStore(quorum,repo),
@@ -376,8 +465,36 @@ def main():
         else:
             server.authority = Authority(root,config['manifest'],github,reader,broker_reader)
         server.actors = config['actors']
+        pending_signals = {'stop': False}
+
+        def _on_stop(signum, frame):
+            pending_signals['stop'] = True
+
+        prev_term = signal.signal(signal.SIGTERM, _on_stop)
+        prev_int = signal.signal(signal.SIGINT, _on_stop)
         print(json.dumps({'port':server.server_port}),flush=True)
-        server.serve_forever()
+        shutdown_timeout = float(config.get('shutdown_timeout_seconds', 10.0))
+        try:
+            server.timeout = 0.1
+            while not server.stopping.is_set():
+                if pending_signals['stop']:
+                    server.stopping.set()
+                    break
+                server.handle_request()
+        except KeyboardInterrupt:
+            server.stopping.set()
+        finally:
+            # Ordered shutdown: (1) stop admission, (2) drain in-flight requests,
+            # (3) close sockets/DB handles, (4) release replica-service.lock last.
+            server.stopping.set()
+            try:
+                server.socket.close()
+            except OSError:
+                pass
+            drained = server.drain_connections(timeout=shutdown_timeout)
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+            obs.log_event('shutdown_complete', service='lit-task-broker-replica', drained=drained)
     return 0
 
 

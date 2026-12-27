@@ -1,0 +1,25 @@
+FROM python:3.12-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git openssl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 lit-task-broker \
+    && useradd --system --uid 10001 --gid lit-task-broker --home-dir /var/lib/lit-task-broker --shell /usr/sbin/nologin lit-task-broker \
+    && mkdir -p /var/lib/lit-task-broker /etc/lit-task-broker \
+    && chown 10001:10001 /var/lib/lit-task-broker \
+    && chmod 0700 /var/lib/lit-task-broker /etc/lit-task-broker
+
+WORKDIR /opt/openlit-broker
+COPY pyproject.toml ./
+COPY tools/ ./tools/
+
+RUN pip install --no-cache-dir --no-build-isolation .
+
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+
+USER lit-task-broker
+WORKDIR /var/lib/lit-task-broker
+
+ENTRYPOINT ["lit-broker"]
+CMD ["serve", "--config", "/etc/lit-task-broker/config.json", "--ready-file", "/var/lib/lit-task-broker/ready.json"]

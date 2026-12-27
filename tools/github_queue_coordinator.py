@@ -570,27 +570,10 @@ def writer(root):
 
 @contextmanager
 def database(root):
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root.chmod(0o700)
-    db = sqlite3.connect(root / "queue.sqlite")
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA synchronous=FULL")
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS proposals (
-            number INTEGER PRIMARY KEY, spec TEXT NOT NULL, phase TEXT NOT NULL,
-            stale_since REAL, entry_id TEXT);
-        CREATE TABLE IF NOT EXISTS actions (
-            id INTEGER PRIMARY KEY, number INTEGER NOT NULL, kind TEXT NOT NULL,
-            status TEXT NOT NULL, entry_id TEXT, created REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS integrations (
-            number INTEGER PRIMARY KEY, receipt TEXT, reason TEXT, retry_after REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS events (
-            id INTEGER PRIMARY KEY, number INTEGER, kind TEXT NOT NULL,
-            data TEXT NOT NULL, created REAL NOT NULL);
-    """)
-    ownership.initialize(db)
+    import broker_db
+    db = broker_db.connect(root)
     try:
+        broker_db.initialize_core(db)
         yield db
     finally:
         db.close()

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openlit-broker"
+version = "0.1.1"
+description = "Authenticated task and merge-queue broker for OpenLit (MIT-derived)"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+lit-broker = "broker_cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "tools" }
+py-modules = [
+    "broker_admission",
+    "broker_cli",
+    "broker_db",
+    "broker_observability",
+    "github_app_credentials",
+    "github_queue_coordinator",
+    "task_broker",
+    "task_broker_checkpoint",
+    "task_broker_client",
+    "task_broker_failover",
+    "task_broker_freeze_proposal",
+    "task_broker_policy_observer",
+    "task_broker_quorum",
+    "task_broker_quorum_backup",
+    "task_broker_quorum_backup_job",
+    "task_broker_renew_client",
+    "task_broker_replica",
+    "task_broker_workspace",
+    "task_ownership",
+]
