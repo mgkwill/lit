@@ -27,7 +27,10 @@ pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, 
     let head_state = read_head_state(&repo_root)?;
     let (active_branch, old_head) = match &head_state {
         HeadState::Attached { branch, target } => (Some(branch.as_str()), target.clone()),
-        HeadState::Detached { target } => (None, target.clone()),
+        HeadState::Detached { target } => {
+            super::transaction::require_inactive(&repo_root, "resetting on a detached HEAD")?;
+            (None, target.clone())
+        }
         HeadState::Unborn { branch } => {
             return Err(format!("Branch '{branch}' does not have any commits yet").into());
         }

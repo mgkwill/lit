@@ -220,7 +220,12 @@ pub(super) fn switch_commit(
                 restored &= fs::remove_file(target).is_ok();
             }
             if let Some(backup) = backup {
-                restored &= fs::rename(backup, target).is_ok();
+                // H5: Never overwrite a target recreated concurrently after displacement.
+                if target.symlink_metadata().is_ok() {
+                    restored = false;
+                } else {
+                    restored &= fs::rename(backup, target).is_ok();
+                }
             }
         }
         for dir in created_dirs.into_iter().rev() {
@@ -490,7 +495,12 @@ pub(super) fn transition_tree(
                 restored &= fs::remove_file(target).is_ok();
             }
             if let Some(backup) = backup {
-                restored &= fs::rename(backup, target).is_ok();
+                // H5: Never overwrite a target recreated concurrently after displacement.
+                if target.symlink_metadata().is_ok() {
+                    restored = false;
+                } else {
+                    restored &= fs::rename(backup, target).is_ok();
+                }
             }
         }
         for dir in created_dirs.into_iter().rev() {
@@ -654,13 +664,13 @@ fn install_checkout(
         } else {
             None
         };
-        let backup = old.map(|_| staging.path().join(format!("old-{number}")));
+        let backup = old.map(|e| (staging.path().join(format!("old-{number}")), e.clone()));
         changes.push((target, incoming, backup));
     }
 
     let index_path = metadata.join("index");
     let old_index = fs::read(&index_path).map_err(io_error)?;
-    let mut applied = Vec::new();
+    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, bool)> = Vec::new();
     let mut created_dirs = Vec::new();
     let result = (|| {
         for (target, incoming, backup) in &changes {
@@ -670,10 +680,25 @@ fn install_checkout(
                 fs::create_dir(dir).map_err(io_error)?;
                 created_dirs.push(dir.to_owned());
             }
-            if let Some(backup) = backup {
-                fs::rename(target, backup).map_err(io_error)?;
+            if let Some((bpath, expected)) = backup {
+                fs::rename(target, bpath).map_err(io_error)?;
+                applied.push((target, Some(bpath), false));
+                let displaced = working_bytes(bpath, &expected.mode).map_err(|_| {
+                    format!(
+                        "Path '{}' changed concurrently during update; rolling back",
+                        target.display()
+                    )
+                })?;
+                if Object::Blob(Blob::new(displaced)).hash() != expected.hash {
+                    return Err(format!(
+                        "Path '{}' changed concurrently during update; rolling back",
+                        target.display()
+                    )
+                    .into());
+                }
+            } else {
+                applied.push((target, None, false));
             }
-            applied.push((target, backup, false));
             if let Some(incoming) = incoming {
                 // Do not overwrite a path created since preflight.
                 fs::hard_link(incoming, target).map_err(io_error)?;
@@ -696,7 +721,12 @@ fn install_checkout(
                 restored &= fs::remove_file(target).is_ok();
             }
             if let Some(backup) = backup {
-                restored &= fs::rename(backup, target).is_ok();
+                // H5: Never overwrite a target recreated concurrently after displacement.
+                if target.symlink_metadata().is_ok() {
+                    restored = false;
+                } else {
+                    restored &= fs::rename(backup, target).is_ok();
+                }
             }
         }
         for dir in created_dirs.into_iter().rev() {

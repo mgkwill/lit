@@ -282,6 +282,11 @@ fn resolve_manual(
         perms: Option<u32>,
     }
 
+    if !root.join(".lit").join("index").exists() {
+        return Err(
+            "Staging index (.lit/index) is missing; refusing to record manual resolution".into(),
+        );
+    }
     let original = super::merge::entries(store, &read_tree(store, &state.head)?)?;
     let mut index = Index::load(root)?;
     let mut new_entries = Vec::with_capacity(resolved.len());

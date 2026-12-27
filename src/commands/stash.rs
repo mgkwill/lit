@@ -329,7 +329,12 @@ fn restore_head_verified(
                 restored &= fs::remove_file(target).is_ok();
             }
             if let Some(backup) = backup {
-                restored &= fs::rename(backup, target).is_ok();
+                // H5: Never overwrite a target recreated concurrently after displacement.
+                if target.symlink_metadata().is_ok() {
+                    restored = false;
+                } else {
+                    restored &= fs::rename(backup, target).is_ok();
+                }
             }
         }
         for dir in created_dirs.into_iter().rev() {
@@ -420,6 +425,12 @@ fn stash_push(repo_root: &Path, message: Option<String>) -> Result<StashResponse
         timestamp: chrono::Utc::now().timestamp(),
     };
 
+    // H6: Load & validate existing `.lit/stash` and serialize the new entry BEFORE touching worktree.
+    let mut stash_list = StashList::load(repo_root)?;
+    stash_list.entries.push(entry);
+    let _serialized = serde_json::to_vec_pretty(&stash_list)
+        .map_err(|e| format!("Failed to serialize stash: {}", e))?;
+
     // Restore working tree and index to HEAD while verifying each displaced file still
     // matches the exact snapshot captured into `worktree_tree` (preventing concurrent-save loss).
     restore_head_verified(
@@ -430,9 +441,11 @@ fn stash_push(repo_root: &Path, message: Option<String>) -> Result<StashResponse
         &head_tree_hash,
     )?;
 
-    let mut stash_list = StashList::load(repo_root)?;
-    stash_list.entries.push(entry);
-    stash_list.save(repo_root)?;
+    stash_list.save(repo_root).map_err(|e| {
+        format!(
+            "{e}; stash objects are preserved in object store (worktree_tree={worktree_tree_hash}, index_tree={index_tree_hash})"
+        )
+    })?;
 
     let index = stash_list.entries.len() - 1;
     Ok(StashResponse::Push {
@@ -571,9 +584,11 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
             path: String,
             mode: String,
             bytes: Vec<u8>,
+            expected_before: Option<(String, Vec<u8>)>,
         },
         Remove {
             path: String,
+            expected_before: Option<(String, Vec<u8>)>,
         },
     }
 
@@ -610,8 +625,12 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
                             path: path.clone(),
                             mode,
                             bytes,
+                            expected_before: cur_disk,
                         }),
-                        None => disk_writes.push(DiskWrite::Remove { path: path.clone() }),
+                        None => disk_writes.push(DiskWrite::Remove {
+                            path: path.clone(),
+                            expected_before: cur_disk,
+                        }),
                     }
                 } else {
                     // Attempt clean 3-way text merge when all three sides are regular UTF-8 text.
@@ -626,6 +645,7 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
                             path: path.clone(),
                             mode,
                             bytes,
+                            expected_before: cur_disk,
                         }),
                         None => {
                             conflicts.push(format!("{path} (working tree conflict)"));
@@ -673,7 +693,12 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
     let mut staged_ops = Vec::with_capacity(disk_writes.len());
     for (number, op) in disk_writes.into_iter().enumerate() {
         match op {
-            DiskWrite::Write { path, mode, bytes } => {
+            DiskWrite::Write {
+                path,
+                mode,
+                bytes,
+                expected_before,
+            } => {
                 let target = safe_path(repo_root, &path)?;
                 if target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                     return Err(
@@ -682,22 +707,21 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
                 }
                 let prepared = staging.path().join(format!("new-{number}"));
                 super::worktree::materialize(&prepared, &mode, &bytes)?;
-                let backup = target
-                    .symlink_metadata()
-                    .is_ok()
+                let backup = expected_before
+                    .is_some()
                     .then(|| staging.path().join(format!("old-{number}")));
-                let cur_expected = read_disk_state(&target)?;
-                staged_ops.push((path, target, Some(prepared), backup, cur_expected));
+                staged_ops.push((path, target, Some(prepared), backup, expected_before));
             }
-            DiskWrite::Remove { path } => {
+            DiskWrite::Remove {
+                path,
+                expected_before,
+            } => {
                 let target = safe_path(repo_root, &path)?;
-                let backup = target
-                    .symlink_metadata()
-                    .is_ok()
+                let backup = expected_before
+                    .is_some()
                     .then(|| staging.path().join(format!("old-{number}")));
                 if backup.is_some() {
-                    let cur_expected = read_disk_state(&target)?;
-                    staged_ops.push((path, target, None, backup, cur_expected));
+                    staged_ops.push((path, target, None, backup, expected_before));
                 }
             }
         }
@@ -754,7 +778,12 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
                 restored &= fs::remove_file(target).is_ok();
             }
             if let Some(backup) = backup {
-                restored &= fs::rename(backup, target).is_ok();
+                // H5: Never overwrite a target recreated concurrently after displacement.
+                if target.symlink_metadata().is_ok() {
+                    restored = false;
+                } else {
+                    restored &= fs::rename(backup, target).is_ok();
+                }
             }
         }
         for dir in created_dirs.into_iter().rev() {
