@@ -86,28 +86,40 @@ enum Commands {
         oneline: bool,
     },
 
-    /// List, create, or delete branches
+    /// List, create, rename, or delete branches
     Branch {
-        /// Branch name to create
+        /// Branch name to create, delete, or rename
         name: Option<String>,
+
+        /// New branch name when renaming with -m
+        new_name: Option<String>,
 
         /// Delete branch
         #[arg(short, long)]
         delete: bool,
 
-        /// List all branches
+        /// List all branches (including remotes)
         #[arg(short, long)]
         all: bool,
+
+        /// Rename a branch
+        #[arg(short = 'm', long = "move", conflicts_with = "delete")]
+        rename: bool,
     },
 
     /// Switch branches or restore working tree files
     Checkout {
-        /// Branch or commit to checkout
-        target: String,
+        /// Branch, commit, or ref to checkout
+        #[arg(required_unless_present = "paths")]
+        target: Option<String>,
 
         /// Create new branch
         #[arg(short, long)]
         b: bool,
+
+        /// File paths to restore (after --)
+        #[arg(last = true)]
+        paths: Vec<String>,
     },
 
     /// Join two or more development histories together
@@ -120,8 +132,24 @@ enum Commands {
         #[arg(long, default_value = "recursive")]
         strategy: Option<String>,
 
+        /// Write conflict markers (<<<<<<<, =======, >>>>>>>) into conflicting UTF-8 text files
+        #[arg(long)]
+        markers: bool,
+
+        /// Always create a merge commit even when a fast-forward is possible
+        #[arg(long)]
+        no_ff: bool,
+
+        /// Refuse to merge unless a fast-forward is possible
+        #[arg(long, conflicts_with = "no_ff")]
+        ff_only: bool,
+
+        /// Custom merge commit message
+        #[arg(short, long)]
+        message: Option<String>,
+
         /// Abort the active merge and restore its changes
-        #[arg(long, conflicts_with_all = ["branch", "strategy"])]
+        #[arg(long, conflicts_with_all = ["branch", "strategy", "markers", "no_ff", "ff_only", "message"])]
         abort: bool,
     },
 
@@ -138,12 +166,16 @@ enum Commands {
         #[arg(long)]
         all: bool,
 
+        /// Accept manual working-tree edits after removing conflict markers
+        #[arg(long, conflicts_with_all = ["strategy", "finish"])]
+        manual: bool,
+
         /// Finalize merge after resolving all conflicts
         #[arg(long = "continue", visible_alias = "finish")]
         finish: bool,
 
         /// Abort the active merge and restore its changes
-        #[arg(long, conflicts_with_all = ["file", "strategy", "all", "finish"])]
+        #[arg(long, conflicts_with_all = ["file", "strategy", "all", "manual", "finish"])]
         abort: bool,
     },
 
@@ -313,7 +345,8 @@ enum Commands {
     /// Rebase current branch onto another base
     Rebase {
         /// Base branch or commit
-        base: String,
+        #[arg(required_unless_present_any = ["abort", "cont"])]
+        base: Option<String>,
 
         /// Interactive rebase
         #[arg(short, long)]
@@ -328,7 +361,7 @@ enum Commands {
         abort: bool,
 
         /// Continue a paused rebase
-        #[arg(long, name = "continue")]
+        #[arg(long = "continue")]
         cont: bool,
     },
 
@@ -853,21 +886,41 @@ fn run() {
         Commands::Commit { message, author } => run!(commands::commit::execute(message, author)),
         Commands::Status => run!(commands::status::execute()),
         Commands::Log { count, oneline } => run!(commands::log::execute(count, oneline)),
-        Commands::Branch { name, delete, all } => {
-            run!(commands::branch::execute(name, delete, all))
+        Commands::Branch {
+            name,
+            new_name,
+            delete,
+            all,
+            rename,
+        } => {
+            run!(commands::branch::execute_with_options(
+                name, new_name, delete, all, rename
+            ))
         }
-        Commands::Checkout { target, b } => run!(commands::checkout::execute(target, b)),
+        Commands::Checkout { target, b, paths } => {
+            run!(commands::checkout::execute_with_paths(target, b, paths))
+        }
         Commands::Merge {
             branch,
             strategy,
+            markers,
+            no_ff,
+            ff_only,
+            message,
             abort,
         } => {
             if abort {
                 run!(commands::merge::abort())
             } else {
-                run!(commands::merge::execute(
+                run!(commands::merge::execute_with_options(
                     branch.expect("branch required for merge"),
-                    strategy
+                    strategy,
+                    commands::merge::MergeOptions {
+                        markers,
+                        no_ff,
+                        ff_only,
+                        message,
+                    },
                 ))
             }
         }
@@ -875,13 +928,16 @@ fn run() {
             file,
             strategy,
             all,
+            manual,
             finish,
             abort,
         } => {
             if abort {
                 run!(commands::resolve::abort())
             } else {
-                run!(commands::resolve::execute(file, strategy, all, finish))
+                run!(commands::resolve::execute_with_options(
+                    file, strategy, all, finish, manual
+                ))
             }
         }
         Commands::Show { object } => run!(commands::show::execute(object)),
@@ -953,7 +1009,7 @@ fn run() {
             abort,
             cont,
         } => {
-            run!(commands::rebase::execute(
+            run!(commands::rebase::execute_with_options(
                 base,
                 interactive,
                 onto,

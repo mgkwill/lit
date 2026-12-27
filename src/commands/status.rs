@@ -1,7 +1,8 @@
+use crate::core::ignore::IgnoreMatcher;
 use crate::core::{Blob, Object, ObjectHash, TreeEntry};
 use crate::response::StatusResponse;
 use crate::storage::{Index, ObjectStore};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -22,7 +23,7 @@ pub fn execute_in(
     let branch = crate::core::get_current_branch(&repo_root).ok();
     let head = crate::core::read_head(&repo_root).ok();
     let committed = head_entries(&repo_root, head.as_deref())?;
-    let ignore_dirs = load_ignore_dirs(&repo_root);
+    let ignore = IgnoreMatcher::load(&repo_root).with_default_status_dirs();
 
     let mut staged = Vec::new();
     let mut modified = Vec::new();
@@ -66,10 +67,22 @@ pub fn execute_in(
     let mut untracked = Vec::new();
     let mut scan_complete = true;
     let mut visited = 0;
-    for entry in WalkDir::new(&repo_root)
-        .into_iter()
-        .filter_entry(|entry| entry.depth() == 0 || !should_skip_entry(entry, &ignore_dirs))
-    {
+    for entry in WalkDir::new(&repo_root).into_iter().filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(&repo_root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if entry.file_type().is_dir() {
+            !ignore.should_prune_dir(&rel)
+        } else {
+            true
+        }
+    }) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
@@ -88,7 +101,7 @@ pub fn execute_in(
                 .strip_prefix(&repo_root)
                 .expect("walk starts at repo root");
             let path = path.to_string_lossy().replace('\\', "/");
-            if !index.entries.contains_key(&path) {
+            if !index.entries.contains_key(&path) && !ignore.is_ignored(&path, false) {
                 untracked.push(path);
             }
         }
@@ -142,81 +155,4 @@ pub(crate) fn regular_file_mode(meta: &fs::Metadata) -> &'static str {
 
 fn mode_changed(meta: &fs::Metadata, indexed: &str) -> bool {
     cfg!(unix) && matches!(indexed, "100644" | "100755") && regular_file_mode(meta) != indexed
-}
-
-/// Load directory names to ignore from built-in defaults + .litignore file.
-fn load_ignore_dirs(repo_root: &Path) -> HashSet<String> {
-    let mut dirs: HashSet<String> = [
-        // VCS / build
-        "target",
-        "node_modules",
-        "venv",
-        "__pycache__",
-        "dist",
-        "out",
-        "bin",
-        "obj",
-        // Toolchain caches
-        ".cargo",
-        ".rustup",
-        ".npm",
-        ".nvm",
-        ".pyenv",
-        ".conda",
-        ".local",
-        ".cache",
-        ".thumbnails",
-        // OS user-profile directories (home-dir-as-repo safety)
-        "AppData",
-        "Application Data",
-        "Library",
-        "Caches",
-        // Cloud sync
-        "OneDrive",
-        "Dropbox",
-        "Google Drive",
-        // Windows user folders
-        "Documents",
-        "Downloads",
-        "Desktop",
-        "Music",
-        "Pictures",
-        "Videos",
-        "Contacts",
-        "Favorites",
-        "Links",
-        "Saved Games",
-        "Searches",
-        "3D Objects",
-        "scoop",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-
-    // Read .litignore (one directory name per line, # for comments)
-    let ignore_path = repo_root.join(".litignore");
-    if let Ok(content) = fs::read_to_string(&ignore_path) {
-        for line in content.lines() {
-            let line = line.trim().trim_end_matches('/');
-            if !line.is_empty() && !line.starts_with('#') {
-                dirs.insert(line.to_string());
-            }
-        }
-    }
-
-    dirs
-}
-
-/// Decide whether a walkdir entry should be pruned.
-fn should_skip_entry(entry: &walkdir::DirEntry, ignore_dirs: &HashSet<String>) -> bool {
-    let name = entry.file_name().to_string_lossy();
-
-    // Always skip hidden (dot-prefixed)
-    if name.starts_with('.') {
-        return true;
-    }
-
-    // Skip directories by name
-    entry.file_type().is_dir() && ignore_dirs.contains(name.as_ref())
 }

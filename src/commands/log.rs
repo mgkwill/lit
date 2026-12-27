@@ -1,23 +1,22 @@
-use crate::core::{find_repo_root, get_current_branch, read_head, Object, ObjectHash};
+use crate::core::refs::HeadState;
+use crate::core::{find_repo_root, read_head_state, Object, ObjectHash};
 use crate::response::{CommitEntry, LogResponse};
 use crate::storage::ObjectStore;
 
-pub fn execute(count: usize, _oneline: bool) -> Result<LogResponse, crate::errors::LitError> {
+pub fn execute(count: usize, oneline: bool) -> Result<LogResponse, crate::errors::LitError> {
     let repo_root = find_repo_root()?;
     let store = ObjectStore::new(&repo_root);
 
-    // Get current HEAD
-    let head_hash = match read_head(&repo_root) {
-        Ok(hash) => hash,
-        Err(_) => {
+    let (current_branch, head_hash) = match read_head_state(&repo_root)? {
+        HeadState::Unborn { branch } => {
             return Ok(LogResponse {
-                branch: get_current_branch(&repo_root).ok(),
+                branch: Some(branch),
                 commits: vec![],
             });
         }
+        HeadState::Attached { branch, target } => (Some(branch), target),
+        HeadState::Detached { target } => (None, target),
     };
-
-    let current_branch = get_current_branch(&repo_root).ok();
 
     // Walk commit history
     let mut commits = Vec::new();
@@ -27,12 +26,17 @@ pub fn execute(count: usize, _oneline: bool) -> Result<LogResponse, crate::error
         match store.read(&current) {
             Ok(Object::Commit(commit)) => {
                 let is_head = current.to_string() == head_hash;
+                let message = if oneline {
+                    commit.message.lines().next().unwrap_or("").to_string()
+                } else {
+                    commit.message.clone()
+                };
                 commits.push(CommitEntry {
                     hash: current.to_string(),
                     short_hash: current.short().to_string(),
                     author: commit.author.clone(),
                     timestamp: commit.timestamp,
-                    message: commit.message.clone(),
+                    message,
                     is_head,
                 });
 

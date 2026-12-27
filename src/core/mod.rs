@@ -1,8 +1,10 @@
 pub mod diff;
+pub mod ignore;
 pub mod merge;
 pub mod objects;
 pub mod refs;
 pub(crate) mod repository_format;
+pub mod revparse;
 pub mod trees;
 
 pub use objects::{Blob, Commit, Object, ObjectHash, Tag, Tree, TreeEntry};

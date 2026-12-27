@@ -1,3 +1,4 @@
+use crate::core::ignore::IgnoreMatcher;
 use crate::core::{Blob, Object};
 use crate::response::AddResponse;
 use crate::storage::{Index, ObjectStore};
@@ -127,26 +128,40 @@ fn add_directory(
     store: &ObjectStore,
     index: &mut Index,
 ) -> Result<usize, crate::errors::LitError> {
+    let ignore = IgnoreMatcher::load(repo_root);
     let mut count = 0usize;
-    for entry in WalkDir::new(dir_path)
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !is_hidden(e))
-    {
+    for entry in WalkDir::new(dir_path).into_iter().filter_entry(|e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        let rel = e
+            .path()
+            .strip_prefix(repo_root)
+            .unwrap_or(e.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if e.file_type().is_dir() {
+            !ignore.should_prune_dir(&rel)
+        } else {
+            true
+        }
+    }) {
         let entry = entry.map_err(|e| format!("Failed to read directory: {}", e))?;
 
         if entry.file_type().is_file() {
+            let rel = entry
+                .path()
+                .strip_prefix(repo_root)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if ignore.is_ignored(&rel, false) {
+                continue;
+            }
             add_file(repo_root, entry.path(), store, index)?;
             count += 1;
         }
     }
 
     Ok(count)
-}
-
-fn is_hidden(entry: &walkdir::DirEntry) -> bool {
-    entry
-        .file_name()
-        .to_str()
-        .map(|s| s.starts_with('.'))
-        .unwrap_or(false)
 }

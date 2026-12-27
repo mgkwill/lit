@@ -1,8 +1,11 @@
 use super::merge_worktree::{MergeWorktree, FILE};
-use crate::core::merge::{FileMergeResult, FileMergeStatus, MergeStrategy};
-use crate::core::{find_repo_root, read_head, Commit, Object, ObjectHash};
+use crate::core::merge::{has_conflict_markers, FileMergeResult, FileMergeStatus, MergeStrategy};
+use crate::core::refs::HeadState;
+use crate::core::trees::build_tree_from_index;
+use crate::core::{find_repo_root, read_head, read_head_state, Blob, Commit, Object, ObjectHash};
 use crate::errors::LitError;
 use crate::response::ResolveResponse;
+use crate::storage::index::IndexEntry;
 use crate::storage::{Index, ObjectStore};
 use std::fs;
 use std::io::ErrorKind;
@@ -15,6 +18,7 @@ struct MergeState {
     conflicts: Vec<FileMergeResult>,
     // Written before publishing HEAD so continuation can be retried.
     result: Option<ObjectHash>,
+    message: Option<String>,
     worktree: Option<MergeWorktree>,
 }
 
@@ -26,6 +30,10 @@ impl MergeState {
         })?;
         let original = read_marker(&directory, "ORIG_HEAD")?;
         let result = read_marker(&directory, "RESULT")?;
+        let message = read_state_file(&directory.join("MERGE_MSG"))?
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|e| LitError::repository(format!("Invalid merge MERGE_MSG: {e}")))?;
         let current = ObjectHash::from_hex(read_head(root)?);
         let format = read_state_file(&directory.join("FORMAT"))?;
         let worktree = match read_state_file(&directory.join(FILE))? {
@@ -123,6 +131,7 @@ impl MergeState {
             target,
             conflicts,
             result,
+            message,
             worktree,
         })
     }
@@ -146,6 +155,17 @@ pub fn execute(
     all: bool,
     finish: bool,
 ) -> Result<ResolveResponse, LitError> {
+    execute_with_options(file, strategy, all, finish, false)
+}
+
+/// Resolve conflicts with a side's version or `--manual`, then finalize with `--continue`.
+pub fn execute_with_options(
+    file: Option<String>,
+    strategy: Option<String>,
+    all: bool,
+    finish: bool,
+    manual: bool,
+) -> Result<ResolveResponse, LitError> {
     let root = find_repo_root()?;
     let _guard = super::transaction::lock_writes(&root)?;
     if !super::merge::in_progress(&root)? {
@@ -161,6 +181,13 @@ pub fn execute(
             worktree.resume(&root, &store)?;
         }
         return finalize_merge(&root, &store, state);
+    }
+
+    if manual {
+        if strategy.is_some() {
+            return Err("Cannot combine --manual with --strategy".into());
+        }
+        return resolve_manual(&root, &store, state, file, all);
     }
 
     let source = match strategy
@@ -212,6 +239,151 @@ pub fn execute(
     worktree.verify(&root, &store)?;
     worktree.save(&root.join(".lit/merge"))?;
     worktree.resume(&root, &store)?;
+
+    Ok(ResolveResponse {
+        resolved_files: resolved.into_iter().map(|conflict| conflict.path).collect(),
+        remaining_conflicts: remaining.len(),
+        merge_complete: false,
+        message: if remaining.is_empty() {
+            "All conflicts resolved. Run 'lit resolve --continue' to finalize the merge.".into()
+        } else {
+            format!("{} conflict(s) remaining", remaining.len())
+        },
+    })
+}
+
+fn resolve_manual(
+    root: &Path,
+    store: &ObjectStore,
+    mut state: MergeState,
+    file: Option<String>,
+    all: bool,
+) -> Result<ResolveResponse, LitError> {
+    if state.result.is_none() {
+        prepare_worktree(root, store, &mut state)?;
+    }
+    let (resolved, remaining): (Vec<_>, Vec<_>) = state
+        .conflicts
+        .into_iter()
+        .partition(|conflict| all || file.as_deref() == Some(&conflict.path));
+    if resolved.is_empty() {
+        return Err(match file {
+            Some(file) => format!("No conflict found for file '{file}'"),
+            None => "No conflicts to resolve".to_owned(),
+        }
+        .into());
+    }
+
+    struct ManualEntry {
+        path: String,
+        mode: String,
+        bytes: Vec<u8>,
+        #[cfg(unix)]
+        perms: Option<u32>,
+    }
+
+    if !root.join(".lit").join("index").exists() {
+        return Err(
+            "Staging index (.lit/index) is missing; refusing to record manual resolution".into(),
+        );
+    }
+    let original = super::merge::entries(store, &read_tree(store, &state.head)?)?;
+    let mut index = Index::load(root)?;
+    let mut new_entries = Vec::with_capacity(resolved.len());
+
+    // Validate all requested files before mutating index or merge checkpoint.
+    for conflict in &resolved {
+        let target = super::worktree::safe_path(root, &conflict.path)?;
+        let meta = target
+            .symlink_metadata()
+            .map_err(|_| format!("Resolved file '{}' does not exist", conflict.path))?;
+        let (mode, bytes) = if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                (
+                    "120000".to_string(),
+                    fs::read_link(&target)
+                        .map_err(|e| e.to_string())?
+                        .as_os_str()
+                        .as_bytes()
+                        .to_vec(),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(
+                    format!("Unsupported symlink resolution for '{}'", conflict.path).into(),
+                );
+            }
+        } else if meta.is_file() {
+            let bytes = fs::read(&target)
+                .map_err(|e| format!("Failed to read '{}': {e}", conflict.path))?;
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if has_conflict_markers(text) {
+                    return Err(format!(
+                        "Unresolved conflict markers remain in '{}'. Remove <<<<<<<, =======, and >>>>>>> markers before running 'lit resolve --manual'.",
+                        conflict.path
+                    )
+                    .into());
+                }
+            }
+            let mode = super::status::regular_file_mode(&meta).to_string();
+            (mode, bytes)
+        } else {
+            return Err(format!("Cannot manually resolve non-file '{}'", conflict.path).into());
+        };
+        #[cfg(unix)]
+        let perms = if mode != "120000" {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        } else {
+            None
+        };
+        new_entries.push(ManualEntry {
+            path: conflict.path.clone(),
+            mode,
+            bytes,
+            #[cfg(unix)]
+            perms,
+        });
+    }
+
+    let worktree = state
+        .worktree
+        .as_mut()
+        .ok_or("Missing merge worktree checkpoint")?;
+
+    for entry in new_entries {
+        let blob_hash = store.write(&Object::Blob(Blob::new(entry.bytes)))?;
+        let idx_entry = IndexEntry {
+            path: entry.path.clone(),
+            hash: blob_hash.to_string(),
+            mode: entry.mode,
+        };
+        index.entries.insert(entry.path.clone(), idx_entry.clone());
+        worktree.record_manual_resolution(
+            &entry.path,
+            original.get(&entry.path),
+            idx_entry,
+            #[cfg(unix)]
+            entry.perms,
+        );
+    }
+
+    let index_path = root.join(".lit/index");
+    let old_index_bytes = fs::read(&index_path).ok();
+    let index_bytes = index.encode(root, None)?;
+    worktree.verify(root, store)?;
+    // Update the index BEFORE saving `marked = false` so a crash or I/O failure can never
+    // leave `worktree.json` claiming manual resolution succeeded while stale markers remain staged.
+    super::worktree::replace(&index_path, &index_bytes)?;
+    if let Err(err) = worktree.save(&root.join(".lit/merge")) {
+        if let Some(prev) = old_index_bytes {
+            let _ = super::worktree::replace(&index_path, &prev);
+        }
+        return Err(err);
+    }
 
     Ok(ResolveResponse {
         resolved_files: resolved.into_iter().map(|conflict| conflict.path).collect(),
@@ -291,24 +463,34 @@ fn finalize_merge(
         .into());
     }
     let merge_dir = root.join(".lit/merge");
+    let head_state = read_head_state(root)?;
+    let active_branch = match &head_state {
+        HeadState::Attached { branch, .. } => Some(branch.clone()),
+        HeadState::Detached { .. } => None,
+        HeadState::Unborn { .. } => return Err("Cannot finalize merge on unborn HEAD".into()),
+    };
+    let message = state
+        .message
+        .clone()
+        .unwrap_or_else(|| "Merge commit (conflicts resolved)".into());
+    let old_head = state.head.clone();
     let result = match state.result {
         Some(hash) => hash,
         None => {
+            if !root.join(".lit").join("index").exists() {
+                return Err(
+                    "Staging index (.lit/index) is missing; refusing to finalize an empty merge"
+                        .into(),
+                );
+            }
             let index = Index::load(root)?;
-            let entries = index
-                .entries
-                .into_iter()
-                .map(|(path, entry)| {
-                    let tree_entry = crate::core::TreeEntry {
-                        mode: entry.mode,
-                        name: path.clone(),
-                        hash: ObjectHash::from_hex(entry.hash),
-                        object_type: "blob".into(),
-                    };
-                    (path, tree_entry)
-                })
-                .collect::<Vec<_>>();
-            let tree = crate::core::merge::build_flat_tree(store, &entries)?;
+            let tree = build_tree_from_index(
+                store,
+                index
+                    .sorted_entries()
+                    .into_iter()
+                    .map(|e| (e.path.clone(), e.hash.clone(), e.mode.clone())),
+            )?;
             let author = std::env::var("USER")
                 .or_else(|_| std::env::var("USERNAME"))
                 .unwrap_or_else(|_| "Unknown".to_string());
@@ -316,7 +498,7 @@ fn finalize_merge(
                 tree,
                 vec![state.head, state.target],
                 author,
-                "Merge commit (conflicts resolved)".into(),
+                message.clone(),
             );
             let result = store.write(&Object::Commit(commit))?;
             super::worktree::replace(&merge_dir.join("RESULT"), result.as_str().as_bytes())?;
@@ -324,7 +506,41 @@ fn finalize_merge(
         }
     };
     if read_head(root)? != result.as_str() {
+        super::reflog::validate_head_reflog(root, active_branch.as_deref())?;
         super::merge::publish_head(root, &result)?;
+        super::reflog::record_head_move(
+            root,
+            active_branch.as_deref(),
+            old_head.as_str(),
+            result.as_str(),
+            "merge",
+            &message,
+        )?;
+    } else {
+        // Retry path: HEAD was published before a previous attempt failed/crashed prior to reflog.
+        // Record each ref independently so retries never duplicate an already-written branch entry.
+        if let Some(branch) = active_branch.as_deref() {
+            if super::reflog::latest_new_hash(root, branch)?.as_deref() != Some(result.as_str()) {
+                super::reflog::append_reflog(
+                    root,
+                    branch,
+                    old_head.as_str(),
+                    result.as_str(),
+                    "merge",
+                    &message,
+                )?;
+            }
+        }
+        if super::reflog::latest_new_hash(root, "HEAD")?.as_deref() != Some(result.as_str()) {
+            super::reflog::append_reflog(
+                root,
+                "HEAD",
+                old_head.as_str(),
+                result.as_str(),
+                "merge",
+                &message,
+            )?;
+        }
     }
     retire_state(root, "lit resolve --continue")?;
     Ok(ResolveResponse {

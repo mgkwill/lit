@@ -26,6 +26,13 @@ struct FileChange {
     before: Option<IndexEntry>,
     after: Option<IndexEntry>,
     pending: bool,
+    /// True when `after` holds generated conflict markers and the file is still unresolved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    marked: bool,
+    /// Original conflict-marker entry written by `merge --markers`, kept so `--strategy`
+    /// and `--abort` can safely transition away from the marked file while still restoring `before`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marked_entry: Option<IndexEntry>,
     #[cfg(unix)]
     permissions: Option<u32>,
 }
@@ -36,12 +43,23 @@ impl MergeWorktree {
         merged: &HashMap<String, TreeEntry>,
         abortable: bool,
     ) -> Self {
+        Self::plan_with_markers(original, merged, abortable, &BTreeSet::new())
+    }
+
+    pub(super) fn plan_with_markers(
+        original: &HashMap<String, TreeEntry>,
+        merged: &HashMap<String, TreeEntry>,
+        abortable: bool,
+        marked_paths: &BTreeSet<String>,
+    ) -> Self {
         let paths: BTreeSet<_> = original.keys().chain(merged.keys()).collect();
         let changes = paths
             .into_iter()
             .filter_map(|path| {
                 let before = index_entry(path, original.get(path));
                 let after = index_entry(path, merged.get(path));
+                let is_marked = marked_paths.contains(path);
+                let marked_entry = is_marked.then(|| after.clone()).flatten();
                 (before != after).then(|| {
                     (
                         path.clone(),
@@ -49,6 +67,8 @@ impl MergeWorktree {
                             before,
                             after,
                             pending: true,
+                            marked: is_marked,
+                            marked_entry,
                             #[cfg(unix)]
                             permissions: None,
                         },
@@ -66,7 +86,7 @@ impl MergeWorktree {
     }
 
     pub(super) fn resolved(&self, path: &str) -> bool {
-        self.changes.contains_key(path)
+        self.changes.get(path).is_some_and(|change| !change.marked)
     }
 
     pub(super) fn record_resolution(
@@ -75,14 +95,39 @@ impl MergeWorktree {
         original: Option<&TreeEntry>,
         selected: Option<&TreeEntry>,
     ) {
+        let marked_entry = self.changes.get(path).and_then(|c| c.marked_entry.clone());
         self.changes.insert(
             path.to_owned(),
             FileChange {
                 before: index_entry(path, original),
                 after: index_entry(path, selected),
                 pending: true,
+                marked: false,
+                marked_entry,
                 #[cfg(unix)]
                 permissions: None,
+            },
+        );
+    }
+
+    /// Record a conflict already resolved manually on disk without rewriting the file.
+    pub(super) fn record_manual_resolution(
+        &mut self,
+        path: &str,
+        original: Option<&TreeEntry>,
+        resolved: IndexEntry,
+        #[cfg(unix)] permissions: Option<u32>,
+    ) {
+        self.changes.insert(
+            path.to_owned(),
+            FileChange {
+                before: index_entry(path, original),
+                after: Some(resolved),
+                pending: false,
+                marked: false,
+                marked_entry: None,
+                #[cfg(unix)]
+                permissions,
             },
         );
     }
@@ -98,7 +143,10 @@ impl MergeWorktree {
             if change.permissions.is_some_and(|mode| mode & !0o777 != 0) {
                 return Err(format!("Invalid merge checkpoint permissions for {path}").into());
             }
-            for entry in [&change.before, &change.after].into_iter().flatten() {
+            for entry in [&change.before, &change.after, &change.marked_entry]
+                .into_iter()
+                .flatten()
+            {
                 if entry.path != *path
                     || !ObjectHash::is_full_hex(&entry.hash)
                     || !matches!(entry.mode.as_str(), "100644" | "100755" | "120000")
@@ -136,9 +184,12 @@ impl MergeWorktree {
         }
         for (path, change) in self.changes.iter_mut().filter(|(_, change)| change.pending) {
             let target = checked_path(root, path)?;
-            if index.entries.get(path) != change.before.as_ref()
-                || !matches_file(&target, change.before.as_ref())?
-            {
+            let matches_before = index.entries.get(path) == change.before.as_ref()
+                && matches_file(&target, change.before.as_ref())?;
+            let matches_marked = change.marked_entry.is_some()
+                && index.entries.get(path) == change.marked_entry.as_ref()
+                && matches_file(&target, change.marked_entry.as_ref())?;
+            if !(matches_before || matches_marked) {
                 return Err(format!(
                     "Cannot merge with staged, modified, or untracked work at {path}"
                 )
@@ -191,7 +242,13 @@ impl MergeWorktree {
         if self.changes.values().any(|change| change.pending) {
             self.apply(root, store, false)?;
             for change in self.changes.values_mut() {
-                change.pending = false;
+                if change.pending {
+                    change.pending = false;
+                    // Once resolved and written, clear `marked_entry` unless still marked unresolved.
+                    if !change.marked {
+                        change.marked_entry = None;
+                    }
+                }
             }
             self.save(&root.join(".lit/merge"))?;
         }
@@ -224,16 +281,26 @@ impl MergeWorktree {
         let mut writes = Vec::new();
         let mut index_changed = false;
         for (number, (path, change)) in self.changes.iter().enumerate() {
-            if (!abort && !change.pending) || change.before == change.after {
+            if !abort && !change.pending {
                 continue;
             }
             let target = checked_path(root, path)?;
             let before_matches = matches_file(&target, change.before.as_ref())?;
             let after_matches = matches_file(&target, change.after.as_ref())?;
+            let marked_matches = change.marked_entry.is_some()
+                && matches_file(&target, change.marked_entry.as_ref())?;
             let staged = index.entries.get(path);
-            if !(before_matches || after_matches)
-                || (staged != change.before.as_ref() && staged != change.after.as_ref())
-            {
+            let marked_state = marked_matches
+                || (change.marked_entry.is_some() && staged == change.marked_entry.as_ref());
+            // Do NOT skip when `before == after` if the file currently holds conflict markers
+            // (e.g. `merge --markers` followed by `resolve --strategy ours`)!
+            if change.before == change.after && !marked_state {
+                continue;
+            }
+            let staged_ok = staged == change.before.as_ref()
+                || staged == change.after.as_ref()
+                || (change.marked_entry.is_some() && staged == change.marked_entry.as_ref());
+            if !(before_matches || after_matches || marked_matches) || !staged_ok {
                 return Err(format!("Merge will not overwrite edits to {path}. Save them elsewhere and restore the merge version before retrying.").into());
             }
             let (desired, matches) = if abort {
@@ -286,8 +353,10 @@ impl MergeWorktree {
                 replacement,
                 if before_matches {
                     &change.before
-                } else {
+                } else if after_matches {
                     &change.after
+                } else {
+                    &change.marked_entry
                 },
             ));
         }
