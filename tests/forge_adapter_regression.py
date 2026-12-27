@@ -129,6 +129,15 @@ class ForgeAdapterTests(unittest.TestCase):
             class FakeGitHub:
                 def api(self, path, payload=None, writer=False):
                     calls.append((path, payload, writer))
+                    if path == "graphql" and isinstance(payload, dict) and payload.get("operationName") == "VerifyQueueTarget":
+                        return {"data": {"node": {
+                            "id": payload["variables"]["id"],
+                            "headRefOid": "c" * 40,
+                            "headRefName": "agents/broker/attempt/" + ("a" * 32),
+                            "baseRefName": "develop",
+                            "repository": {"nameWithOwner": "alice/service"},
+                            "headRepository": {"nameWithOwner": "alice/service"},
+                        }}}
                     return {"ok": True}
 
             auth = replica.Authority(root, manifest, FakeGitHub, lambda: ("r", 999), lambda: ("b", 999))
@@ -196,13 +205,21 @@ class ForgeAdapterTests(unittest.TestCase):
             )
             self.assertTrue(good_gh.mutated)
 
-            # H4: GHES origin flows into InstallationToken and QuorumAuthority
+            # H4: GHES origin flows into InstallationToken and QuorumAuthority,
+            # and GitHub client never leaks ambient GH_TOKEN to a GHES origin.
             tok = gh_creds.InstallationToken(1, 2, root / "k.pem", "alice/service", api_base_url="https://ghes.example.test/api/v3")
             self.assertEqual(tok.api_base_url, "https://ghes.example.test/api/v3")
             qa = quorum.QuorumAuthority(root / "q", manifest, object(), lambda: "t", lambda: ("r", 1), lambda: ("b", 1), lambda t: None)
             self.assertEqual(qa.api_base_url, "https://ghes.example.test/api/v3")
+            with patch.dict(os.environ, {"GH_TOKEN": "ambient-gh-token", "LIT_QUEUE_OBSERVER_TOKEN": "ambient-obs-token"}, clear=False):
+                with patch("subprocess.check_output", return_value="ghes-host-token\n") as mock_gh:
+                    ghes_client = queue.GitHub("https://ghes.example.test/api/v3")
+                    self.assertEqual(ghes_client.token, "ghes-host-token")
+                    self.assertIsNone(ghes_client.observer_token)
+                    mock_gh.assert_called_once()
+                    self.assertIn("ghes.example.test", mock_gh.call_args[0][0])
 
-            # H2: Tree validation rejects symlinks and sandbox-skipped dirs (target/, node_modules/)
+            # H2: Tree validation rejects symlinks, .sandbox.toml, and sandbox-skipped dirs (target/, node_modules/)
             work, bare, base = _init_local_forge_repo(root / "h2repo", branch="main")
             _git(work, "checkout", "-b", "skipdir")
             (work / "target").mkdir()
@@ -212,6 +229,13 @@ class ForgeAdapterTests(unittest.TestCase):
             skip_tree = _git(work, "rev-parse", "HEAD^{tree}")
             with self.assertRaises(fa.ForgeError):
                 fa._candidate_tree_entries(work, skip_tree, strict_sandbox=True)
+            _git(work, "checkout", "--detach", base)
+            (work / ".sandbox.toml").write_text("evil = true\n")
+            _git(work, "add", ".sandbox.toml")
+            _git(work, "commit", "-m", "sandbox meta")
+            meta_tree = _git(work, "rev-parse", "HEAD^{tree}")
+            with self.assertRaises(fa.ForgeError):
+                fa._candidate_tree_entries(work, meta_tree, strict_sandbox=True)
 
             # H8: Packaging manifests include forge_adapter
             self.assertIn('"forge_adapter"', (ROOT / "pyproject.toml").read_text())
@@ -423,7 +447,7 @@ class V4ArtifactProposalTests(unittest.TestCase):
                 }).encode("utf-8")
                 self.assertGreater(len(large_payload), 256 * 1024)
 
-                # M4: Semantic validation rejects commit count mismatch and unsafe paths
+                # M4: Semantic validation rejects commit count mismatch, unsafe paths, and symlink modes
                 with self.assertRaises(admission.Rejected):
                     admission.register_artifact_manifest(
                         db, state, "worker[bot]", large_payload, kind="patchset", commit_count=120,
@@ -435,6 +459,14 @@ class V4ArtifactProposalTests(unittest.TestCase):
                 with self.assertRaises(admission.Rejected):
                     admission.register_artifact_manifest(
                         db, state, "worker[bot]", bad_path_payload, kind="patchset", commit_count=1,
+                    )
+                bad_mode_payload = json.dumps({
+                    "api_version": 4,
+                    "commits": [{"files": [{"path": "sym.txt", "mode": "120000", "content": "/etc/passwd"}]}],
+                }).encode("utf-8")
+                with self.assertRaises(admission.Rejected):
+                    admission.register_artifact_manifest(
+                        db, state, "worker[bot]", bad_mode_payload, kind="patchset", commit_count=1,
                     )
 
                 expected_sha = hashlib.sha256(large_payload).hexdigest()
@@ -480,6 +512,15 @@ class V4ArtifactProposalTests(unittest.TestCase):
                     published_v4 = []
                     def fake_v4_pub(srv, principal, body, db=None):
                         published_v4.append(body["artifact_sha256"])
+                        pub_row = db.execute("SELECT digest FROM publication_jobs WHERE claim=?", (body["claim"],)).fetchone()
+                        receipt = {"number": 42, "head": body["head"], "branch": "agents/broker/attempt/" + body["claim"],
+                                   "author": "broker[bot]", "agent": principal["owner"],
+                                   "task": body["task"], "generation": body["generation"], "claim": body["claim"], "base": body["base"]}
+                        with db:
+                            db.execute(
+                                "INSERT INTO publications(claim, request, digest, phase, receipt) VALUES (?,?,?,'published',?)",
+                                (body["claim"], body["request"], pub_row["digest"], json.dumps(receipt)),
+                            )
 
                     server = self._make_server(state, v4_publisher=fake_v4_pub)
                     code, resp = admission.submit_v4_proposal(
@@ -505,10 +546,12 @@ class V4ArtifactProposalTests(unittest.TestCase):
                     self.assertGreater(broker_db.read_mutation_revision(db), rev_after_upload)
 
                     # H7: Checkpoint verifier rejects DB containing un-replicated external artifacts
+                    # (and M6: confirm clean sqlite3.Row quick_check passes first!)
+                    clean_manifest = {"repo": "o/r", "main_ruleset": 1, "freeze_ruleset": 2}
                     with db:
-                        db.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('manifest', ?)", (json.dumps({"repo": "o/r", "main_ruleset": 1, "freeze_ruleset": 2}),))
-                    with self.assertRaises(ValueError):
-                        checkpoint.verify_database(db, {"repo": "o/r", "main_ruleset": 1, "freeze_ruleset": 2})
+                        db.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('manifest', ?)", (json.dumps(clean_manifest),))
+                    with self.assertRaisesRegex(ValueError, "external artifact"):
+                        checkpoint.verify_database(db, clean_manifest)
 
                     # Wrong owner cannot reference artifact
                     with self.assertRaises(admission.Rejected) as ctx:
@@ -538,11 +581,43 @@ class V4ArtifactProposalTests(unittest.TestCase):
                         )
                     self.assertEqual(ctx.exception.code, "artifact_replication_unsupported")
 
-                    # Execute queued v4 job via run_one() and confirm v4_publisher ran (H6)
+                    # Execute queued v4 job via run_one() and confirm v4_publisher ran,
+                    # manifest transitioned to 'done', and replay returns 200 receipt (H6 + M2)!
                     self.assertTrue(admission.run_one(server, lambda *a, **kw: None))
                     self.assertEqual(published_v4, [expected_sha])
                     job_phase = db.execute("SELECT phase FROM publication_jobs WHERE claim=?", (claim_id,)).fetchone()[0]
                     self.assertEqual(job_phase, "done")
+                    manifest_phase = db.execute("SELECT phase FROM artifact_manifests WHERE claim=?", (claim_id,)).fetchone()[0]
+                    self.assertEqual(manifest_phase, "done")
+                    replay_code, replay_body = admission.submit_v4_proposal(
+                        server,
+                        {"owner": "worker[bot]"},
+                        {
+                            "task": "t1", "generation": 1, "claim": claim_id,
+                            "base": base, "capability": cap, "request": "v4-req-1",
+                            "kind": "patchset", "artifact_sha256": expected_sha,
+                            "commit_count": 256, "head": head, "files_count": 256,
+                        },
+                    )
+                    self.assertEqual(replay_code, 200)
+                    self.assertEqual(replay_body["number"], 42)
+                    # M6: Now that v4 job and manifest are both 'done', checkpoint MUST pass!
+                    checkpoint.verify_database(db, clean_manifest)
+
+                    # H7: Orphaned queued v4 job WITHOUT manifest MUST fail checkpoint verification!
+                    with db:
+                        db.execute("UPDATE publication_jobs SET phase='queued', payload='{\"api_version\":4}' WHERE claim=?", (claim_id,))
+                        db.execute("DELETE FROM artifact_manifests WHERE claim=?", (claim_id,))
+                    with self.assertRaisesRegex(ValueError, "unresolved v4 publication job"):
+                        checkpoint.verify_database(db, clean_manifest)
+                    # Restore for remaining assertions
+                    with db:
+                        db.execute("UPDATE publication_jobs SET phase='done', payload='{}' WHERE claim=?", (claim_id,))
+                        db.execute(
+                            "INSERT INTO artifact_manifests(artifact_id, owner, kind, sha256, size_bytes, commit_count, metadata, phase, created_at, claim) "
+                            "VALUES ('restored-1', 'worker[bot]', 'patchset', ?, ?, 256, '{}', 'bound', ?, ?)",
+                            (expected_sha, len(large_payload), 1.0, claim_id),
+                        )
 
                 # M7: Dropping artifact_manifests and re-running initialize_broker bumps mutation_revision
                 # (checked after prune assertions so the live manifest pins obj_path first)

@@ -292,7 +292,7 @@ pub fn execute_list() -> Result<SwarmResponse, crate::errors::LitError> {
 
     let now = chrono::Utc::now().timestamp();
     let state = lease_state_path(&repo_root)?;
-    let leases = load_leases(&repo_root, &state).unwrap_or_default();
+    let leases = load_leases(&repo_root, &state)?;
     let mut lease_counts: BTreeMap<String, usize> = BTreeMap::new();
     for lease in leases.values() {
         if lease.expires_at > now {

@@ -509,6 +509,8 @@ class GitHubForgeAdapter(ForgeAdapter):
             self.replica_fence()
 
     def build_receipt(self, legacy_receipt):
+        if legacy_receipt.get("repository") != self.repo:
+            raise ReceiptVerificationError("legacy GitHub receipt repository differs from adapter repository")
         return VerifiedIntegrationReceipt.from_github_legacy(
             legacy_receipt,
             api_base_url=self.api_base_url,
@@ -545,13 +547,26 @@ def _run_git(cwd, *args, check=True, timeout=90):
 
 
 def _candidate_tree_entries(repo_dir, candidate_tree, *, strict_sandbox=False):
-    listing = _run_git(repo_dir, "ls-tree", "-r", "-z", candidate_tree).stdout
+    # Read raw bytes so Python universal-newline decoding cannot rewrite filenames.
+    res = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "ls-tree", "-r", "-z", candidate_tree],
+        cwd=str(repo_dir), env=_clean_git_env(), stdin=subprocess.DEVNULL,
+        capture_output=True, text=False, timeout=90, check=False,
+    )
+    if res.returncode != 0:
+        raise ForgeError(f"git ls-tree failed (exit {res.returncode})")
     entries = []
-    for raw in listing.split("\0"):
+    for raw in res.stdout.split(b"\0"):
         if not raw:
             continue
-        header, _, rel_path = raw.partition("\t")
-        parts = header.split()
+        header, _, raw_path = raw.partition(b"\t")
+        if b"\r" in raw_path or b"\n" in raw_path:
+            raise ForgeError("candidate tree path contains forbidden newline characters")
+        try:
+            rel_path = raw_path.decode("utf-8")
+            parts = header.decode("ascii").split()
+        except UnicodeDecodeError as error:
+            raise ForgeError("candidate tree contains non-UTF-8 path") from error
         if len(parts) != 3 or parts[1] != "blob":
             raise ForgeError(f"unsupported non-blob candidate tree entry: {rel_path}")
         mode, _, oid = parts
@@ -564,9 +579,12 @@ def _candidate_tree_entries(repo_dir, candidate_tree, *, strict_sandbox=False):
         segments = rel_path.split("/")
         if any(seg in ("", ".", "..") for seg in segments):
             raise ForgeError(f"unsafe candidate path component: {rel_path}")
-        if strict_sandbox and any(seg in SANDBOX_SKIP_DIRS for seg in segments):
+        if strict_sandbox and (
+            any(seg in SANDBOX_SKIP_DIRS for seg in segments)
+            or segments[-1] == ".sandbox.toml"
+        ):
             raise ForgeError(
-                f"candidate path {rel_path} uses a directory skipped by strict sandbox initialization"
+                f"candidate path {rel_path} conflicts with strict sandbox reserved metadata or skip list"
             )
         entries.append((rel_path, mode, oid))
     entries.sort(key=lambda item: item[0])
@@ -596,11 +614,13 @@ def _materialize_verified_tree(clone_dir, entries, dest_dir):
     return expected_digests
 
 
-def _verify_tree_digests(root_dir, expected_digests):
+def _verify_tree_digests(root_dir, expected_digests, *, ignore_sandbox_meta=False):
     actual = {}
     for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
         dirnames[:] = [d for d in dirnames if d != ".lit"]
         for name in filenames:
+            if ignore_sandbox_meta and Path(dirpath) == root_dir and name == ".sandbox.toml":
+                continue
             full = Path(dirpath) / name
             info = full.lstat()
             if not stat.S_ISREG(info.st_mode):
@@ -715,7 +735,7 @@ class LocalSandboxForgeAdapter(ForgeAdapter):
             raise ForgeError(f"{label} commit {oid} is not present in repository")
         return oid
 
-    def _run_strict_sandbox(self, work_dir):
+    def _run_strict_sandbox(self, work_dir, expected_digests):
         sandbox_name = f"verify-{os.getpid()}-{int(time.time() * 1000)}"
         # Initialize a minimal local Lit repo inside the materialized candidate
         # directory (outside the target repo) so `lit sandbox run --strict`
@@ -735,8 +755,11 @@ class LocalSandboxForgeAdapter(ForgeAdapter):
         lit_cmd("init")
         lit_cmd("add", ".")
         lit_cmd("commit", "-m", "sandbox candidate")
-        lit_cmd("sandbox", "init", sandbox_name)
+        init_res = lit_cmd("sandbox", "init", sandbox_name)
         try:
+            init_body = json.loads(init_res.stdout)
+            sandbox_path = Path(init_body["path"])
+            _verify_tree_digests(sandbox_path, expected_digests, ignore_sandbox_meta=True)
             res = lit_cmd("sandbox", "run", sandbox_name, "--strict", "--", *self.verify_command, allow_fail=True)
             if res.returncode != 0:
                 raise VerificationFailedError(f"strict sandbox execution failed (exit {res.returncode})")
@@ -765,7 +788,7 @@ class LocalSandboxForgeAdapter(ForgeAdapter):
         finally:
             lit_cmd("sandbox", "destroy", sandbox_name, allow_fail=True)
 
-    def _verify_candidate(self, work_dir, candidate_commit, candidate_tree, candidate_digest):
+    def _verify_candidate(self, work_dir, candidate_commit, candidate_tree, candidate_digest, expected_digests):
         if self.sandbox_mode == "test_hook":
             result = self.test_runner(Path(work_dir), {
                 "candidate_commit": candidate_commit,
@@ -784,7 +807,7 @@ class LocalSandboxForgeAdapter(ForgeAdapter):
                 "output_sha256": sha256_hex(str(result.get("output", ""))),
                 "controls_enforced": [],
             }
-        return self._run_strict_sandbox(work_dir)
+        return self._run_strict_sandbox(work_dir, expected_digests)
 
     def integrate_proposal(self, *, base_oid, proposal_oid, proposal_id,
                            proposal_branch="", proposal_author="local-agent"):
@@ -836,7 +859,7 @@ class LocalSandboxForgeAdapter(ForgeAdapter):
                 expected_digests = _materialize_verified_tree(clone_dir, entries, verify_dir)
                 _verify_tree_digests(verify_dir, expected_digests)
                 verify_meta = self._verify_candidate(
-                    verify_dir, candidate_commit, candidate_tree, digest_before
+                    verify_dir, candidate_commit, candidate_tree, digest_before, expected_digests
                 )
                 _verify_tree_digests(verify_dir, expected_digests)
 

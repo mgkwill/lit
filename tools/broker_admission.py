@@ -194,11 +194,23 @@ def run_one(server,publish):
             if owner not in server.owners:raise Rejected('identity_revoked')
             claim=active(db,{'owner':owner},job['claim'])
             body=json.loads(job['payload'])|{'capability':ownership.token(db,claim['claim'])}
-            if body.get('api_version') == 4:
+            is_v4 = body.get('api_version') == 4
+            if is_v4:
                 v4_publisher = getattr(server, 'v4_publisher', None)
                 if not callable(v4_publisher):
                     raise Rejected('v4_publisher_unconfigured', 501, False)
                 v4_publisher(server, {'owner': owner}, body, db=db)
+                pub = db.execute(
+                    "SELECT phase, digest, receipt FROM publications WHERE claim=?",
+                    (job['claim'],),
+                ).fetchone()
+                if not pub or pub['phase'] != 'published' or pub['digest'] != job['digest'] or not pub['receipt']:
+                    raise RuntimeError('v4 publisher did not record a durable publication receipt')
+                with db:
+                    db.execute(
+                        "UPDATE artifact_manifests SET phase='done' WHERE claim=? AND phase='bound'",
+                        (job['claim'],),
+                    )
             else:
                 publish(server,{'owner':owner},body,db=db)
         except Exception as error:
@@ -412,6 +424,7 @@ def _validate_patchset_semantics(payload, expected_commit_count):
             if not isinstance(entry, dict) or not isinstance(entry.get('path'), str):
                 raise Rejected('invalid_artifact_payload', 400)
             _validate_artifact_rel_path(entry['path'])
+            validate_file(entry)
             paths.add(entry['path'])
     return len(paths)
 
@@ -592,6 +605,21 @@ def register_artifact_manifest(db, state_dir, owner, data, *, kind,
         if existing:
             if existing['kind'] != kind:
                 raise Rejected('artifact_kind_conflict', 409)
+            if existing['phase'] == 'expired':
+                db.execute(
+                    "UPDATE artifact_manifests SET phase='uploaded', created_at=?, commit_count=?, metadata=? WHERE artifact_id=?",
+                    (time.time(), commit_count, meta_encoded, existing['artifact_id']),
+                )
+                db.commit()
+                return {
+                    'artifact_id': existing['artifact_id'],
+                    'sha256': existing['sha256'],
+                    'size_bytes': existing['size_bytes'],
+                    'kind': kind,
+                    'commit_count': commit_count,
+                    'phase': 'uploaded',
+                    'deduplicated': False,
+                }
             db.commit()
             return {
                 'artifact_id': existing['artifact_id'],
@@ -669,6 +697,13 @@ def submit_v4_proposal(server, principal, body):
             row = active(db, principal, body['claim'], body['capability'])
             if any(row[k] != body[k] for k in ('task', 'generation', 'base')):
                 raise Rejected('assignment_mismatch')
+            # Handle idempotent replay of an already-admitted or completed job before checking manifest phase.
+            existing_job = db.execute('SELECT * FROM publication_jobs WHERE claim=?', (row['claim'],)).fetchone()
+            if existing_job:
+                if existing_job['digest'] != digest:
+                    raise Rejected('publication_request_conflict')
+                db.commit()
+                return status(db, principal, row['claim'])
             manifest = db.execute(
                 'SELECT * FROM artifact_manifests WHERE owner=? AND sha256=?',
                 (principal['owner'], body['artifact_sha256']),
@@ -695,6 +730,8 @@ def submit_v4_proposal(server, principal, body):
             if job:
                 if job['digest'] != digest:
                     raise Rejected('publication_request_conflict')
+                db.commit()
+                return status(db, principal, row['claim'])
             else:
                 if row['proposal'] is not None:
                     raise Rejected('attempt_already_bound')

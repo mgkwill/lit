@@ -160,7 +160,7 @@ class Authority:
                 return self.provider(json.loads(data))
             raise Rejected('unknown replica operation')
 
-    def _verify_queue_target(self, github, node, head, target_branch):
+    def _verify_queue_target(self, github, node, head, target_branch, *, registered_branches=None):
         query = """query VerifyQueueTarget($id:ID!) {
           node(id:$id) {
             ... on PullRequest {
@@ -172,14 +172,36 @@ class Authority:
         }"""
         result = github.api('graphql', {'operationName': 'VerifyQueueTarget', 'query': query, 'variables': {'id': node}})
         pr = ((result or {}).get('data') or {}).get('node') if isinstance(result, dict) else None
+        head_ref = pr.get('headRefName', '') if isinstance(pr, dict) else ''
+        allowed_branch = bool(re.fullmatch(r'agents/broker/attempt/[0-9a-f]{32}', head_ref))
+        if not allowed_branch and registered_branches:
+            allowed_branch = head_ref in registered_branches
         if (not isinstance(pr, dict)
                 or pr.get('id') != node
                 or pr.get('headRefOid') != head
                 or pr.get('baseRefName') != target_branch
                 or (pr.get('repository') or {}).get('nameWithOwner') != self.manifest['repo']
                 or (pr.get('headRepository') or {}).get('nameWithOwner') != self.manifest['repo']
-                or not re.fullmatch(r'agents/broker/attempt/[0-9a-f]{32}', pr.get('headRefName', ''))):
-            raise Rejected('queue target does not match repository, target branch, or broker namespace')
+                or not allowed_branch):
+            raise Rejected('queue target does not match repository, target branch, or registered proposal')
+
+    def _registered_branches_for_head(self, head):
+        branches = set()
+        try:
+            with closing(self.db()) as db:
+                row = db.execute('SELECT snapshot FROM authority WHERE id=1').fetchone()
+            if row and row['snapshot']:
+                with staging_file(self.root) as path:
+                    path.write_bytes(bytes(row['snapshot']))
+                    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as sdb:
+                        if sdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposals'").fetchone():
+                            for (spec_raw,) in sdb.execute('SELECT spec FROM proposals'):
+                                spec = json.loads(spec_raw)
+                                if spec.get('head') == head and isinstance(spec.get('branch'), str):
+                                    branches.add(spec['branch'])
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+        return branches
 
     def provider(self, request, github=None):
         if github is None:
@@ -193,8 +215,8 @@ class Authority:
                     or not isinstance(request['node'], str) or not 0 < len(request['node']) <= 256
                     or not isinstance(request['head'], str) or not re.fullmatch(r'[0-9a-f]{40}', request['head'])):
                 raise Rejected('invalid queue operation')
-            if isinstance(github, queue.GitHub) or getattr(github, 'require_queue_target_check', False):
-                self._verify_queue_target(github, request['node'], request['head'], target_branch)
+            registered = self._registered_branches_for_head(request['head'])
+            self._verify_queue_target(github, request['node'], request['head'], target_branch, registered_branches=registered)
             return github.mutate(request['kind'],request['node'],request['head'])
         if request.get('operation') != 'publish' or set(request) != {'operation','path','payload'}:
             raise Rejected('invalid publication operation')

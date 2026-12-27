@@ -34,8 +34,8 @@ def deliver(urls, context, payload):
         return sum(pool.map(lambda url:post_observation(url,context,payload),urls))
 
 
-def gh_get(binary, path):
-    result=subprocess.run([binary,'api',path],capture_output=True,timeout=20)
+def gh_get(binary, path, hostname='github.com'):
+    result=subprocess.run([binary,'api','--hostname',hostname,path],capture_output=True,timeout=20)
     if result.returncode:
         raise RuntimeError('policy observation unavailable')
     return json.loads(result.stdout)
@@ -98,8 +98,10 @@ def main():
     args=parser.parse_args()
     config=json.loads(Path(args.manifest).read_text())
     api_url=args.api_url or config.get('api_base_url','https://api.github.com')
+    parsed_api=urlsplit(api_url)
+    gh_host='github.com' if parsed_api.hostname=='api.github.com' else parsed_api.hostname
     target_branch=config.get('target_branch','main')
-    get=app_source(args.github_app,config['repo'],api_base_url=api_url,target_branch=target_branch) if args.github_app else lambda path:gh_get(args.gh,path)
+    get=app_source(args.github_app,config['repo'],api_base_url=api_url,target_branch=target_branch) if args.github_app else lambda path:gh_get(args.gh,path,hostname=gh_host)
     urls=list(dict.fromkeys(args.url))
     for url in urls:
         origin=urlsplit(url)

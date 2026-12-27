@@ -57,8 +57,20 @@ class GitHub:
         self.url = url
         self.graphql_url = forge_adapter.github_graphql_url(url)
         self.local = forge_adapter.is_loopback_api_url(url)
-        self.observer_token = (os.environ.get("LIT_QUEUE_OBSERVER_TOKEN") or None) if observer_token is None else observer_token
-        self.token = token if token is not None else os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        is_canonical_or_local = self.url == "https://api.github.com" or self.local
+        # Never leak ambient github.com credentials to a GHES origin.
+        if observer_token is not None:
+            self.observer_token = observer_token
+        elif is_canonical_or_local:
+            self.observer_token = os.environ.get("LIT_QUEUE_OBSERVER_TOKEN") or None
+        else:
+            self.observer_token = None
+        if token is not None:
+            self.token = token
+        elif is_canonical_or_local:
+            self.token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        else:
+            self.token = None
         if not self.token:
             hostname = "github.com" if parsed.hostname == "api.github.com" else parsed.hostname
             self.token = subprocess.check_output(

@@ -394,9 +394,11 @@ class Handler(BaseHTTPRequestHandler):
                             'claim':row['claim'],'metadata':json.loads(row['metadata']),
                         })
                     if self.path == '/health':
+                        v4_live = callable(getattr(self.server, 'v4_publisher', None))
                         return self.reply(200,{'service':'lit-task-broker','last_cycle':self.server.last_cycle,
                                                'last_error':self.server.last_error,'api_version':3,
-                                               'supported_api_versions':[3,4]})
+                                               'supported_api_versions':[3,4] if v4_live else [3],
+                                               'v4_proposal_enabled':v4_live})
             if self.command == 'POST' and route == '/v4/artifacts':
                 if self.server.replica is not None:
                     raise admission.Rejected('artifact_replication_unsupported',503,False)

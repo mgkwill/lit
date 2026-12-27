@@ -410,6 +410,12 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
     }
     let head = read_head(&target)?;
     if !force {
+        let _guard = super::transaction::lock_writes(&target)?;
+        if target.join(".lit/transaction.json").exists() {
+            return Err(LitError::repository(
+                "Workspace has an open transaction; re-run with --force to destroy",
+            ));
+        }
         let ctx = RepoContext::at(&target)?;
         let status = super::status::execute_in(&ctx)?;
         if !status.clean {
@@ -420,6 +426,38 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
         if head != base {
             return Err(LitError::repository(
                 "Workspace has commits above its pinned base; re-run with --force to destroy",
+            ));
+        }
+        // Check all branch refs so unique commits on a non-current branch are not silently lost.
+        let heads_dir = target.join(".lit/refs/heads");
+        if heads_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let mut stack = vec![heads_dir];
+            while let Some(dir) = stack.pop() {
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let emeta = entry.path().symlink_metadata()?;
+                    if emeta.is_dir() {
+                        stack.push(entry.path());
+                    } else if emeta.is_file() {
+                        let ref_oid = fs::read_to_string(entry.path())?.trim().to_owned();
+                        if ref_oid != base {
+                            return Err(LitError::repository(
+                                "Workspace has branch refs pointing away from its pinned base; re-run with --force to destroy",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Refuse removal if saved stashes exist.
+        let stash_ref = target.join(".lit/refs/stash");
+        let stash_dir = target.join(".lit/stash");
+        if stash_ref.symlink_metadata().is_ok()
+            || (stash_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && fs::read_dir(&stash_dir)?.next().is_some())
+        {
+            return Err(LitError::repository(
+                "Workspace has saved stashes; re-run with --force to destroy",
             ));
         }
     }
@@ -532,13 +570,48 @@ fn is_safe_helper_file(path: &Path, label: &str) -> Result<PathBuf, LitError> {
             "{label} must not be group- or world-writable"
         )));
     }
-    Ok(path.canonicalize()?)
+    let canon = path.canonicalize()?;
+    if let Some(parent) = canon.parent() {
+        let pmeta = parent
+            .symlink_metadata()
+            .map_err(|e| LitError::repository(format!("Cannot inspect {label} directory: {e}")))?;
+        if !pmeta.is_dir() || pmeta.permissions().mode() & 0o022 != 0 {
+            return Err(LitError::repository(format!(
+                "{label} parent directory must not be group- or world-writable"
+            )));
+        }
+    }
+    Ok(canon)
 }
 
-fn locate_broker_client(workspace: &Path) -> Result<PathBuf, LitError> {
+fn locate_trusted_python() -> Result<PathBuf, LitError> {
+    for candidate in [
+        "/usr/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+    ] {
+        let path = Path::new(candidate);
+        if path.symlink_metadata().is_ok()
+            && path.canonicalize().is_ok_and(|c| {
+                c.symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o022 == 0)
+            })
+        {
+            return Ok(path.to_path_buf());
+        }
+    }
+    Err(LitError::repository(
+        "Trusted python3 interpreter not found in standard system locations",
+    ))
+}
+
+fn locate_broker_client_with_override(
+    workspace: &Path,
+    explicit: Option<&str>,
+) -> Result<PathBuf, LitError> {
     let ws_canon = workspace.canonicalize()?;
-    if let Ok(explicit) = std::env::var("LIT_BROKER_CLIENT") {
-        let path = PathBuf::from(explicit);
+    if let Some(value) = explicit {
+        let path = PathBuf::from(value);
         let safe = is_safe_helper_file(&path, "LIT_BROKER_CLIENT helper")?;
         if safe.starts_with(&ws_canon) {
             return Err(LitError::repository(
@@ -565,6 +638,11 @@ fn locate_broker_client(workspace: &Path) -> Result<PathBuf, LitError> {
     Err(LitError::repository(
         "Installed broker client helper tools/task_broker_client.py not found (set LIT_BROKER_CLIENT)",
     ))
+}
+
+fn locate_broker_client(workspace: &Path) -> Result<PathBuf, LitError> {
+    let explicit = std::env::var("LIT_BROKER_CLIENT").ok();
+    locate_broker_client_with_override(workspace, explicit.as_deref())
 }
 
 fn is_lower_hex(value: &str, expected_len: usize) -> bool {
@@ -644,8 +722,13 @@ pub fn propose(opts: ProposeOptions) -> Result<WorkspaceProposeResponse, LitErro
     let payload_bytes = serde_json::to_vec(&payload)
         .map_err(|e| LitError::repository(format!("Failed to encode proposal payload: {e}")))?;
 
-    let mut cmd = Command::new("python3");
+    let python_exe = locate_trusted_python()?;
+    let helper_dir = helper
+        .parent()
+        .ok_or_else(|| LitError::repository("Broker client helper has no parent directory"))?;
+    let mut cmd = Command::new(&python_exe);
     cmd.env_clear();
+    cmd.current_dir(helper_dir);
     for var in [
         "PATH",
         "HOME",
@@ -660,6 +743,8 @@ pub fn propose(opts: ProposeOptions) -> Result<WorkspaceProposeResponse, LitErro
         }
     }
     cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg("-E")
+        .arg("-s")
         .arg("-B")
         .arg(&helper)
         .arg("--url")
@@ -769,12 +854,10 @@ mod tests {
         let mut perms = fs::metadata(&helper).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&helper, perms).unwrap();
-        let err = is_safe_helper_file(&helper, "helper").unwrap();
-        assert!(err.starts_with(ws.canonicalize().unwrap()));
-        // Verify direct call rejects workspace-embedded helper when set via env check.
+        assert!(locate_broker_client_with_override(&ws, Some(helper.to_str().unwrap())).is_err());
         assert!(
-            locate_broker_client(&ws).is_err()
-                || !locate_broker_client(&ws)
+            locate_broker_client_with_override(&ws, None).is_err()
+                || !locate_broker_client_with_override(&ws, None)
                     .unwrap()
                     .starts_with(ws.canonicalize().unwrap())
         );
