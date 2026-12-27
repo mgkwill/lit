@@ -7,7 +7,7 @@ use crate::response::{AuditInvalidEntry, AuditVerifyResponse, LegacyAuditSummary
 pub fn verify(log_path: Option<String>) -> Result<AuditVerifyResponse, LitError> {
     let resolved = AuditLog::configured_log_path(log_path.as_deref()).map_err(|e| {
         let public = if e.starts_with("Ambiguous audit history") {
-            "Ambiguous audit history: default audit log contains entries while a different audit_log_path is configured. Migrate explicitly or pass --log."
+            "Ambiguous audit history detected; migrate explicitly or pass --log."
         } else {
             "Audit log configuration or path inspection failed. Check audit_log_path and permissions."
         };

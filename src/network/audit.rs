@@ -560,6 +560,9 @@ impl AuditLog {
             vec![default_log, default_v2.as_path(), legacy_v2_v2.as_path()]
         };
         for candidate in candidates {
+            if candidate == resolved {
+                continue;
+            }
             match inspect_regular_file(candidate)? {
                 FileInspection::Missing => {}
                 FileInspection::Exists(meta) if meta.len() > 0 => {
@@ -928,22 +931,21 @@ fn get_or_create_signing_key(key_path: &Path) -> Result<Zeroizing<Vec<u8>>, Stri
     }
     drop(tmp);
 
-    #[cfg(windows)]
-    {
-        let mut perms = fs::metadata(&tmp_path)
-            .map_err(|e| format!("Failed to get key file metadata: {}", e))?
-            .permissions();
-        perms.set_readonly(true);
-        if let Err(e) = fs::set_permissions(&tmp_path, perms) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to set key file permissions: {}", e));
-        }
-    }
-
     let link_res = fs::hard_link(&tmp_path, key_path);
     let _ = fs::remove_file(&tmp_path);
     match link_res {
-        Ok(()) => Ok(candidate),
+        Ok(()) => {
+            #[cfg(windows)]
+            {
+                let mut perms = fs::metadata(key_path)
+                    .map_err(|e| format!("Failed to get key file metadata: {}", e))?
+                    .permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(key_path, perms)
+                    .map_err(|e| format!("Failed to set key file permissions: {}", e))?;
+            }
+            Ok(candidate)
+        }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => read_signing_key(key_path),
         Err(e) => Err(format!("Failed to publish signing key: {}", e)),
     }
