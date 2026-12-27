@@ -239,7 +239,33 @@ fn persist(path: &Path, data: &impl Serialize) -> Result<(), String> {
 pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS allows opening a directory handle on Windows.
+        // NTFS journals directory metadata updates automatically and rejects
+        // FlushFileBuffers on non-privileged directory handles with AccessDenied.
+        // NOTE (DACL hardening): `%USERPROFILE%\.lit\key-state` relies on the
+        // per-user profile ACL on Windows; shared-profile deployments should
+        // additionally restrict this directory to the owning SID via icacls /
+        // SetNamedSecurityInfoW (outside the minimal `Win32_Storage_FileSystem`
+        // crate feature currently enabled in Cargo.toml).
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(dir) => match dir.sync_all() {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(e) => return Err(e),
+            },
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
     Ok(())
 }

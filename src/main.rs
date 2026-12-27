@@ -936,9 +936,28 @@ enum SandboxCommands {
         /// Require OS-enforced filesystem confinement and deny network access
         #[arg(long)]
         strict: bool,
+        /// Maximum wall-clock runtime in seconds (kills the process group on expiry)
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Maximum memory limit in megabytes (RLIMIT_AS on Linux, Job Object on Windows)
+        #[arg(long, value_name = "MB")]
+        max_memory: Option<u64>,
+        /// Maximum process limit (RLIMIT_NPROC on Unix, Job Object on Windows)
+        #[arg(long, value_name = "N")]
+        max_pids: Option<u64>,
         /// Command and arguments to run (after --)
         #[arg(last = true)]
         cmd: Vec<String>,
+    },
+    /// Show added, modified, and deleted files/symlinks compared to the source repo
+    Diff {
+        /// Sandbox name
+        name: String,
+    },
+    /// Safely promote verified sandbox changes back into the source repo
+    Apply {
+        /// Sandbox name
+        name: String,
     },
     /// List all sandboxes
     List,
@@ -1631,11 +1650,27 @@ fn run() {
         // Sandbox
         Commands::Sandbox { command } => match command {
             SandboxCommands::Init { name } => run!(commands::sandbox::execute_init(name)),
-            SandboxCommands::Run { name, strict, cmd } => {
-                run!(commands::sandbox::execute_run_with_options(
-                    name, cmd, strict
+            SandboxCommands::Run {
+                name,
+                strict,
+                timeout,
+                max_memory,
+                max_pids,
+                cmd,
+            } => {
+                run!(commands::sandbox::execute_run_with_limits(
+                    name,
+                    cmd,
+                    commands::sandbox::RunOptions {
+                        strict,
+                        timeout_secs: timeout,
+                        max_memory_mb: max_memory,
+                        max_pids,
+                    },
                 ))
             }
+            SandboxCommands::Diff { name } => run!(commands::sandbox::execute_diff(name)),
+            SandboxCommands::Apply { name } => run!(commands::sandbox::execute_apply(name)),
             SandboxCommands::List => run!(commands::sandbox::execute_list()),
             SandboxCommands::Destroy { name } => run!(commands::sandbox::execute_destroy(name)),
         },
