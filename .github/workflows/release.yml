@@ -141,7 +141,7 @@ jobs:
   # the five primary qualification targets.
   build-static-musl:
     name: Build static musl (optional) ${{ matrix.target }}
-    if: ${{ github.event_name != 'workflow_call' || inputs.include_static_musl }}
+    if: ${{ github.event_name == 'push' || inputs.include_static_musl == true }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:

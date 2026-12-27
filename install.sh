@@ -121,9 +121,15 @@ verify_sha256sums() {
     local found_count=0
     local line_re='^([a-f0-9]{64})  ([A-Za-z0-9._-]+)$'
 
-    # Reject CR bytes so malformed CRLF lines cannot bypass strict matching.
+    # Reject CR and NUL bytes so malformed lines cannot bypass strict matching.
     if LC_ALL=C grep -q $'\r' -- "$sums_file"; then
         die 'SHA256SUMS contains invalid carriage return characters.' 1
+    fi
+    local raw_len clean_len
+    raw_len="$(wc -c < "$sums_file" | tr -d '[:space:]')"
+    clean_len="$(tr -d '\0' < "$sums_file" | wc -c | tr -d '[:space:]')"
+    if [[ "$raw_len" != "$clean_len" ]]; then
+        die 'SHA256SUMS contains invalid NUL bytes.' 1
     fi
 
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -213,25 +219,28 @@ PYMETA
     fi
 
     if command -v jq >/dev/null 2>&1; then
-        jq -e \
+        jq -es \
             --arg ver "$expected_version" \
             --arg arch "$archive_name" \
             --arg sha "$actual_sha" \
             --arg commit "$expected_commit" \
             '
-            type == "object"
-            and (keys | sort) == ["archives", "product", "purpose", "source_commit", "version"]
-            and .product == "OpenLit"
-            and .version == $ver
-            and .purpose == "release-candidate"
-            and (.source_commit | type == "string" and test("^[a-f0-9]{40}$"))
-            and ($commit == "" or .source_commit == $commit)
-            and (.archives | type == "object" and length > 0)
-            and (.archives | to_entries | all(
-                (.key | test("^[A-Za-z0-9._-]+$") and (startswith(".") | not) and (contains("..") | not))
-                and (.value | type == "string" and test("^[a-f0-9]{64}$"))
+            length == 1
+            and (.[0] | (
+                type == "object"
+                and (keys | sort) == ["archives", "product", "purpose", "source_commit", "version"]
+                and (.product | type == "string") and .product == "OpenLit"
+                and (.version | type == "string") and .version == $ver
+                and (.purpose | type == "string") and .purpose == "release-candidate"
+                and (.source_commit | type == "string" and test("^[a-f0-9]{40}$"))
+                and ($commit == "" or .source_commit == $commit)
+                and (.archives | type == "object" and length > 0)
+                and (.archives | to_entries | all(
+                    (.key | test("^[A-Za-z0-9._-]+$") and (startswith(".") | not) and (contains("..") | not))
+                    and (.value | type == "string" and test("^[a-f0-9]{64}$"))
+                ))
+                and .archives[$arch] == $sha
             ))
-            and .archives[$arch] == $sha
             ' "$metadata_file" >/dev/null || die 'Signed RELEASE.json validation failed.' 1
         return
     fi
@@ -496,7 +505,7 @@ if [[ "$base_url" =~ $bad_chars_re ]]; then
 fi
 base_url_lower="$(printf '%s' "$base_url" | tr '[:upper:]' '[:lower:]')"
 case "$base_url_lower" in
-    *"/../"*|*/..|*"/./"*|*/.|*"%2e%2e"*|*"%2f"*)
+    *"/../"*|*/..|*"/./"*|*/.|*"%2e"*|*"%2f"*|*"%5c"*)
         die "Release base URL must not contain path traversal or encoded separators: $base_url" 2
         ;;
 esac
@@ -510,8 +519,12 @@ https_re='^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:]]*)?$'
 loopback_http_re='^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/[^[:space:]]*)?$'
 file_url_re='^file:///[^[:space:]]*$'
 
-# Reject bracket characters outside the exact IPv6 loopback host [::1].
-url_no_ipv6_loopback="${base_url#http://[::1]}"
+# Reject bracket characters outside the exact literal IPv6 loopback host [::1].
+if [[ "${base_url:0:12}" == 'http://[::1]' ]]; then
+    url_no_ipv6_loopback="${base_url:12}"
+else
+    url_no_ipv6_loopback="$base_url"
+fi
 case "$url_no_ipv6_loopback" in
     *'['*|*']'*)
         die "Release base URL must not contain curl glob brackets: $base_url" 2
@@ -614,10 +627,15 @@ for expected_file in lit LICENSE NOTICE.md THIRD_PARTY_NOTICES.txt; do
     check_regular_nonempty_file "$extract_dir/$expected_file" "Extracted $expected_file"
 done
 
-# 4. Ensure destination directories are real directories (not symlinks) and install atomically.
-if [[ ! -d "$install_root" ]]; then
+# 4. Validate the install root and descendant directories (no symlinks),
+#    preflight all targets, stage every file, then publish notices before lit.
+[[ ! -L "$install_root" ]] || die "Refusing to install through symlinked directory: $install_root" 1
+if [[ -e "$install_root" ]]; then
+    [[ -d "$install_root" ]] || die "Destination path is not a directory: $install_root" 1
+else
     mkdir -p -- "$install_root"
 fi
+ensure_real_directory "$install_root"
 bin_dir="$install_root/bin"
 share_dir="$install_root/share"
 doc_parent="$share_dir/doc"
@@ -627,7 +645,7 @@ ensure_real_directory "$share_dir"
 ensure_real_directory "$doc_parent"
 ensure_real_directory "$doc_dir"
 
-atomic_install() {
+stage_install_file() {
     local src="$1"
     local dir="$2"
     local name="$3"
@@ -638,13 +656,23 @@ atomic_install() {
     tmp="$(mktemp "$dir/.${name}.tmp.XXXXXX")"
     staged_files+=("$tmp")
     install -m "$mode" -- "$src" "$tmp"
-    mv -f -- "$tmp" "$dest"
+    STAGED_TMP="$tmp"
 }
 
-atomic_install "$extract_dir/lit" "$bin_dir" 'lit' '0755'
-for notice in LICENSE NOTICE.md THIRD_PARTY_NOTICES.txt; do
-    atomic_install "$extract_dir/$notice" "$doc_dir" "$notice" '0644'
-done
+STAGED_TMP=''
+stage_install_file "$extract_dir/LICENSE" "$doc_dir" 'LICENSE' '0644'
+staged_license="$STAGED_TMP"
+stage_install_file "$extract_dir/NOTICE.md" "$doc_dir" 'NOTICE.md' '0644'
+staged_notice="$STAGED_TMP"
+stage_install_file "$extract_dir/THIRD_PARTY_NOTICES.txt" "$doc_dir" 'THIRD_PARTY_NOTICES.txt' '0644'
+staged_third_party="$STAGED_TMP"
+stage_install_file "$extract_dir/lit" "$bin_dir" 'lit' '0755'
+staged_lit="$STAGED_TMP"
+
+mv -f -- "$staged_license" "$doc_dir/LICENSE"
+mv -f -- "$staged_notice" "$doc_dir/NOTICE.md"
+mv -f -- "$staged_third_party" "$doc_dir/THIRD_PARTY_NOTICES.txt"
+mv -f -- "$staged_lit" "$bin_dir/lit"
 
 echo "Verified and installed OpenLit $version ($target) to $bin_dir/lit"
 echo "License and notices installed to $doc_dir"

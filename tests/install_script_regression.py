@@ -27,14 +27,31 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
 
-class RedirectHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(302)
-        self.send_header('Location', 'http://127.0.0.1:1/redirected')
-        self.end_headers()
+def make_redirect_handler(target_url):
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header('Location', target_url)
+            self.end_headers()
 
-    def log_message(self, format, *args):
-        pass
+        def log_message(self, format, *args):
+            pass
+
+    return RedirectHandler
+
+
+def make_recording_handler(hits):
+    class RecordingHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'unexpected redirect followed')
+
+        def log_message(self, format, *args):
+            pass
+
+    return RecordingHandler
 
 
 def detect_unix_target():
@@ -347,8 +364,13 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
         server.shutdown()
         server.server_close()
 
-    # 2. Loopback HTTP redirects must be rejected.
-    redir_server = ThreadingHTTPServer(('127.0.0.1', 0), RedirectHandler)
+    # 2. Loopback HTTP redirects must be rejected without contacting the target server.
+    target_hits = []
+    target_server = ThreadingHTTPServer(('127.0.0.1', 0), make_recording_handler(target_hits))
+    target_thread = threading.Thread(target=target_server.serve_forever, daemon=True)
+    target_thread.start()
+    redir_url = f'http://127.0.0.1:{target_server.server_port}/redirected'
+    redir_server = ThreadingHTTPServer(('127.0.0.1', 0), make_redirect_handler(redir_url))
     redir_thread = threading.Thread(target=redir_server.serve_forever, daemon=True)
     redir_thread.start()
     try:
@@ -359,10 +381,13 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
             pubkey=good_pub, target=target,
         )
         assert res.returncode != 0
+        assert target_hits == [], f'Installer followed loopback redirect: {target_hits}'
         assert_not_installed(dest_redir)
     finally:
         redir_server.shutdown()
         redir_server.server_close()
+        target_server.shutdown()
+        target_server.server_close()
 
     # 3. Valid release fixture over file:/// URL.
     dest_file = root / 'dest-file'
@@ -406,27 +431,38 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
         assert res.returncode != 0, f'Expected rejection for {label}, got exit 0'
         assert_not_installed(dest_bad)
 
-    # 5. Symlinked destination directory must be refused (M1).
+    # 5. Symlinked install root AND symlinked descendant directory must be refused (H-R1 / M1).
     if not windows:
+        dest_sym_outside = root / 'dest-sym-outside'
+        dest_sym_outside.mkdir()
+        dest_sym_install_root = root / 'dest-sym-install-root'
+        dest_sym_install_root.symlink_to(dest_sym_outside)
+        res = run_release_install(
+            command, outside, env, windows, dest_sym_install_root,
+            version=version, base_url=valid_dir.as_uri(), pubkey=good_pub, target=target,
+        )
+        assert res.returncode != 0
+        assert not (dest_sym_outside / 'bin' / 'lit').exists()
+
         dest_sym_root = root / 'dest-sym-root'
-        dest_sym_target = root / 'dest-sym-outside'
         dest_sym_root.mkdir()
-        dest_sym_target.mkdir()
-        (dest_sym_root / 'bin').symlink_to(dest_sym_target)
+        (dest_sym_root / 'bin').symlink_to(dest_sym_outside)
         res = run_release_install(
             command, outside, env, windows, dest_sym_root,
             version=version, base_url=valid_dir.as_uri(), pubkey=good_pub, target=target,
         )
         assert res.returncode != 0
-        assert not (dest_sym_target / 'lit').exists()
+        assert not (dest_sym_outside / 'lit').exists()
 
-    # 6. Unsafe URL schemes / query / userinfo / globs / traversal must be rejected.
+    # 6. Unsafe URL schemes / query / userinfo / globs / encoded traversal must be rejected.
     bad_urls = [
         'http://example.com/releases',
         'https://example.com/releases?token=1',
         'https://user@example.com/releases',
         'https://example.com/releases/../evil',
         'https://example.com/releases/%2e%2e/evil',
+        'https://example.com/releases/.%2e/evil',
+        'https://example.com/releases/%5cevil',
         'https://example.com/{one,two}',
         'ftp://example.com/releases',
     ]

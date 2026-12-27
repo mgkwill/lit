@@ -210,13 +210,13 @@ function Verify-ReleaseMetadata {
     if (($keys -join ',') -cne ($expectedKeys -join ',')) {
         throw 'RELEASE.json schema mismatch.'
     }
-    if ($data.product -cne 'OpenLit') {
+    if ($data.product -isnot [string] -or $data.product -cne 'OpenLit') {
         throw "RELEASE.json product mismatch: $($data.product)"
     }
-    if ($data.version -cne $ExpectedVersion) {
+    if ($data.version -isnot [string] -or $data.version -cne $ExpectedVersion) {
         throw "RELEASE.json version mismatch (expected $ExpectedVersion, got $($data.version))"
     }
-    if ($data.purpose -cne 'release-candidate') {
+    if ($data.purpose -isnot [string] -or $data.purpose -cne 'release-candidate') {
         throw "RELEASE.json purpose is not release-candidate: $($data.purpose)"
     }
     if ($data.source_commit -isnot [string] -or $data.source_commit -cnotmatch '^[a-f0-9]{40}$') {
@@ -334,31 +334,6 @@ function Expand-VerifiedZip {
     }
 }
 
-function Install-FileAtomically {
-    param(
-        [Parameter(Mandatory = $true)][string]$SourcePath,
-        [Parameter(Mandatory = $true)][string]$DestinationDir,
-        [Parameter(Mandatory = $true)][string]$FileName
-    )
-    $destPath = Join-Path $DestinationDir $FileName
-    if (Test-Path -LiteralPath $destPath -PathType Container) {
-        throw "Refusing to replace directory with file: $destPath"
-    }
-    $stagedPath = Join-Path $DestinationDir (".$FileName.tmp.$([System.Guid]::NewGuid().ToString('N'))")
-    try {
-        [System.IO.File]::Copy($SourcePath, $stagedPath, $false)
-        if ($PSVersionTable.PSVersion.Major -ge 6) {
-            [System.IO.File]::Move($stagedPath, $destPath, $true)
-        } else {
-            Move-Item -LiteralPath $stagedPath -Destination $destPath -Force
-        }
-    } finally {
-        if (Test-Path -LiteralPath $stagedPath) {
-            Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
 if (-not $FromRelease) {
     if ($Version -or $ReleaseBaseUrl -or $MinisignPubkey -or $SourceCommit -or $Target) {
         throw 'Flags -Version, -ReleaseBaseUrl, -MinisignPubkey, -SourceCommit, and -Target require -FromRelease.'
@@ -389,7 +364,7 @@ if ($resolvedVersion -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
     throw "Invalid release version: $resolvedVersion"
 }
 
-if ($SourceCommit -and $SourceCommit -cnotmatch '^[a-f0-9]{40}$') {
+if ($PSBoundParameters.ContainsKey('SourceCommit') -and $SourceCommit -cnotmatch '^[a-f0-9]{40}$') {
     throw "Invalid -SourceCommit SHA (expected 40 lowercase hex chars): $SourceCommit"
 }
 
@@ -405,7 +380,7 @@ $baseUrl = if ($ReleaseBaseUrl) { $ReleaseBaseUrl } else { "https://github.com/m
 $lowerUrl = $baseUrl.ToLowerInvariant()
 if (
     $baseUrl -match '[\s\x00-\x1F\x7F\\?#@{}]' -or
-    $lowerUrl -match '(/\.\./|/\.\.$|/\./|/\.$|%2e%2e|%2f)'
+    $lowerUrl -match '(/\.\./|/\.\.$|/\./|/\.$|%2e|%2f|%5c)'
 ) {
     throw "Invalid release base URL: $baseUrl"
 }
@@ -494,9 +469,13 @@ try {
         Assert-RegularNonEmptyFile -Path (Join-Path $extractDir $name) -Label "Extracted $name"
     }
 
-    # 4. Ensure destination directories are real directories (not symlinks/junctions) and install atomically.
-    if (-not (Test-Path -LiteralPath $effectiveRoot)) {
+    # 4. Validate the install root and descendant directories (no symlinks/junctions),
+    #    preflight all targets, stage every file, then publish notices before lit.exe.
+    if (Test-Path -LiteralPath $effectiveRoot) {
+        Assert-RealDirectory -Path $effectiveRoot
+    } else {
         [void][System.IO.Directory]::CreateDirectory($effectiveRoot)
+        Assert-RealDirectory -Path $effectiveRoot
     }
     $binDir = Join-Path $effectiveRoot 'bin'
     $shareDir = Join-Path $effectiveRoot 'share'
@@ -507,9 +486,36 @@ try {
     Assert-RealDirectory -Path $docParent
     Assert-RealDirectory -Path $docDir
 
-    Install-FileAtomically -SourcePath (Join-Path $extractDir 'lit.exe') -DestinationDir $binDir -FileName 'lit.exe'
-    foreach ($notice in @('LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.txt')) {
-        Install-FileAtomically -SourcePath (Join-Path $extractDir $notice) -DestinationDir $docDir -FileName $notice
+    $stagePlan = @(
+        @{ Source = (Join-Path $extractDir 'LICENSE'); Dir = $docDir; Name = 'LICENSE' },
+        @{ Source = (Join-Path $extractDir 'NOTICE.md'); Dir = $docDir; Name = 'NOTICE.md' },
+        @{ Source = (Join-Path $extractDir 'THIRD_PARTY_NOTICES.txt'); Dir = $docDir; Name = 'THIRD_PARTY_NOTICES.txt' },
+        @{ Source = (Join-Path $extractDir 'lit.exe'); Dir = $binDir; Name = 'lit.exe' }
+    )
+    $stagedEntries = @()
+    try {
+        foreach ($entry in $stagePlan) {
+            $destPath = Join-Path $entry.Dir $entry.Name
+            if (Test-Path -LiteralPath $destPath -PathType Container) {
+                throw "Refusing to replace directory with file: $destPath"
+            }
+            $stagedPath = Join-Path $entry.Dir (".$($entry.Name).tmp.$([System.Guid]::NewGuid().ToString('N'))")
+            [System.IO.File]::Copy($entry.Source, $stagedPath, $false)
+            $stagedEntries += @{ Staged = $stagedPath; Dest = $destPath }
+        }
+        foreach ($item in $stagedEntries) {
+            if ($PSVersionTable.PSVersion.Major -ge 6) {
+                [System.IO.File]::Move($item.Staged, $item.Dest, $true)
+            } else {
+                Move-Item -LiteralPath $item.Staged -Destination $item.Dest -Force
+            }
+        }
+    } finally {
+        foreach ($item in $stagedEntries) {
+            if (Test-Path -LiteralPath $item.Staged) {
+                Remove-Item -LiteralPath $item.Staged -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 
     Write-Host "Verified and installed OpenLit $resolvedVersion ($resolvedTarget) to $(Join-Path $binDir 'lit.exe')"
