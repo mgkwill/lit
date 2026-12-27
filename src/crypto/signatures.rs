@@ -777,7 +777,8 @@ pub struct AllowedSigners {
 impl AllowedSigners {
     /// Resolve the default operator `allowed_signers` path:
     /// `explicit` > `LIT_ALLOWED_SIGNERS` env > `~/.lit/allowed_signers`.
-    /// Never consults repository config.
+    /// Never consults repository config. Relative paths from `LIT_ALLOWED_SIGNERS`
+    /// are rejected to avoid cwd-dependent trust redirection.
     pub fn resolve_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
         let path = if let Some(p) = explicit {
             p.to_path_buf()
@@ -785,6 +786,10 @@ impl AllowedSigners {
             let p = PathBuf::from(env_p);
             if p.as_os_str().is_empty() {
                 resolve_home_dir()?.join(".lit").join("allowed_signers")
+            } else if !p.is_absolute() {
+                return Err(
+                    "LIT_ALLOWED_SIGNERS must be an absolute operator-controlled path".to_string(),
+                );
             } else {
                 p
             }
@@ -794,33 +799,78 @@ impl AllowedSigners {
         Ok(path)
     }
 
-    /// Reject any trust store path that lives inside a repository's `.lit/` directory.
-    /// Ensures a cloned repository cannot supply its own trust roots.
+    /// Reject any trust store path that lives anywhere inside the canonical
+    /// repository root (not only `.lit/`). Ensures a cloned repository cannot
+    /// supply its own trust roots through checkout files or symlinks.
     pub fn reject_repo_local_path(path: &Path, repo_root: Option<&Path>) -> Result<(), String> {
         let Some(root) = repo_root else {
             return Ok(());
         };
-        let repo_lit = root.join(".lit");
-        let norm_repo_lit = fs::canonicalize(&repo_lit).unwrap_or(repo_lit);
+        let norm_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         // Walk up to the nearest existing ancestor to handle not-yet-created files safely.
-        let mut probe = path;
+        let abs_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("Cannot resolve current directory: {e}"))?
+                .join(path)
+        };
+        let mut probe = abs_path.as_path();
         let resolved_candidate = loop {
             if let Ok(canon) = fs::canonicalize(probe) {
-                let tail = path.strip_prefix(probe).unwrap_or(Path::new(""));
+                let tail = abs_path.strip_prefix(probe).unwrap_or(Path::new(""));
                 break canon.join(tail);
             }
             match probe.parent() {
                 Some(parent) if parent != probe => probe = parent,
-                _ => break path.to_path_buf(),
+                _ => break abs_path.clone(),
             }
         };
-        if resolved_candidate.starts_with(&norm_repo_lit) {
+        if resolved_candidate.starts_with(&norm_root) {
             return Err(
-                "Refusing to load or write allowed_signers inside a repository's .lit directory"
+                "Refusing to load or write allowed_signers inside the repository checkout"
                     .to_string(),
             );
         }
         Ok(())
+    }
+
+    /// Acquire an exclusive advisory lock guarding concurrent read-modify-write
+    /// updates (e.g., `trust` vs `revoke`) against the operator trust store.
+    pub fn with_locked_update<T>(
+        explicit: Option<&Path>,
+        repo_root: Option<&Path>,
+        f: impl FnOnce(&mut AllowedSigners) -> Result<T, String>,
+    ) -> Result<(T, PathBuf), String> {
+        let path = Self::resolve_path(explicit)?;
+        Self::reject_repo_local_path(&path, repo_root)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure_private_dir(parent)?;
+        let lock_name = format!(
+            ".{}.lock",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("allowed_signers")
+        );
+        let lock_path = parent.join(lock_name);
+        reject_symlinks_on_path(&lock_path)?;
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("Failed to open allowed_signers lock: {e}"))?;
+        lock_file
+            .lock()
+            .map_err(|e| format!("Failed to lock allowed_signers: {e}"))?;
+        let mut store = Self::load_from_path(&path)?;
+        let out = f(&mut store)?;
+        store.save()?;
+        Ok((out, path))
     }
 
     /// Load the operator trust store. A missing file produces an empty store
@@ -1144,11 +1194,20 @@ mod tests {
     #[test]
     fn test_trust_store_rejects_repo_local_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo_lit = tmp.path().join(".lit");
+        let repo = tmp.path().join("repo");
+        let repo_lit = repo.join(".lit");
         fs::create_dir_all(&repo_lit).unwrap();
-        let bad = repo_lit.join("allowed_signers");
-        assert!(AllowedSigners::reject_repo_local_path(&bad, Some(tmp.path())).is_err());
-        let good = tmp.path().join("operator_allowed_signers");
-        assert!(AllowedSigners::reject_repo_local_path(&good, Some(tmp.path())).is_ok());
+        // Both .lit/ and anywhere inside the checkout must be rejected.
+        assert!(AllowedSigners::reject_repo_local_path(
+            &repo_lit.join("allowed_signers"),
+            Some(&repo)
+        )
+        .is_err());
+        assert!(
+            AllowedSigners::reject_repo_local_path(&repo.join("allowed_signers"), Some(&repo))
+                .is_err()
+        );
+        let outside = tmp.path().join("operator_allowed_signers");
+        assert!(AllowedSigners::reject_repo_local_path(&outside, Some(&repo)).is_ok());
     }
 }

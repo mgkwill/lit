@@ -207,12 +207,21 @@ fn verify_tag(
                 });
             }
             let trust = AllowedSigners::load(allowed_signers, Some(repo_root))?;
-            let status = match tag.verify_signature_with_scheme() {
-                Ok(scheme) => {
-                    let sig = tag.pq_signature.as_ref().expect("checked is_some");
-                    trust.classify_verified(sig, scheme)
+            let status = if tag.tag_name != tag_name {
+                SignatureStatus::Invalid {
+                    reason: format!(
+                        "Signed tag name '{}' does not match ref 'tags/{}'",
+                        tag.tag_name, tag_name
+                    ),
                 }
-                Err(reason) => SignatureStatus::Invalid { reason },
+            } else {
+                match tag.verify_signature_with_scheme() {
+                    Ok(scheme) => {
+                        let sig = tag.pq_signature.as_ref().expect("checked is_some");
+                        trust.classify_verified(sig, scheme)
+                    }
+                    Err(reason) => SignatureStatus::Invalid { reason },
+                }
             };
             let (valid, algorithm, fingerprint, identity, scheme, message) = match &status {
                 SignatureStatus::ValidTrusted {

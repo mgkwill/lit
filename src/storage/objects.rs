@@ -78,14 +78,11 @@ impl ObjectStore {
 
     /// Write an object to storage
     pub fn write(&self, object: &Object) -> Result<ObjectHash, String> {
-        let _key_guard = if self.encryption_enabled()? {
-            Some(
-                lock_key_writes(&self.repo, false)
-                    .map_err(|e| format!("Lock encryption key: {e}"))?,
-            )
-        } else {
-            None
-        };
+        // Always hold the shared key-write guard before inspecting encryption
+        // config so a concurrent `enable-encryption` migration cannot finish
+        // while a plaintext object is still being written.
+        let _key_guard =
+            lock_key_writes(&self.repo, false).map_err(|e| format!("Lock encryption key: {e}"))?;
         let hash = object.hash();
         let path = self.object_path(&hash);
 

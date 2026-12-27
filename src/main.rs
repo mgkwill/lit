@@ -1019,6 +1019,7 @@ fn run() {
                     use std::io::Write;
                     let _ = std::io::stderr().write_all(&output);
                     let _ = std::io::stderr().write_all(b"\n");
+                    crypto::encryption::clear_dek_cache();
                     process::exit(1);
                 }
             }
@@ -1039,27 +1040,20 @@ fn run() {
             key,
             ephemeral,
         } => {
-            let want_sign = sign || loaded_config.agent.auto_sign;
-            let sign_opts = commands::key::SigningOptions {
-                sign: want_sign,
-                key,
-                ephemeral,
-            };
-            let result = (|| -> Result<response::CommitResponse, errors::LitError> {
-                if want_sign {
-                    commands::key::ensure_signing_key_available(&sign_opts)?;
-                }
-                let mut resp = commands::commit::execute(message, author)?;
-                if want_sign {
-                    let root = core::find_repo_root()?;
-                    let signed_hash =
-                        commands::key::sign_commit_at_head(&root, &resp.hash, &sign_opts)?;
-                    resp.short_hash = signed_hash.short();
-                    resp.hash = signed_hash.to_string();
-                }
-                Ok(resp)
-            })();
-            run!(result);
+            // Only explicit --sign or operator-controlled auto-sign may use the operator key.
+            let want_sign = sign || commands::key::operator_auto_sign();
+            if want_sign {
+                let sign_opts = commands::key::SigningOptions {
+                    sign: true,
+                    key,
+                    ephemeral,
+                };
+                run!(commands::key::create_signed_commit(
+                    message, author, &sign_opts
+                ));
+            } else {
+                run!(commands::commit::execute(message, author));
+            }
         }
         Commands::Status => run!(commands::status::execute()),
         Commands::Log { count, oneline } => run!(commands::log::execute(count, oneline)),
@@ -1092,16 +1086,17 @@ fn run() {
             if abort {
                 run!(commands::merge::abort())
             } else {
-                let want_sign = sign || loaded_config.agent.auto_sign;
-                let sign_opts = commands::key::SigningOptions {
-                    sign: want_sign,
-                    key,
-                    ephemeral,
-                };
+                let want_sign = sign || commands::key::operator_auto_sign();
                 let result = (|| -> Result<response::MergeResponse, errors::LitError> {
-                    if want_sign {
-                        commands::key::ensure_signing_key_available(&sign_opts)?;
-                    }
+                    // Unlock signing key BEFORE mutating repository state.
+                    let unlocked = if want_sign {
+                        Some(commands::key::resolve_signing_keypair(
+                            key.as_deref(),
+                            ephemeral,
+                        )?)
+                    } else {
+                        None
+                    };
                     let mut resp = commands::merge::execute_with_options(
                         branch.expect("branch required for merge"),
                         strategy,
@@ -1112,12 +1107,15 @@ fn run() {
                             message,
                         },
                     )?;
-                    if want_sign && resp.merged && !resp.fast_forward && !resp.has_conflicts {
-                        if let Some(hash) = resp.commit_hash.clone() {
-                            let root = core::find_repo_root()?;
-                            let signed_hash =
-                                commands::key::sign_commit_at_head(&root, &hash, &sign_opts)?;
-                            resp.commit_hash = Some(signed_hash.to_string());
+                    if let Some((_label, keypair, _eph)) = unlocked {
+                        if resp.merged && !resp.fast_forward && !resp.has_conflicts {
+                            if let Some(hash) = resp.commit_hash.clone() {
+                                let root = core::find_repo_root()?;
+                                let signed_hash = commands::key::sign_commit_at_head_with_keypair(
+                                    &root, &hash, &keypair,
+                                )?;
+                                resp.commit_hash = Some(signed_hash.to_string());
+                            }
                         }
                     }
                     Ok(resp)
@@ -1187,7 +1185,11 @@ fn run() {
             allowed_signers,
         } => {
             let want_sign = sign
-                || (loaded_config.agent.auto_sign && !verify && !delete && !list && name.is_some());
+                || (commands::key::operator_auto_sign()
+                    && !verify
+                    && !delete
+                    && !list
+                    && name.is_some());
             run!(commands::tag::execute_with_options(
                 name,
                 message,
@@ -1337,27 +1339,19 @@ fn run() {
                     process::exit(1);
                 }
             };
-            let want_sign = sign || loaded_config.agent.auto_sign;
-            let sign_opts = commands::key::SigningOptions {
-                sign: want_sign,
-                key,
-                ephemeral,
-            };
-            let result = (|| -> Result<response::SnapshotResponse, errors::LitError> {
-                if want_sign {
-                    commands::key::ensure_signing_key_available(&sign_opts)?;
-                }
-                let mut resp = commands::snapshot::execute(message, author, meta)?;
-                if want_sign {
-                    let root = core::find_repo_root()?;
-                    let signed_hash =
-                        commands::key::sign_commit_at_head(&root, &resp.hash, &sign_opts)?;
-                    resp.short_hash = signed_hash.short();
-                    resp.hash = signed_hash.to_string();
-                }
-                Ok(resp)
-            })();
-            run!(result);
+            let want_sign = sign || commands::key::operator_auto_sign();
+            if want_sign {
+                let sign_opts = commands::key::SigningOptions {
+                    sign: true,
+                    key,
+                    ephemeral,
+                };
+                run!(commands::key::create_signed_snapshot(
+                    message, author, meta, &sign_opts
+                ));
+            } else {
+                run!(commands::snapshot::execute(message, author, meta));
+            }
         }
         Commands::Search {
             query,

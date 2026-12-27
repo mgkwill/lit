@@ -308,10 +308,27 @@ fn prepare(
             super::lfs::validate_lfs_oid(&oid)?;
             let source = checked_path(&metadata, &rel)?;
             let raw = fs::read(source)?;
-            let plaintext = old.decrypt(&raw)?;
-            if crate::core::ObjectHash::from_bytes(&plaintext).as_str() != oid {
-                return Err(format!("LFS object integrity mismatch during rotation: {oid}").into());
-            }
+            let plaintext = match old.decrypt(&raw) {
+                Ok(bytes) => {
+                    if crate::core::ObjectHash::from_bytes(&bytes).as_str() != oid {
+                        return Err(format!(
+                            "LFS object integrity mismatch during rotation: {oid}"
+                        )
+                        .into());
+                    }
+                    bytes
+                }
+                Err(decrypt_err) => {
+                    // Baseline encrypted repositories stored LFS payloads in plaintext.
+                    // Allow migration if and only if the raw bytes match the content-addressed OID.
+                    if old.is_enabled() && crate::core::ObjectHash::from_bytes(&raw).as_str() == oid
+                    {
+                        raw
+                    } else {
+                        return Err(decrypt_err.into());
+                    }
+                }
+            };
             stage_bytes(&files.join(&rel), &new.encrypt(&plaintext)?)?;
             paths.push(rel);
             lfs_objects_rotated += 1;

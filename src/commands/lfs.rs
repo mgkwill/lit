@@ -135,12 +135,11 @@ pub(crate) fn validate_lfs_oid(oid: &str) -> Result<(), String> {
 }
 
 /// Resolve a path-confined LFS object path under `.lit/lfs/objects/`,
-/// rejecting any symlink along the path.
+/// rejecting any symlink including `.lit` itself.
 pub(crate) fn lfs_object_path(repo_root: &Path, oid: &str) -> Result<PathBuf, String> {
     validate_lfs_oid(oid)?;
-    let lit_dir = repo_root.join(".lit");
-    let parts = ["lfs", "objects", &oid[..4], &oid[4..]];
-    let mut path = lit_dir;
+    let parts = [".lit", "lfs", "objects", &oid[..4], &oid[4..]];
+    let mut path = repo_root.to_path_buf();
     for part in parts {
         path.push(part);
         match fs::symlink_metadata(&path) {
@@ -255,14 +254,16 @@ pub fn store_lfs_object(
     repo_root: &Path,
     content: &[u8],
 ) -> Result<LfsPointer, crate::errors::LitError> {
+    // Always hold the shared key-write guard before reading encryption config
+    // so concurrent `enable-encryption` cannot miss a newly written plaintext object.
+    let _key_guard =
+        lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
     require_rotation_complete(repo_root)?;
     let pointer = LfsPointer::from_content(content);
     let obj_path = lfs_object_path(repo_root, &pointer.oid)?;
 
     let config = EncryptionConfig::load(repo_root)?;
     if config.enabled {
-        let _key_guard =
-            lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
         let manager = EncryptionManager::for_repository(repo_root, None, true)?;
         let ciphertext = manager.encrypt(content)?;
         atomic_write_lfs(&obj_path, &ciphertext, true)?;
@@ -279,6 +280,8 @@ pub fn read_lfs_object(
     repo_root: &Path,
     pointer: &LfsPointer,
 ) -> Result<Vec<u8>, crate::errors::LitError> {
+    let _key_guard =
+        lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
     require_rotation_complete(repo_root)?;
     pointer.validate()?;
     let obj_path = lfs_object_path(repo_root, &pointer.oid)?;
@@ -292,7 +295,20 @@ pub fn read_lfs_object(
     let config = EncryptionConfig::load(repo_root)?;
     let plaintext = if config.enabled {
         let manager = EncryptionManager::for_repository(repo_root, None, false)?;
-        manager.decrypt(&stored)?
+        match manager.decrypt(&stored) {
+            Ok(bytes) => bytes,
+            Err(decrypt_err) => {
+                if stored.len() as u64 == pointer.size
+                    && ObjectHash::from_bytes(&stored).as_str() == pointer.oid
+                {
+                    return Err(
+                        "Legacy plaintext LFS object found in encrypted repository; run 'lit rotate-key' to encrypt it"
+                            .into(),
+                    );
+                }
+                return Err(decrypt_err.into());
+            }
+        }
     } else {
         stored
     };

@@ -102,6 +102,11 @@ pub fn clear_dek_cache() {
     }
 }
 
+/// Number of currently memoized DEK entries (used for cache lifecycle verification).
+pub fn dek_cache_len() -> usize {
+    DEK_CACHE.lock().map(|cache| cache.len()).unwrap_or(0)
+}
+
 /// Invalidate any memoized DEKs associated with the given key file path.
 pub fn invalidate_dek_cache_for_key(key_file: &Path) {
     let canonical = canonical_key_path(key_file);
@@ -970,11 +975,12 @@ pub fn clear_passphrase_cache() {
     clear_dek_cache();
 }
 
-/// Clear cached passphrase for specific repository
+/// Clear cached passphrase for specific repository (and flush memoized DEKs).
 pub fn clear_cached_passphrase(repo_path: &str) {
     if let Ok(mut cache) = PASSPHRASE_CACHE.lock() {
         cache.remove(repo_path);
     }
+    clear_dek_cache();
 }
 
 /// Get passphrase from non-interactive sources
@@ -995,13 +1001,12 @@ pub(crate) fn get_passphrase_non_interactive(
 
     // 2. Check LIT_PASSPHRASE_FILE env var
     if let Ok(path) = std::env::var("LIT_PASSPHRASE_FILE") {
-        if let Ok(pass) = std::fs::read_to_string(&path) {
-            let pass = pass
-                .trim_end_matches('\n')
-                .trim_end_matches('\r')
-                .to_string();
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let mut pass = Zeroizing::new(raw);
+            let len = pass.trim_end_matches(['\r', '\n']).len();
+            pass.truncate(len);
             if !pass.is_empty() {
-                return Some(Zeroizing::new(pass));
+                return Some(pass);
             }
         }
     }

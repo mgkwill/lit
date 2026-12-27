@@ -94,6 +94,8 @@ pub(crate) fn encode_ref_file(
     destination: &Path,
     text: &str,
 ) -> Result<Vec<u8>, String> {
+    let _key_guard =
+        lock_key_writes(repo, false).map_err(|e| format!("Lock encryption key: {e}"))?;
     require_rotation_complete(repo)?;
     let config = EncryptionConfig::load(repo)?;
     let existing_encrypted = match fs::read(destination) {
@@ -105,8 +107,6 @@ pub(crate) fn encode_ref_file(
         return Err("Encrypted ref requires repository encryption".into());
     }
     if config.enabled {
-        let _key_guard =
-            lock_key_writes(repo, false).map_err(|e| format!("Lock encryption key: {e}"))?;
         let manager = EncryptionManager::for_repository(repo, None, true)?;
         return manager.encrypt(text.as_bytes());
     }

@@ -87,6 +87,9 @@ impl FipsModule {
     /// FIPS 140-3 IG 9.6 - Required at module initialization
     /// Tests all approved algorithms with known-answer tests (KAT)
     pub fn power_on_self_test(&mut self) -> Result<(), String> {
+        // Clear prior status before rerunning so a failed rerun never leaves stale approval.
+        self.self_test_passed = false;
+
         let sha256_result = self.test_sha256()?;
         let sha512_result = self.test_sha512()?;
         let sha3_512_result = self.test_sha3_512()?;
