@@ -132,11 +132,21 @@ prepare_safe_install_root() {
         normalized="$(pwd -P)/$normalized"
     fi
 
+    # Split path segments without word splitting or pathname glob expansion.
     local current=''
     local rest="${normalized#/}"
     local segment
-    local IFS='/'
-    for segment in $rest; do
+    while [[ -n "$rest" ]]; do
+        case "$rest" in
+            */*)
+                segment="${rest%%/*}"
+                rest="${rest#*/}"
+                ;;
+            *)
+                segment="$rest"
+                rest=''
+                ;;
+        esac
         [[ -n "$segment" ]] || continue
         case "$segment" in
             .|..)

@@ -460,6 +460,17 @@ def test_from_release_install(checkout, home, outside, root, windows, command, e
         assert res.returncode != 0
         assert not (dest_sym_outside / 'lit').exists()
 
+        # Literal glob-character symlink root must NOT expand to a sibling directory!
+        (root / 'globdir').mkdir()
+        glob_sym = root / 'glob[d]ir'
+        glob_sym.symlink_to(dest_sym_outside)
+        res = run_release_install(
+            command, outside, env, windows, glob_sym,
+            version=version, base_url=valid_dir.as_uri(), pubkey=good_pub, target=target,
+        )
+        assert res.returncode != 0, 'Expected symlink rejection for literal glob root'
+        assert not (dest_sym_outside / 'bin' / 'lit').exists()
+
     # 6. Unsafe URL schemes / query / userinfo / globs / encoded traversal must be rejected.
     bad_urls = [
         'http://example.com/releases',

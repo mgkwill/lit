@@ -46,11 +46,14 @@ function Prepare-SafeInstallRoot {
     if (-not [System.IO.Path]::IsPathRooted($resolved)) {
         throw "Install directory must resolve to an absolute filesystem path: $RawPath"
     }
-    $trimmed = $resolved.TrimEnd('\', '/')
-    if ([string]::IsNullOrEmpty($trimmed)) {
-        $trimmed = [System.IO.Path]::GetPathRoot($resolved)
+    $pathRoot = [System.IO.Path]::GetPathRoot($resolved)
+    if ([string]::IsNullOrEmpty($pathRoot)) {
+        throw "Install directory must resolve to a fully qualified path: $RawPath"
     }
-    $pathRoot = [System.IO.Path]::GetPathRoot($trimmed)
+    $trimmed = $resolved.TrimEnd('\', '/')
+    if ($trimmed.Length -lt $pathRoot.Length -or $resolved -eq $pathRoot) {
+        $trimmed = $pathRoot
+    }
     Assert-RealDirectory -Path $pathRoot
     $remainder = $trimmed.Substring($pathRoot.Length)
     $current = $pathRoot
@@ -376,27 +379,6 @@ function Expand-VerifiedZip {
     }
 }
 
-if (-not $FromRelease) {
-    if ($Version -or $ReleaseBaseUrl -or $MinisignPubkey -or $SourceCommit -or $Target) {
-        throw 'Flags -Version, -ReleaseBaseUrl, -MinisignPubkey, -SourceCommit, and -Target require -FromRelease.'
-    }
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        throw 'Cargo is required. Install Rust and the C++ build tools, then try again.'
-    }
-    $installArgs = @('install', '--locked', '--path', $PSScriptRoot, '--bin', 'lit')
-    if ($InstallRoot) {
-        $installArgs += @('--root', $InstallRoot)
-    }
-    & cargo @installArgs
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
-    }
-    Write-Host 'OpenLit is installed. The executable is lit.exe in your Cargo installation directory.'
-    Write-Host 'Run lit --version from that directory. See docs/INSTALL.md for setup details.'
-    exit 0
-}
-
-# -FromRelease verified binary installation mode
 if ($PSBoundParameters.ContainsKey('InstallRoot') -and [string]::IsNullOrWhiteSpace($InstallRoot)) {
     throw '-InstallRoot must not be empty.'
 }
@@ -409,9 +391,40 @@ if ($PSBoundParameters.ContainsKey('ReleaseBaseUrl') -and [string]::IsNullOrWhit
 if ($PSBoundParameters.ContainsKey('MinisignPubkey') -and [string]::IsNullOrWhiteSpace($MinisignPubkey)) {
     throw '-MinisignPubkey must not be empty.'
 }
+if ($PSBoundParameters.ContainsKey('SourceCommit') -and [string]::IsNullOrWhiteSpace($SourceCommit)) {
+    throw '-SourceCommit must not be empty.'
+}
 if ($PSBoundParameters.ContainsKey('Target') -and [string]::IsNullOrWhiteSpace($Target)) {
     throw '-Target must not be empty.'
 }
+
+if (-not $FromRelease) {
+    if (
+        $PSBoundParameters.ContainsKey('Version') -or
+        $PSBoundParameters.ContainsKey('ReleaseBaseUrl') -or
+        $PSBoundParameters.ContainsKey('MinisignPubkey') -or
+        $PSBoundParameters.ContainsKey('SourceCommit') -or
+        $PSBoundParameters.ContainsKey('Target')
+    ) {
+        throw 'Flags -Version, -ReleaseBaseUrl, -MinisignPubkey, -SourceCommit, and -Target require -FromRelease.'
+    }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw 'Cargo is required. Install Rust and the C++ build tools, then try again.'
+    }
+    $installArgs = @('install', '--locked', '--path', $PSScriptRoot, '--bin', 'lit')
+    if ($PSBoundParameters.ContainsKey('InstallRoot')) {
+        $installArgs += @('--root', $InstallRoot)
+    }
+    & cargo @installArgs
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+    Write-Host 'OpenLit is installed. The executable is lit.exe in your Cargo installation directory.'
+    Write-Host 'Run lit --version from that directory. See docs/INSTALL.md for setup details.'
+    exit 0
+}
+
+# -FromRelease verified binary installation mode
 $resolvedVersion = if ($PSBoundParameters.ContainsKey('Version')) { $Version } else { Read-CargoVersion }
 if ($resolvedVersion.StartsWith('v')) {
     $resolvedVersion = $resolvedVersion.Substring(1)
