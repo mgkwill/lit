@@ -126,59 +126,7 @@ fn require_bisect_inactive(repo: &Path) -> Result<(), LitError> {
     }
 }
 
-fn prepare(
-    repo: &Path,
-    mut config: EncryptionConfig,
-    old: &EncryptionManager,
-    key: &EncryptionKey,
-    passphrase: &str,
-    packed_refs: Option<&BTreeMap<String, String>>,
-) -> Result<(), LitError> {
-    let metadata = repo.join(".lit");
-    let workspace = tempfile::tempdir_in(&metadata)?;
-    let stage = workspace.path();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(stage, fs::Permissions::from_mode(0o700))?;
-    }
-    let files = stage.join("files");
-    fs::create_dir(&files)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&files, fs::Permissions::from_mode(0o700))?;
-    }
-    config.key_file = format!(".lit/keys/{}.key", uuid::Uuid::new_v4());
-    let key_relative = Path::new(&config.key_file)
-        .strip_prefix(".lit")
-        .map_err(|e| e.to_string())?;
-    let replacement_key = files.join(key_relative);
-    fs::create_dir_all(replacement_key.parent().ok_or("Missing key directory")?)?;
-    key.save(
-        replacement_key
-            .to_str()
-            .ok_or("Replacement key path is not UTF-8")?,
-        passphrase,
-    )?;
-
-    let new = EncryptionManager::from_key(config.clone(), key)?;
-    let mut paths = vec![key_relative.to_path_buf()];
-    let store = ObjectStore::new(repo);
-    let mut objects_rotated = 0;
-    for hash in store.list_loose()? {
-        let id = hash.as_str();
-        if !crate::core::ObjectHash::is_full_hex(id) {
-            return Err("Invalid loose object ID during key rotation".into());
-        }
-        let path = Path::new("objects").join(&id[..4]).join(&id[4..]);
-        let source = checked_path(&metadata, &path)?;
-        let bytes = old.decrypt(&fs::read(source)?)?;
-        ObjectStore::validate_compressed(&hash, &bytes)?;
-        stage_bytes(&files.join(&path), &new.encrypt(&bytes)?)?;
-        paths.push(path);
-        objects_rotated += 1;
-    }
+fn validate_packs_dir(metadata: &Path) -> Result<Vec<PathBuf>, LitError> {
     let packs = metadata.join("packs");
     let mut indexes = Vec::new();
     match packs.symlink_metadata() {
@@ -238,6 +186,63 @@ fn prepare(
         Err(error) => return Err(error.into()),
     }
     indexes.sort();
+    Ok(indexes)
+}
+
+fn prepare(
+    repo: &Path,
+    mut config: EncryptionConfig,
+    old: &EncryptionManager,
+    key: &EncryptionKey,
+    passphrase: &str,
+    packed_refs: Option<&BTreeMap<String, String>>,
+) -> Result<(), LitError> {
+    let metadata = repo.join(".lit");
+    let workspace = tempfile::tempdir_in(&metadata)?;
+    let stage = workspace.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(stage, fs::Permissions::from_mode(0o700))?;
+    }
+    let files = stage.join("files");
+    fs::create_dir(&files)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&files, fs::Permissions::from_mode(0o700))?;
+    }
+    config.key_file = format!(".lit/keys/{}.key", uuid::Uuid::new_v4());
+    let key_relative = Path::new(&config.key_file)
+        .strip_prefix(".lit")
+        .map_err(|e| e.to_string())?;
+    let replacement_key = files.join(key_relative);
+    fs::create_dir_all(replacement_key.parent().ok_or("Missing key directory")?)?;
+    key.save(
+        replacement_key
+            .to_str()
+            .ok_or("Replacement key path is not UTF-8")?,
+        passphrase,
+    )?;
+
+    let new = EncryptionManager::from_key(config.clone(), key)?;
+    let mut paths = vec![key_relative.to_path_buf()];
+    let store = ObjectStore::new(repo);
+    let mut objects_rotated = 0;
+    for hash in store.list_loose()? {
+        let id = hash.as_str();
+        if !crate::core::ObjectHash::is_full_hex(id) {
+            return Err("Invalid loose object ID during key rotation".into());
+        }
+        let path = Path::new("objects").join(&id[..4]).join(&id[4..]);
+        let source = checked_path(&metadata, &path)?;
+        let bytes = old.decrypt(&fs::read(source)?)?;
+        ObjectStore::validate_compressed(&hash, &bytes)?;
+        stage_bytes(&files.join(&path), &new.encrypt(&bytes)?)?;
+        paths.push(path);
+        objects_rotated += 1;
+    }
+    let indexes = validate_packs_dir(&metadata)?;
     for index in indexes {
         let old_index = checked_path(&metadata, &index)?;
         let new_index = files.join(&index);
@@ -460,6 +465,7 @@ fn finish(
         return Err("Key rotation manifest must publish its config last".into());
     }
     let metadata = repo.join(".lit");
+    validate_packs_dir(&metadata)?;
     let files = journal.join("files");
     let mut replacements = Vec::new();
     for file in &manifest.files {
@@ -631,6 +637,13 @@ mod tests {
             .internal_message()
             .contains("checkpoint is damaged"));
         fs::write(index, valid).unwrap();
+        let gc_staging = repo.join(".lit/packs/.gc-staging");
+        fs::create_dir_all(&gc_staging).unwrap();
+        assert!(finish(repo, &journal, new_pass, |_| Ok(()))
+            .unwrap_err()
+            .internal_message()
+            .contains("staging directory"));
+        fs::remove_dir_all(&gc_staging).unwrap();
         assert_eq!(
             finish(repo, &journal, new_pass, |_| Ok(()))
                 .unwrap()
