@@ -236,6 +236,8 @@ pub(crate) fn validate_ref_name(ref_name: &str) -> Result<(), String> {
         if component.is_empty()
             || component == "."
             || component == ".."
+            || component.starts_with('.')
+            || component.ends_with('.')
             || component.ends_with(".lock")
         {
             return Err(format!("Invalid reference name: '{ref_name}'"));
@@ -475,26 +477,99 @@ pub fn delete_ref(repo_path: &Path, ref_name: &str) -> Result<(), String> {
 
 /// List all references
 pub fn list_refs(repo_path: &Path, prefix: &str) -> Result<Vec<Reference>, String> {
-    let refs_dir = get_lit_dir(repo_path).join("refs").join(prefix);
+    let mut refs_root = repo_path.to_path_buf();
+    for part in [".lit", "refs"] {
+        refs_root.push(part);
+        match fs::symlink_metadata(&refs_root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing symlink in refs directory: {}",
+                    refs_root.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "Expected refs directory at {}",
+                    refs_root.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("Failed to inspect refs directory: {e}")),
+        }
+    }
+    let refs_dir = if prefix.is_empty() {
+        refs_root.clone()
+    } else {
+        resolve_confined_ref_path(repo_path, prefix)?
+    };
 
-    if !refs_dir.exists() {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(&refs_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("Refusing symlink in refs namespace '{}'", prefix));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("Refs namespace '{}' is not a directory", prefix));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect refs namespace '{}': {e}",
+                prefix
+            ))
+        }
+    }
+
+    let canon_root = fs::canonicalize(&refs_root)
+        .map_err(|e| format!("Failed to canonicalize refs directory: {e}"))?;
+    let canon_refs_dir = fs::canonicalize(&refs_dir)
+        .map_err(|e| format!("Failed to canonicalize refs namespace '{}': {e}", prefix))?;
+    if !canon_refs_dir.starts_with(&canon_root) {
+        return Err(format!(
+            "Refs namespace '{}' escapes refs directory",
+            prefix
+        ));
     }
 
     let mut refs = Vec::new();
 
-    for entry in walkdir::WalkDir::new(&refs_dir) {
+    for entry in walkdir::WalkDir::new(&refs_dir).follow_links(false) {
         let entry = entry.map_err(|e| format!("Failed to read refs: {}", e))?;
+        let ft = entry.file_type();
+        if ft.is_symlink() {
+            return Err(format!(
+                "Refusing symlink inside refs namespace '{}': {}",
+                prefix,
+                entry.path().display()
+            ));
+        }
 
-        if entry.file_type().is_file() {
+        if ft.is_file() {
             let path = entry.path();
+            let canon_path = fs::canonicalize(path)
+                .map_err(|e| format!("Failed to canonicalize ref '{}': {e}", path.display()))?;
+            if !canon_path.starts_with(&canon_refs_dir) {
+                return Err(format!(
+                    "Reference '{}' escapes refs namespace '{}'",
+                    path.display(),
+                    prefix
+                ));
+            }
             let name = path
                 .strip_prefix(&refs_dir)
                 .map_err(|e| format!("Path error: {}", e))?
-                .to_string_lossy()
+                .to_str()
+                .ok_or_else(|| "Non-UTF-8 reference name".to_string())?
                 .to_string();
             #[cfg(windows)]
             let name = name.replace('\\', "/");
+            let full_name = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            validate_ref_name(&full_name)?;
 
             let hash = read_ref_file(repo_path, path)
                 .map_err(|e| format!("Failed to read ref: {}", e))?

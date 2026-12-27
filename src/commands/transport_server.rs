@@ -683,8 +683,10 @@ fn handle_upload_object_chunk(body: &str, repo_root: &Path) -> Result<(u16, Stri
         ));
     }
 
-    let staging_dir = repo_root.join(".lit").join("tmp").join("uploads");
-    fs::create_dir_all(&staging_dir).map_err(|e| format!("Create upload staging dir: {e}"))?;
+    let staging_dir = match confined_staging_dir(repo_root, "uploads") {
+        Ok(dir) => dir,
+        Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", msg)),
+    };
     cleanup_stale_uploads(&staging_dir);
 
     let part_path = staging_dir.join(format!("{upload_id}.part"));
@@ -714,11 +716,10 @@ fn handle_upload_object_chunk(body: &str, repo_root: &Path) -> Result<(u16, Stri
     };
 
     {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&part_path)
-            .map_err(|e| format!("Open upload stage: {e}"))?;
+        let mut file = match open_staging_part_append(&part_path) {
+            Ok(f) => f,
+            Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", msg)),
+        };
         file.write_all(&chunk)
             .map_err(|e| format!("Write upload chunk: {e}"))?;
     }
@@ -799,6 +800,7 @@ fn handle_lfs_batch(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
     }
 
     let mut results = Vec::with_capacity(objects.len());
+    let mut size_cache: HashMap<String, Option<u64>> = HashMap::new();
     for entry in objects {
         let Some(oid) = entry
             .get("oid")
@@ -808,18 +810,35 @@ fn handle_lfs_batch(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
             return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS object ID"));
         };
         let declared_size = entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-        let existing_size = match super::lfs::lfs_object_plaintext_size(repo_root, oid) {
-            Ok(size) => size,
-            Err(e) => {
-                let msg = e.internal_message();
-                if msg.contains("Invalid LFS")
-                    || msg.contains("symlink")
-                    || msg.contains("regular file")
-                {
-                    return Ok(error_json(400, "INVALID_INPUT", msg));
+        let existing_size = if let Some(cached) = size_cache.get(oid) {
+            *cached
+        } else {
+            let size = match super::lfs::lfs_object_plaintext_size(repo_root, oid) {
+                Ok(size) => size,
+                Err(e) => {
+                    let msg = e.internal_message();
+                    if msg.contains("integrity check") {
+                        return Ok(error_json(
+                            500,
+                            "HASH_MISMATCH",
+                            "Stored LFS object failed integrity check",
+                        ));
+                    }
+                    if msg.contains("Invalid LFS")
+                        || msg.contains("symlink")
+                        || msg.contains("regular file")
+                    {
+                        return Ok(error_json(
+                            400,
+                            "INVALID_INPUT",
+                            "Invalid LFS storage entry",
+                        ));
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
+            size_cache.insert(oid.to_string(), size);
+            size
         };
         if operation == "download" {
             if let Some(size) = existing_size {
@@ -866,13 +885,21 @@ fn handle_lfs_download(url: &str, oid: &str, repo_root: &Path) -> Result<(u16, S
         Err(e) => {
             let msg = e.internal_message();
             if msg.contains("integrity check") {
-                return Ok(error_json(500, "HASH_MISMATCH", msg));
+                return Ok(error_json(
+                    500,
+                    "HASH_MISMATCH",
+                    "Stored LFS object failed integrity check",
+                ));
             }
             if msg.contains("Invalid LFS")
                 || msg.contains("symlink")
                 || msg.contains("regular file")
             {
-                return Ok(error_json(400, "INVALID_INPUT", msg));
+                return Ok(error_json(
+                    400,
+                    "INVALID_INPUT",
+                    "Invalid LFS storage entry",
+                ));
             }
             return Err(e);
         }
@@ -950,22 +977,44 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
         ));
     }
 
-    if let Err(msg) = super::lfs::lfs_object_path(repo_root, oid) {
-        return Ok(error_json(400, "INVALID_INPUT", &msg));
+    if super::lfs::lfs_object_path(repo_root, oid).is_err() {
+        return Ok(error_json(
+            400,
+            "INVALID_INPUT",
+            "Invalid LFS storage entry",
+        ));
     }
-    let staging_dir = repo_root.join(".lit").join("tmp").join("lfs-uploads");
-    fs::create_dir_all(&staging_dir).map_err(|e| format!("Create LFS staging dir: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("Protect LFS staging dir: {e}"))?;
-    }
+    let _key_guard = crate::crypto::encryption::lock_key_writes(repo_root, false)
+        .map_err(|e| format!("Lock encryption key: {e}"))?;
+    crate::crypto::encryption::require_rotation_complete(repo_root)?;
+    let enc_enabled = crate::crypto::encryption::EncryptionConfig::load(repo_root)?.enabled;
+    let enc_manager = if enc_enabled {
+        Some(crate::crypto::encryption::EncryptionManager::for_repository(repo_root, None, true)?)
+    } else {
+        None
+    };
+
+    let staging_dir = match confined_staging_dir(repo_root, "lfs-uploads") {
+        Ok(dir) => dir,
+        Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", msg)),
+    };
     cleanup_stale_uploads(&staging_dir);
 
     let part_path = staging_dir.join(format!("{upload_id}.part"));
     let current_len = match fs::symlink_metadata(&part_path) {
-        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(meta) if meta.is_file() => {
+            if enc_enabled {
+                match scan_encrypted_stage_len(&part_path) {
+                    Ok(len) => len,
+                    Err(()) => {
+                        let _ = fs::remove_file(&part_path);
+                        return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS stage"));
+                    }
+                }
+            } else {
+                meta.len()
+            }
+        }
         Ok(_) => return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS stage")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(format!("Inspect LFS stage: {e}").into()),
@@ -989,24 +1038,25 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
         }
     };
     {
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        let mut file = match open_staging_part_append(&part_path) {
+            Ok(f) => f,
+            Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", msg)),
+        };
+        if let Some(ref manager) = enc_manager {
+            // Stage encrypted chunks as [plain_len: u32 BE][ct_len: u32 BE][ciphertext]
+            // so interrupted uploads never leave plaintext LFS bytes on disk.
+            let ciphertext = manager.encrypt(&chunk)?;
+            let plain_len = u32::try_from(chunk.len()).map_err(|_| "LFS chunk length overflow")?;
+            let ct_len = u32::try_from(ciphertext.len())
+                .map_err(|_| "Encrypted LFS chunk length overflow")?;
+            file.write_all(&plain_len.to_be_bytes())
+                .and_then(|_| file.write_all(&ct_len.to_be_bytes()))
+                .and_then(|_| file.write_all(&ciphertext))
+                .map_err(|e| format!("Write LFS stage chunk: {e}"))?;
+        } else {
+            file.write_all(&chunk)
+                .map_err(|e| format!("Write LFS chunk: {e}"))?;
         }
-        let mut file = opts
-            .open(&part_path)
-            .map_err(|e| format!("Open LFS stage: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("Protect LFS stage: {e}"))?;
-        }
-        file.write_all(&chunk)
-            .map_err(|e| format!("Write LFS chunk: {e}"))?;
     }
 
     if !finish {
@@ -1029,7 +1079,18 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
                 "Incomplete LFS chunked upload",
             ));
         }
-        let data = fs::read(&part_path).map_err(|e| format!("Read LFS stage: {e}"))?;
+        let data = if let Some(ref manager) = enc_manager {
+            read_encrypted_stage_bytes(&part_path, manager, total_size)?
+        } else {
+            fs::read(&part_path).map_err(|e| format!("Read LFS stage: {e}"))?
+        };
+        if data.len() as u64 != total_size {
+            return Ok(error_json(
+                400,
+                "INVALID_INPUT",
+                "Incomplete LFS chunked upload",
+            ));
+        }
         if ObjectHash::from_bytes(&data).as_str() != oid {
             return Ok(error_json(
                 400,
@@ -1037,8 +1098,9 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
                 "Uploaded LFS object hash mismatch",
             ));
         }
-        // Route persistence through the shared encryption-aware LFS storage helper.
-        super::lfs::store_lfs_object(repo_root, &data)?;
+        // Route persistence through the shared encryption-aware LFS storage helper
+        // under the already-held `_key_guard`.
+        super::lfs::store_lfs_object_locked(repo_root, &data)?;
         Ok((
             200,
             serde_json::json!({
@@ -1053,6 +1115,176 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
         let _ = fs::remove_file(&part_path);
     }
     result
+}
+
+/// Resolve and create `<repo_root>/.lit/tmp/<leaf>` without following symlinks at any step.
+fn confined_staging_dir(repo_root: &Path, leaf: &str) -> Result<PathBuf, (u16, &'static str)> {
+    let mut cur = repo_root.to_path_buf();
+    let mut lit_canon: Option<PathBuf> = None;
+    for part in [".lit", "tmp", leaf] {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err((400, "Staging path must not contain symlinks"));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err((400, "Staging path is not a directory"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|_| (500, "Failed to create staging directory"))?;
+            }
+            Err(_) => return Err((500, "Failed to inspect staging directory")),
+        }
+        let canon = fs::canonicalize(&cur)
+            .map_err(|_| (500, "Failed to canonicalize staging directory"))?;
+        if let Some(ref lit) = lit_canon {
+            if !canon.starts_with(lit) {
+                return Err((400, "Staging directory escapes repository metadata"));
+            }
+        } else {
+            lit_canon = Some(canon);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Re-verify non-symlink immediately before chmodding the leaf staging dir.
+        let meta =
+            fs::symlink_metadata(&cur).map_err(|_| (500, "Failed to inspect staging directory"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err((400, "Staging path must be a regular directory"));
+        }
+        fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))
+            .map_err(|_| (500, "Failed to protect staging directory"))?;
+    }
+    Ok(cur)
+}
+
+/// Open a staging `.part` file for append without following symlinks and enforcing mode `0o600`.
+fn open_staging_part_append(part_path: &Path) -> Result<std::fs::File, (u16, &'static str)> {
+    match fs::symlink_metadata(part_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err((400, "Invalid upload stage"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err((500, "Failed to inspect upload stage")),
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(part_path)
+        .map_err(|_| (400, "Invalid upload stage"))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| (500, "Failed to inspect upload stage"))?;
+    if !meta.file_type().is_file() {
+        return Err((400, "Invalid upload stage"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| (500, "Failed to protect upload stage"))?;
+    }
+    Ok(file)
+}
+
+fn scan_encrypted_stage_len(part_path: &Path) -> Result<u64, ()> {
+    let mut file = open_regular_stage_read(part_path).map_err(|_| ())?;
+    let file_len = file.metadata().map_err(|_| ())?.len();
+    let mut pos = 0u64;
+    let mut total_plain = 0u64;
+    while pos < file_len {
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).map_err(|_| ())?;
+        let plain_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let ct_len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        if ct_len < crate::crypto::encryption::ENCRYPTION_OVERHEAD as u64
+            || plain_len > MAX_CHUNK_BYTES as u64
+        {
+            return Err(());
+        }
+        pos = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(ct_len))
+            .ok_or(())?;
+        if pos > file_len {
+            return Err(());
+        }
+        total_plain = total_plain.checked_add(plain_len).ok_or(())?;
+        let mut skip = std::io::SeekFrom::Current(i64::try_from(ct_len).map_err(|_| ())?);
+        use std::io::Seek;
+        let _ = &mut skip;
+        file.seek(skip).map_err(|_| ())?;
+    }
+    Ok(total_plain)
+}
+
+fn read_encrypted_stage_bytes(
+    part_path: &Path,
+    manager: &crate::crypto::encryption::EncryptionManager,
+    expected_total: u64,
+) -> Result<Vec<u8>, LitError> {
+    let mut file = open_regular_stage_read(part_path)?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Inspect LFS stage: {e}"))?
+        .len();
+    let mut pos = 0u64;
+    let mut out = Vec::with_capacity(usize::try_from(expected_total).unwrap_or(0));
+    while pos < file_len {
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr)
+            .map_err(|e| format!("Read LFS stage header: {e}"))?;
+        let plain_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let ct_len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if plain_len > MAX_CHUNK_BYTES || ct_len < crate::crypto::encryption::ENCRYPTION_OVERHEAD {
+            return Err("Invalid encrypted LFS stage framing".into());
+        }
+        pos = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(ct_len as u64))
+            .ok_or("Invalid encrypted LFS stage framing")?;
+        if pos > file_len {
+            return Err("Truncated encrypted LFS stage".into());
+        }
+        let mut ct = vec![0u8; ct_len];
+        file.read_exact(&mut ct)
+            .map_err(|e| format!("Read LFS stage payload: {e}"))?;
+        let plain = manager.decrypt(&ct)?;
+        if plain.len() != plain_len {
+            return Err("Encrypted LFS stage length mismatch".into());
+        }
+        out.extend_from_slice(&plain);
+    }
+    Ok(out)
+}
+
+fn open_regular_stage_read(path: &Path) -> Result<std::fs::File, LitError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Open LFS stage: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Stat LFS stage: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("Invalid LFS stage".into());
+    }
+    Ok(file)
 }
 
 fn cleanup_stale_uploads(dir: &Path) {

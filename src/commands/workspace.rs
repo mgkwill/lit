@@ -511,16 +511,21 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
                 ))
             })?;
             if entry.file_type().is_file() || entry.file_type().is_symlink() {
-                let rel = entry
-                    .path()
-                    .strip_prefix(&target)
-                    .map_err(|_| {
+                let rel_os = entry.path().strip_prefix(&target).map_err(|_| {
+                    LitError::repository(
+                        "Cannot verify workspace preservation; re-run with --force to destroy",
+                    )
+                })?;
+                let rel = rel_os
+                    .to_str()
+                    .ok_or_else(|| {
                         LitError::repository(
-                            "Cannot verify workspace preservation; re-run with --force to destroy",
+                            "Workspace contains non-UTF-8 path; re-run with --force to destroy",
                         )
                     })?
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                    .to_string();
+                #[cfg(windows)]
+                let rel = rel.replace('\\', "/");
                 if !index.entries.contains_key(&rel) {
                     return Err(LitError::repository(
                         "Workspace has ignored or untracked files that would be lost; re-run with --force to destroy",

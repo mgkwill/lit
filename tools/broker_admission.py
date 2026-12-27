@@ -506,12 +506,13 @@ def expire_unbound_artifacts(db, *, ttl_seconds=ARTIFACT_TTL_SECONDS, now=None):
     return cursor.rowcount
 
 
-def prune_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
-                                 max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
-                                 max_count=MAX_ARTIFACT_COUNT, now=None):
-    """Bounded cleanup of expired unbound manifests and excess unreferenced artifact files."""
+def unlink_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
+                                  max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                                  max_count=MAX_ARTIFACT_COUNT, now=None):
+    """Unlink expired/over-budget artifact files NOT pinned by committed manifests."""
+    if db.in_transaction:
+        raise RuntimeError('unlink_unreferenced_artifacts must run after transaction commit')
     now = time.time() if now is None else now
-    expire_unbound_artifacts(db, ttl_seconds=ttl_seconds, now=now)
     pinned = set()
     rows = db.execute(
         "SELECT sha256 FROM artifact_manifests WHERE phase NOT IN ('expired', 'pruned', 'rejected', 'done')"
@@ -534,6 +535,21 @@ def prune_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECO
             except FileNotFoundError:
                 pass
     return {'removed': removed, 'remaining_bytes': total, 'remaining_count': count}
+
+
+def prune_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
+                                 max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                                 max_count=MAX_ARTIFACT_COUNT, now=None):
+    """Commit DB expiry first, then unlink unreferenced artifact files outside any transaction."""
+    if db.in_transaction:
+        raise RuntimeError('prune_unreferenced_artifacts must not run inside an open transaction')
+    now = time.time() if now is None else now
+    with db:
+        expire_unbound_artifacts(db, ttl_seconds=ttl_seconds, now=now)
+    return unlink_unreferenced_artifacts(
+        db, state_dir, ttl_seconds=ttl_seconds,
+        max_store_bytes=max_store_bytes, max_count=max_count, now=now,
+    )
 
 
 def _open_and_unlink_nofollow(path):
@@ -629,10 +645,16 @@ def register_artifact_manifest(db, state_dir, owner, data, *, kind,
     meta_encoded = queue.encoded(meta)
     if len(meta_encoded) > 4096:
         raise Rejected('invalid_artifact_metadata', 400)
+    # Commit expiry and unlink unreferenced files BEFORE opening the registration transaction
+    # so a subsequent DB rollback can never leave an 'uploaded' row with deleted artifact bytes.
+    if not db.in_transaction:
+        prune_unreferenced_artifacts(
+            db, state_dir, max_store_bytes=max_store_bytes, max_count=max_count
+        )
     db.execute('BEGIN IMMEDIATE')
     try:
         stored = store_artifact(
-            state_dir, data, kind=kind, expected_sha256=expected_sha256, db=db,
+            state_dir, data, kind=kind, expected_sha256=expected_sha256, db=None,
             max_bytes=max_bytes, max_store_bytes=max_store_bytes, max_count=max_count,
         )
         digest = stored['sha256']

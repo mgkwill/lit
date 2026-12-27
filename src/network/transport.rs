@@ -599,25 +599,21 @@ impl RemoteRepo {
             RemoteRepo::File { path } => {
                 let mut result = Vec::new();
                 if kind == "all" || kind == "heads" {
-                    if let Ok(refs) = crate::core::refs::list_refs(path, "heads") {
-                        for r in refs {
-                            result.push(RemoteRef {
-                                kind: "heads".into(),
-                                name: r.name,
-                                hash: r.hash,
-                            });
-                        }
+                    for r in crate::core::refs::list_refs(path, "heads")? {
+                        result.push(RemoteRef {
+                            kind: "heads".into(),
+                            name: r.name,
+                            hash: r.hash,
+                        });
                     }
                 }
                 if kind == "all" || kind == "tags" {
-                    if let Ok(refs) = crate::core::refs::list_refs(path, "tags") {
-                        for r in refs {
-                            result.push(RemoteRef {
-                                kind: "tags".into(),
-                                name: r.name,
-                                hash: r.hash,
-                            });
-                        }
+                    for r in crate::core::refs::list_refs(path, "tags")? {
+                        result.push(RemoteRef {
+                            kind: "tags".into(),
+                            name: r.name,
+                            hash: r.hash,
+                        });
                     }
                 }
                 Ok(result)

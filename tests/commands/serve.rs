@@ -353,4 +353,27 @@ fn test_serve_add_rejects_fifo_without_blocking() {
         resp.contains("INVALID_INPUT") || resp.contains("special file"),
         "unexpected response: {resp}"
     );
+
+    // H6: .litignore as a FIFO must NOT block directory staging `POST /api/v1/add {"files": ["."]}`.
+    let mk_ign = Command::new("mkfifo")
+        .arg(repo.path().join(".litignore"))
+        .status()
+        .unwrap();
+    assert!(mk_ign.success(), "mkfifo .litignore failed");
+    let dot_body = json!({"files": ["."]}).to_string();
+    let (status2, resp2) = http_request(
+        port,
+        "POST",
+        "/api/v1/add",
+        &dot_body,
+        &[("Authorization", &auth)],
+    );
+    assert_eq!(
+        status2, 400,
+        "FIFO .litignore must fail immediately: {resp2}"
+    );
+    assert!(
+        resp2.contains("INVALID_INPUT") || resp2.contains("non-regular"),
+        "unexpected response: {resp2}"
+    );
 }

@@ -1033,7 +1033,17 @@ fn test_cross_wave_h1_h2_h4_fetch_encrypted_lfs_and_head() {
         .unwrap();
     assert!(out_commit.status.success());
 
-    // Encrypted HEAD read via native transport
+    // Encrypted HEAD read via native transport (save & restore LIT_PASSPHRASE_FILE via RAII)
+    struct EnvRestore(Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("LIT_PASSPHRASE_FILE", v),
+                None => std::env::remove_var("LIT_PASSPHRASE_FILE"),
+            }
+        }
+    }
+    let _env_restore = EnvRestore(std::env::var_os("LIT_PASSPHRASE_FILE"));
     std::env::set_var("LIT_PASSPHRASE_FILE", &pass_file);
     let head = lit::network::transport::read_remote_head(enc_repo.path()).unwrap();
     assert!(
@@ -1059,7 +1069,11 @@ fn test_cross_wave_h1_h2_h4_fetch_encrypted_lfs_and_head() {
     if let Ok(entries) = fs::read_dir(enc_repo.path().join(".lit/keys")) {
         fs::create_dir_all(enc_bare.path().join(".lit/keys")).unwrap();
         for e in entries.flatten() {
-            fs::copy(e.path(), enc_bare.path().join(".lit/keys").join(e.file_name())).unwrap();
+            fs::copy(
+                e.path(),
+                enc_bare.path().join(".lit/keys").join(e.file_name()),
+            )
+            .unwrap();
         }
     }
     let src_objects = enc_repo.path().join(".lit/objects");
@@ -1129,9 +1143,49 @@ fn test_cross_wave_h1_h2_h4_fetch_encrypted_lfs_and_head() {
         "H2: LFS payload stored in plaintext in encrypted repo"
     );
 
+    // H2 (new): Interrupted encrypted multi-chunk LFS upload leaves ZERO plaintext on disk
+    let partial_secret = b"never-persist-this-plaintext-chunk-in-tmp-uploads-123456";
+    let partial_oid = lit::core::ObjectHash::from_bytes(partial_secret)
+        .as_str()
+        .to_string();
+    let partial_body = json!({
+        "upload_id": "enc-lfs-partial",
+        "oid": partial_oid,
+        "offset": 0,
+        "total_size": partial_secret.len() + 10,
+        "finish": false,
+        "data": base64_encode_test(partial_secret),
+    })
+    .to_string();
+    let (pstatus, presp) = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Post,
+        "/api/v2/transport/lfs/chunk",
+        &partial_body,
+        enc_repo.path(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(pstatus, 200, "partial LFS chunk failed: {presp}");
+    let part_bytes = fs::read(
+        enc_repo
+            .path()
+            .join(".lit/tmp/lfs-uploads/enc-lfs-partial.part"),
+    )
+    .unwrap();
+    assert!(
+        !part_bytes
+            .windows(partial_secret.len())
+            .any(|w| w == partial_secret),
+        "H2: partial encrypted LFS upload leaked plaintext in staging file"
+    );
+
+    // H2 (new): Batch with duplicate OIDs returns exact plaintext size (O(1) framing check)
     let batch_body = json!({
         "operation": "download",
-        "objects": [{"oid": oid, "size": 0}],
+        "objects": [
+            {"oid": oid, "size": 0},
+            {"oid": oid, "size": 0},
+        ],
     })
     .to_string();
     let (bstatus, bresp) = lit::commands::transport_server::route_transport_request(
@@ -1148,6 +1202,11 @@ fn test_cross_wave_h1_h2_h4_fetch_encrypted_lfs_and_head() {
         bjson["objects"][0]["size"].as_u64().unwrap(),
         secret_lfs.len() as u64,
         "H2: batch must report plaintext size"
+    );
+    assert_eq!(
+        bjson["objects"][1]["size"].as_u64().unwrap(),
+        secret_lfs.len() as u64,
+        "H2: deduplicated batch entry must report plaintext size"
     );
 
     let (dstatus, dresp) = lit::commands::transport_server::route_transport_request(
@@ -1166,7 +1225,7 @@ fn test_cross_wave_h1_h2_h4_fetch_encrypted_lfs_and_head() {
         base64_encode_test(secret_lfs)
     );
 
-    // H4: list_refs must propagate decryption errors rather than returning empty refs
+    // H4: list_refs must propagate decryption errors on BOTH server and native file transport
     fs::write(
         enc_repo.path().join(".lit/refs/heads/corrupt"),
         [1u8, 2, 3, 4],
@@ -1183,7 +1242,53 @@ fn test_cross_wave_h1_h2_h4_fetch_encrypted_lfs_and_head() {
         refs_res.is_err(),
         "H4: corrupt encrypted ref must propagate error instead of silent omission"
     );
-    std::env::remove_var("LIT_PASSPHRASE_FILE");
+    let file_enc_remote =
+        lit::network::transport::RemoteRepo::open(&format!("file://{}", enc_repo.path().display()))
+            .unwrap();
+    assert!(
+        file_enc_remote.list_refs("heads").is_err(),
+        "H4: RemoteRepo::list_refs must propagate ref errors instead of omitting refs"
+    );
+
+    // C1 + New-H1 (Unix): Symlinked refs namespace and symlinked LFS staging dir must be rejected
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().unwrap();
+        let sym_repo = TempDir::new().unwrap();
+        lit_json(sym_repo.path(), &["init", "."]);
+        let _ = fs::remove_dir_all(sym_repo.path().join(".lit/refs/tags"));
+        std::os::unix::fs::symlink(outside.path(), sym_repo.path().join(".lit/refs/tags")).unwrap();
+        assert!(
+            lit::core::refs::list_refs(sym_repo.path(), "tags").is_err(),
+            "C1: list_refs must reject symlinked refs namespace"
+        );
+        let outside_dir = outside.path().join("lfs-stage");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::create_dir_all(sym_repo.path().join(".lit/tmp")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sym_repo.path().join(".lit/tmp/lfs-uploads"))
+            .unwrap();
+        let sym_chunk = json!({
+            "upload_id": "sym-test",
+            "oid": oid,
+            "offset": 0,
+            "total_size": 4,
+            "finish": false,
+            "data": base64_encode_test(b"test"),
+        })
+        .to_string();
+        let (sstatus, _) = lit::commands::transport_server::route_transport_request(
+            tiny_http::Method::Post,
+            "/api/v2/transport/lfs/chunk",
+            &sym_chunk,
+            sym_repo.path(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            sstatus, 400,
+            "New-H1: symlinked lfs-uploads must be rejected"
+        );
+    }
 }
 
 fn base64_encode_test(data: &[u8]) -> String {

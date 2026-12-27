@@ -260,6 +260,16 @@ pub fn store_lfs_object(
     let _key_guard =
         lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
     require_rotation_complete(repo_root)?;
+    store_lfs_object_locked(repo_root, content)
+}
+
+/// Store an LFS object while the caller already holds the shared key-write guard
+/// and has checked `require_rotation_complete`.
+pub(crate) fn store_lfs_object_locked(
+    repo_root: &Path,
+    content: &[u8],
+) -> Result<LfsPointer, crate::errors::LitError> {
+    let pointer = LfsPointer::from_content(content);
     let obj_path = lfs_object_path(repo_root, &pointer.oid)?;
     let config = EncryptionConfig::load(repo_root)?;
     if config.enabled {
@@ -379,12 +389,14 @@ fn read_lfs_object_by_oid_locked(
     Ok(Some(plaintext))
 }
 
-/// Return the verified plaintext byte size of an LFS object (or `Ok(None)` if missing).
-/// On encrypted repositories, decrypts and verifies integrity under the shared key guard.
+/// Return the plaintext byte size of an LFS object (or `Ok(None)` if missing) in O(1) time.
+/// On encrypted repositories, verifies the version header and minimum GCM framing overhead
+/// without decrypting or loading the full payload into memory.
 pub(crate) fn lfs_object_plaintext_size(
     repo_root: &Path,
     oid: &str,
 ) -> Result<Option<u64>, crate::errors::LitError> {
+    use std::io::Read;
     let _ = lfs_object_path(repo_root, oid)?;
     let _key_guard =
         lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
@@ -400,7 +412,36 @@ pub(crate) fn lfs_object_plaintext_size(
     if !config.enabled {
         return Ok(Some(meta.len()));
     }
-    Ok(read_lfs_object_by_oid_locked(repo_root, oid)?.map(|bytes| bytes.len() as u64))
+    let overhead = crate::crypto::encryption::ENCRYPTION_OVERHEAD as u64;
+    if meta.len() < overhead {
+        return Err("Stored LFS object failed integrity check".into());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts
+        .open(&obj_path)
+        .map_err(|e| format!("Failed to open LFS object: {e}"))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat LFS object: {e}"))?;
+    if !fmeta.file_type().is_file() || fmeta.len() < overhead {
+        return Err("LFS object path is not a regular file".into());
+    }
+    let mut version = [0u8; 1];
+    file.read_exact(&mut version)
+        .map_err(|e| format!("Failed to read LFS object header: {e}"))?;
+    if version[0] != crate::crypto::encryption::ENCRYPTION_VERSION {
+        return Err(
+            "Legacy plaintext LFS object found in encrypted repository; run 'lit rotate-key' to encrypt it"
+                .into(),
+        );
+    }
+    Ok(Some(fmeta.len() - overhead))
 }
 
 /// Execute `lfs track` — add tracking patterns for large files

@@ -62,7 +62,7 @@ fn execute_locked_in_with_mode(
 
     for file_pattern in &files {
         if file_pattern == "." {
-            total_added += add_directory(repo_root, repo_root, &store, &mut index)?;
+            total_added += add_directory(repo_root, repo_root, &store, &mut index, allow_special)?;
         } else {
             // HIGH-06: Validate parent directory through RepoContext without following final symlink.
             let raw_path = Path::new(file_pattern);
@@ -121,17 +121,18 @@ fn execute_locked_in_with_mode(
                         // Preserve existing 160000 gitlink entry untouched instead of recursing.
                         continue;
                     }
-                    total_added += add_directory(repo_root, &full_path, &store, &mut index)?;
+                    total_added +=
+                        add_directory(repo_root, &full_path, &store, &mut index, allow_special)?;
                 }
                 Ok(meta) if meta.is_file() => {
-                    add_file(repo_root, &full_path, &store, &mut index)?;
+                    add_file(repo_root, &full_path, &store, &mut index, allow_special)?;
                     total_added += 1;
                 }
                 Ok(_) if allow_special => {
                     // Explicit non-dir/non-symlink paths on local CLI (including FIFOs used by
                     // crash-recovery lock tests) go through `add_file` while directory walks
                     // skip non-regular entries.
-                    add_file(repo_root, &full_path, &store, &mut index)?;
+                    add_file(repo_root, &full_path, &store, &mut index, true)?;
                     total_added += 1;
                 }
                 Ok(_) => {
@@ -226,6 +227,7 @@ fn add_file(
     file_path: &Path,
     store: &ObjectStore,
     index: &mut Index,
+    allow_special: bool,
 ) -> Result<(), crate::errors::LitError> {
     // Skip .lit and .git metadata directories
     if file_path.starts_with(repo_root.join(".lit"))
@@ -234,14 +236,49 @@ fn add_file(
         return Ok(());
     }
 
-    let metadata = fs::symlink_metadata(file_path)
-        .map_err(|e| format!("Failed to inspect file {}: {e}", file_path.display()))?;
-    if metadata.file_type().is_symlink() {
-        return add_symlink(repo_root, file_path, store, index);
-    }
-
-    let content = fs::read(file_path)
-        .map_err(|e| format!("Failed to read file {}: {e}", file_path.display()))?;
+    let (metadata, content) = if allow_special {
+        let metadata = fs::symlink_metadata(file_path)
+            .map_err(|e| format!("Failed to inspect file {}: {e}", file_path.display()))?;
+        if metadata.file_type().is_symlink() {
+            return add_symlink(repo_root, file_path, store, index);
+        }
+        let content = fs::read(file_path)
+            .map_err(|e| format!("Failed to read file {}: {e}", file_path.display()))?;
+        (metadata, content)
+    } else {
+        use std::io::Read;
+        let pre_meta = fs::symlink_metadata(file_path)
+            .map_err(|e| format!("Failed to inspect file {}: {e}", file_path.display()))?;
+        if pre_meta.file_type().is_symlink() {
+            return add_symlink(repo_root, file_path, store, index);
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = opts.open(file_path).map_err(|_| {
+            crate::errors::LitError::with_code(
+                crate::errors::ErrorCode::InvalidInput,
+                "Unsupported special file type on server entrypoint",
+            )
+        })?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| format!("Failed to inspect file {}: {e}", file_path.display()))?;
+        if !metadata.file_type().is_file() {
+            return Err(crate::errors::LitError::with_code(
+                crate::errors::ErrorCode::InvalidInput,
+                "Unsupported special file type on server entrypoint",
+            ));
+        }
+        let mut content = Vec::new();
+        file.read_to_end(&mut content)
+            .map_err(|e| format!("Failed to read file {}: {e}", file_path.display()))?;
+        (metadata, content)
+    };
 
     let hash = store.write(&Object::Blob(Blob::new(content)))?;
     let rel_path = rel_posix(repo_root, file_path)?;
@@ -256,8 +293,15 @@ fn add_directory(
     dir_path: &Path,
     store: &ObjectStore,
     index: &mut Index,
+    allow_special: bool,
 ) -> Result<usize, crate::errors::LitError> {
-    let ignore = IgnoreMatcher::load(repo_root);
+    let ignore = if allow_special {
+        IgnoreMatcher::load(repo_root)
+    } else {
+        IgnoreMatcher::load_strict_regular(repo_root).map_err(|e| {
+            crate::errors::LitError::with_code(crate::errors::ErrorCode::InvalidInput, e)
+        })?
+    };
     let gitlink_paths: std::collections::HashSet<String> = index
         .entries
         .iter()
@@ -312,7 +356,7 @@ fn add_directory(
             if ignore.is_ignored(&rel, false) {
                 continue;
             }
-            add_file(repo_root, entry.path(), store, index)?;
+            add_file(repo_root, entry.path(), store, index, allow_special)?;
             count += 1;
         }
     }

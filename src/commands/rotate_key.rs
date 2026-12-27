@@ -526,24 +526,34 @@ fn finish(
         after_replacement(&destination)?;
     }
 
-    let retired = tempfile::tempdir_in(&metadata)?;
-    fs::rename(journal, retired.path().join("completed"))?;
-    // Retire disposable plaintext caches after key rotation / encryption enablement
-    // so no stale unencrypted history or index metadata lingers under `.lit/`.
+    // Retire disposable plaintext caches BEFORE retiring the recovery journal so
+    // any failure or unexpected file type fails closed with recovery still intact.
     let index_cache = metadata.join("index.cache");
-    if index_cache
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_file())
-    {
-        let _ = fs::remove_file(&index_cache);
+    match index_cache.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_file() => {
+            fs::remove_file(&index_cache)?;
+        }
+        Ok(_) => {
+            return Err("Cannot retire .lit/index.cache: unexpected file type".into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let git_cache = metadata.join("git-cache");
-    if git_cache
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_dir())
-    {
-        let _ = fs::remove_dir_all(&git_cache);
+    match git_cache.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_dir() => {
+            fs::remove_dir_all(&git_cache)?;
+        }
+        Ok(_) => {
+            return Err("Cannot retire .lit/git-cache: unexpected file type".into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
+    super::gc::sync_directory(&metadata)?;
+
+    let retired = tempfile::tempdir_in(&metadata)?;
+    fs::rename(journal, retired.path().join("completed"))?;
     super::gc::sync_directory(&metadata)?;
     clear_passphrase_cache();
     clear_dek_cache();
@@ -701,6 +711,28 @@ mod tests {
             .internal_message()
             .contains("staging directory"));
         fs::remove_dir_all(&gc_staging).unwrap();
+        // H3: Symlinked .lit/index.cache must fail closed WITH recovery journal still intact.
+        #[cfg(unix)]
+        {
+            let target = root.path().join("outside-cache");
+            fs::write(&target, b"keep").unwrap();
+            let cache_link = repo.join(".lit/index.cache");
+            std::os::unix::fs::symlink(&target, &cache_link).unwrap();
+            let err = finish(repo, &journal, new_pass, |_| Ok(()))
+                .unwrap_err()
+                .internal_message()
+                .to_string();
+            assert!(
+                err.contains("index.cache"),
+                "expected index.cache failure, got: {err}"
+            );
+            assert!(
+                journal.exists(),
+                "H3: recovery journal must remain intact when cache retirement fails"
+            );
+            fs::remove_file(&cache_link).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+        }
         assert_eq!(
             finish(repo, &journal, new_pass, |_| Ok(()))
                 .unwrap()

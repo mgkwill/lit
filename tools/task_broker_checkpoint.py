@@ -81,8 +81,8 @@ def install_new(staged, destination):
         os.close(directory)
 
 
-def expire_stale_artifacts_before_export(root, *, ttl_seconds=None, now=None):
-    """Transactionally expire TTL-elapsed unbound artifacts on an idle stopped broker."""
+def expire_stale_artifacts_before_export(root, manifest, *, ttl_seconds=None, now=None):
+    """Transactionally expire TTL-elapsed unbound artifacts on a verified idle stopped broker."""
     import broker_admission as admission
     import broker_db
     source=private_file(root/'queue.sqlite')
@@ -91,6 +91,12 @@ def expire_stale_artifacts_before_export(root, *, ttl_seconds=None, now=None):
     ttl=admission.ARTIFACT_TTL_SECONDS if ttl_seconds is None else ttl_seconds
     ts=time.time() if now is None else now
     with database_readonly(source) as ro:
+        checks=[tuple(row) for row in ro.execute('PRAGMA quick_check').fetchall()]
+        if checks!=[('ok',)]:
+            raise ValueError('checkpoint integrity check failed')
+        binding=ro.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
+        if not binding or json.loads(binding[0])!=manifest:
+            raise ValueError('checkpoint repository or ruleset binding differs')
         has_table=ro.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_manifests'"
         ).fetchone()
@@ -107,7 +113,8 @@ def expire_stale_artifacts_before_export(root, *, ttl_seconds=None, now=None):
         rw.row_factory=sqlite3.Row
         with rw:
             expired=admission.expire_unbound_artifacts(rw,ttl_seconds=ttl,now=ts)
-            admission.prune_unreferenced_artifacts(rw,root,ttl_seconds=ttl,now=ts)
+        # Only unlink files AFTER the SQLite expiry transaction has committed.
+        admission.unlink_unreferenced_artifacts(rw,root,ttl_seconds=ttl,now=ts)
     return expired
 
 
@@ -116,7 +123,7 @@ def export_checkpoint(root, path, manifest):
     source=private_file(root/'queue.sqlite')
     if broker_db.has_sidecars(source):
         raise ValueError('export requires a checkpoint database without SQLite sidecars')
-    expire_stale_artifacts_before_export(root)
+    expire_stale_artifacts_before_export(root,manifest)
     with staging_file(path.parent) as staged:
         with database_readonly(source) as db, closing(sqlite3.connect(staged)) as copy:
             db.backup(copy)

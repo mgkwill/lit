@@ -156,7 +156,9 @@ pub fn execute_in(
             .strip_prefix(&repo_root)
             .unwrap_or(entry.path())
             .to_string_lossy()
-            .replace('\\', "/");
+            .to_string();
+        #[cfg(windows)]
+        let rel = rel.replace('\\', "/");
         if entry.file_type().is_dir() {
             !ignore.should_prune_dir(&rel)
         } else {
@@ -175,7 +177,9 @@ pub fn execute_in(
                 .path()
                 .strip_prefix(&repo_root)
                 .expect("walk starts at repo root");
-            let path = path.to_string_lossy().replace('\\', "/");
+            let path = path.to_string_lossy().to_string();
+            #[cfg(windows)]
+            let path = path.replace('\\', "/");
             if !index.entries.contains_key(&path) && !ignore.is_ignored(&path, false) {
                 untracked.push(path);
             }

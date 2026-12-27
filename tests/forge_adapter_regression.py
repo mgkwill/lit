@@ -751,7 +751,7 @@ class V4ArtifactProposalTests(unittest.TestCase):
                 checkpoint.export_checkpoint(state, ckpt, manifest)
             self.assertFalse(ckpt.exists())
 
-            # (c) TTL-expired unbound artifact on an idle broker is transactionally expired
+            # (c) H7: Wrong manifest binding must fail WITHOUT modifying DB or unlinking files
             db = sqlite3.connect(state / "queue.sqlite")
             try:
                 old_ts = time.time() - admission.ARTIFACT_TTL_SECONDS - 60
@@ -759,6 +759,47 @@ class V4ArtifactProposalTests(unittest.TestCase):
                     db.execute("UPDATE artifact_manifests SET created_at=? WHERE artifact_id=?", (old_ts, art["artifact_id"]))
             finally:
                 db.close()
+            art_file = state / "artifacts" / "sha256" / art["sha256"][:2] / art["sha256"]
+            self.assertTrue(art_file.is_file())
+            db = broker_db.connect(state)
+            try:
+                rev_before_bad = broker_db.read_mutation_revision(db)
+            finally:
+                db.close()
+            with self.assertRaises(ValueError):
+                checkpoint.export_checkpoint(state, ckpt, {"repo": "wrong/repo", "rules": {"main": 1}})
+            db = broker_db.connect(state)
+            try:
+                self.assertEqual(broker_db.read_mutation_revision(db), rev_before_bad)
+                self.assertEqual(
+                    db.execute("SELECT phase FROM artifact_manifests WHERE artifact_id=?", (art["artifact_id"],)).fetchone()[0],
+                    "uploaded",
+                )
+                self.assertTrue(art_file.is_file())
+                # Calling prune_unreferenced_artifacts inside an open transaction must raise RuntimeError
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    with self.assertRaises(RuntimeError):
+                        admission.prune_unreferenced_artifacts(db, state)
+                finally:
+                    db.rollback()
+            finally:
+                db.close()
+
+            # (d) Simulated unlink failure AFTER DB expiry keeps committed 'expired' state
+            os.utime(art_file, (1000.0, 1000.0))
+            with patch.object(admission, "_open_and_unlink_nofollow", side_effect=OSError("disk error")):
+                with self.assertRaises(OSError):
+                    checkpoint.export_checkpoint(state, ckpt, manifest)
+            db = broker_db.connect(state)
+            try:
+                phase_after_err = db.execute("SELECT phase FROM artifact_manifests WHERE artifact_id=?", (art["artifact_id"],)).fetchone()[0]
+                self.assertEqual(phase_after_err, "expired")
+                self.assertGreater(broker_db.read_mutation_revision(db), rev_before + 1)
+            finally:
+                db.close()
+
+            # (e) TTL-expired unbound artifact on an idle broker exports checkpoint cleanly
             digest = checkpoint.export_checkpoint(state, ckpt, manifest)
             self.assertEqual(len(digest), 64)
             self.assertTrue(ckpt.is_file())

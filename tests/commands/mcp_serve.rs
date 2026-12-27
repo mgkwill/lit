@@ -727,6 +727,11 @@ fn test_mcp_tag_traversal_and_add_fifo_rejected() {
             .status()
             .unwrap();
         assert!(status.success(), "mkfifo failed");
+        let status_ign = Command::new("mkfifo")
+            .arg(repo.path().join(".litignore"))
+            .status()
+            .unwrap();
+        assert!(status_ign.success(), "mkfifo .litignore failed");
     }
 
     let requests = [
@@ -734,6 +739,7 @@ fn test_mcp_tag_traversal_and_add_fifo_rejected() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lit_tag","arguments":{"name":"../../sentinel.txt","delete":true}}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lit_tag","arguments":{"name":"../escape"}}}),
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"lit_add","arguments":{"files":["pipe"]}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"lit_add","arguments":{"files":["."]}}}),
     ];
     let mut input = String::new();
     for req in &requests {
@@ -769,10 +775,16 @@ fn test_mcp_tag_traversal_and_add_fifo_rejected() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 4);
+    assert_eq!(lines.len(), 5);
     assert_eq!(lines[1]["result"]["isError"], true, "tag delete traversal");
     assert_eq!(lines[2]["result"]["isError"], true, "tag create traversal");
     #[cfg(unix)]
-    assert_eq!(lines[3]["result"]["isError"], true, "add FIFO rejected");
+    {
+        assert_eq!(lines[3]["result"]["isError"], true, "add FIFO rejected");
+        assert_eq!(
+            lines[4]["result"]["isError"], true,
+            "add '.' with FIFO .litignore rejected"
+        );
+    }
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep-me");
 }

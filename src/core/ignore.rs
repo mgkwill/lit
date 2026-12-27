@@ -89,13 +89,64 @@ impl Default for IgnoreMatcher {
     }
 }
 
+const MAX_IGNORE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_ignore_file_nonblocking(path: &Path) -> Result<Option<String>, String> {
+    use std::io::{ErrorKind, Read};
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Cannot inspect .litignore: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("Refusing non-regular .litignore".to_string());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Cannot open .litignore: {e}"))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("Cannot inspect .litignore: {e}"))?;
+    if !fmeta.file_type().is_file() {
+        return Err("Refusing non-regular .litignore".to_string());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_IGNORE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Cannot read .litignore: {e}"))?;
+    if buf.len() as u64 > MAX_IGNORE_FILE_BYTES {
+        return Err(".litignore exceeds maximum size".to_string());
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| format!("Invalid UTF-8 in .litignore: {e}"))
+}
+
 impl IgnoreMatcher {
-    /// Load `.litignore` from `repo_root` (if present). Missing file yields an empty rule set.
+    /// Load `.litignore` from `repo_root` (if present). Missing, non-regular, or unreadable
+    /// files yield an empty rule set without blocking on FIFOs/devices/sockets.
     pub fn load(repo_root: &Path) -> Self {
         let path = repo_root.join(".litignore");
-        match fs::read_to_string(&path) {
-            Ok(content) => Self::from_patterns(&content),
-            Err(_) => Self::default(),
+        match read_ignore_file_nonblocking(&path) {
+            Ok(Some(content)) => Self::from_patterns(&content),
+            Ok(None) | Err(_) => Self::default(),
+        }
+    }
+
+    /// Strict loader for bounded server entrypoints (REST/MCP): rejects symlinks,
+    /// FIFOs, sockets, devices, oversized, and non-UTF-8 `.litignore` files.
+    pub fn load_strict_regular(repo_root: &Path) -> Result<Self, String> {
+        let path = repo_root.join(".litignore");
+        match read_ignore_file_nonblocking(&path)? {
+            Some(content) => Ok(Self::from_patterns(&content)),
+            None => Ok(Self::default()),
         }
     }
 

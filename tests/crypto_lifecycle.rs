@@ -977,6 +977,55 @@ fn test_cross_wave_h3_reflog_caches_gc_and_h5_encrypted_workspace_destroy() {
         );
         fs::remove_file(ws.join("ignored.local")).unwrap();
 
+        // H5: Literal backslash filename `d\f` must NOT alias tracked `d/f`.
+        fs::create_dir_all(repo.join("d")).unwrap();
+        fs::write(repo.join("d/f"), "tracked-dir-file\n").unwrap();
+        let (ok, _, err) = run_lit(&home, &repo, &["add", "d/f"], &enc_env);
+        assert!(ok, "add d/f failed: {err}");
+        let (ok, c_df, err) = run_lit(&home, &repo, &["commit", "-m", "add d/f"], &enc_env);
+        assert!(ok, "commit d/f failed: {err}");
+        let df_tip = c_df["hash"].as_str().unwrap().to_string();
+        let ws_bs = tmp.path().join("ws-backslash");
+        let (ok, _, err) = run_lit(
+            &home,
+            &repo,
+            &[
+                "workspace",
+                "create",
+                ws_bs.to_str().unwrap(),
+                "--base",
+                &df_tip,
+            ],
+            &enc_env,
+        );
+        assert!(ok, "ws_bs create failed: {err}");
+        fs::write(ws_bs.join(r"d\f"), "untracked-backslash-file\n").unwrap();
+        let (ok, st, err) = run_lit(&home, &ws_bs, &["status"], &enc_env);
+        assert!(ok, "ws_bs status failed: {err}");
+        assert!(
+            st["untracked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(r"d\f")),
+            "H5: literal d\\f must be reported untracked: {st}"
+        );
+        let (ok, _, err) = run_lit(
+            &home,
+            &repo,
+            &["workspace", "destroy", ws_bs.to_str().unwrap()],
+            &enc_env,
+        );
+        assert!(
+            !ok,
+            "H5: destroy must refuse when literal d\\f exists: {err}"
+        );
+        assert!(
+            ws_bs.join(r"d\f").is_file(),
+            "H5: literal d\\f must be preserved"
+        );
+        fs::remove_dir_all(&ws_bs).unwrap();
+
         // Clean encrypted workspace must succeed without --force (H5 residual encrypted ref read).
         let (ok, _, err) = run_lit(
             &home,

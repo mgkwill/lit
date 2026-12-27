@@ -412,6 +412,9 @@ fn write_envelope_file(key_file: &Path, envelope: &KeyEnvelope) -> Result<(), St
 /// AES-GCM nonce size in bytes (96 bits recommended)
 const NONCE_SIZE: usize = 12;
 
+/// Fixed AES-256-GCM ciphertext framing overhead: version (1) + nonce (12) + tag (16).
+pub(crate) const ENCRYPTION_OVERHEAD: usize = 1 + NONCE_SIZE + 16;
+
 /// PBKDF2 work factor used by the stored key format.
 /// This parameter does not establish FIPS validation.
 const PBKDF2_ITERATIONS: u32 = 600_000;

@@ -266,6 +266,8 @@ fn test_tag_rejects_path_traversal_and_special_names() {
         "bad^1",
         "bad:ref",
         "bad@{0}",
+        ".hidden",
+        "trailing.",
         "-flag",
     ] {
         let create = lit::commands::tag::execute(
