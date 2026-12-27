@@ -660,7 +660,36 @@ fn inspect_regular_file(path: &Path) -> Result<FileInspection, String> {
             "Audit path '{}' is not a regular file",
             path.display()
         )),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(FileInspection::Missing),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // On Windows, traversing through a non-directory (e.g. `file\audit.log`) maps to
+            // `ErrorKind::NotFound` rather than `NotADirectory`. Fail closed when any existing
+            // ancestor is not a directory.
+            let mut ancestor = path.parent();
+            while let Some(dir) = ancestor {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                match fs::metadata(dir) {
+                    Ok(meta) if meta.is_dir() => break,
+                    Ok(_) => {
+                        return Err(format!(
+                            "Failed to inspect audit path '{}': ancestor '{}' is not a directory",
+                            path.display(),
+                            dir.display()
+                        ));
+                    }
+                    Err(ae) if ae.kind() == ErrorKind::NotFound => ancestor = dir.parent(),
+                    Err(ae) => {
+                        return Err(format!(
+                            "Failed to inspect audit path '{}': {}",
+                            path.display(),
+                            ae
+                        ));
+                    }
+                }
+            }
+            Ok(FileInspection::Missing)
+        }
         Err(e) => Err(format!(
             "Failed to inspect audit path '{}': {}",
             path.display(),
