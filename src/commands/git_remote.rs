@@ -1,12 +1,14 @@
 use super::git_interop::{checked_output, git, text, valid_oid};
-use crate::core::{delete_ref, get_current_branch, list_refs, read_head, read_ref};
+use crate::core::{delete_ref, get_current_branch, list_refs, read_head, read_ref, write_ref};
 use crate::errors::LitError;
-use crate::network::transport::update_remote_tracking_ref;
+use crate::network::transport::{sync_gitlinks_into_index, update_remote_tracking_ref};
 use crate::response::{FetchResponse, PushResponse};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use url::Url;
@@ -41,7 +43,6 @@ pub(super) fn explicit(url: &str) -> Result<Option<GitRemote<'_>>, LitError> {
         "Invalid Git remote URL. Use a host and repository path without credentials, query, or fragment (SSH accepts a username).",
     )
     };
-    // Parse before saving the URL or invoking any external client.
     if raw
         .chars()
         .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
@@ -68,6 +69,15 @@ pub(super) fn explicit(url: &str) -> Result<Option<GitRemote<'_>>, LitError> {
     }))
 }
 
+fn is_valid_scp_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains('%')
+        && !value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+}
+
 pub(super) fn discover(url: &str) -> Result<Option<GitRemote<'_>>, LitError> {
     // Defense-in-depth: never initiate HTTP probes or Git subprocesses for network
     // endpoints when airgap mode is active.
@@ -90,6 +100,27 @@ pub(super) fn discover(url: &str) -> Result<Option<GitRemote<'_>>, LitError> {
     }
     if let Some(remote) = explicit(url)? {
         return Ok(Some(remote));
+    }
+    // Standard SCP-style Git URLs (e.g. git@host:org/repo.git).
+    if !url.contains("://") && url.contains('@') && url.contains(':') {
+        if let Some((user_host, path)) = url.split_once(':') {
+            if let Some((user, host)) = user_host.split_once('@') {
+                if is_valid_scp_component(user)
+                    && is_valid_scp_component(host)
+                    && !path.is_empty()
+                    && !path.starts_with('-')
+                    && !path
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+                    && (path.ends_with(".git") || user == "git")
+                {
+                    return Ok(Some(GitRemote {
+                        url: Cow::Borrowed(url),
+                        transport: Transport::Ssh,
+                    }));
+                }
+            }
+        }
     }
     if let Some(path) = url.strip_prefix("file://") {
         let path = path.to_ascii_lowercase();
@@ -125,24 +156,89 @@ pub(super) fn discover(url: &str) -> Result<Option<GitRemote<'_>>, LitError> {
         "{}/info/refs?service=git-upload-pack",
         url.trim_end_matches('/')
     );
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(10))
-        .build();
-    let found = agent.get(&endpoint).call().ok().is_some_and(|response| {
-        response
-            .header("Content-Type")
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| {
-                value
-                    .trim()
-                    .eq_ignore_ascii_case("application/x-git-upload-pack-advertisement")
-            })
-    });
-    Ok(found.then_some(GitRemote {
-        url: Cow::Borrowed(url),
-        transport,
-    }))
+    let ca_bundle = std::env::var("LIT_CA_BUNDLE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let agent = crate::network::https::build_agent_with_ca(
+        ca_bundle.as_deref(),
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+    )
+    .map_err(LitError::network)?;
+    match agent.get(&endpoint).call() {
+        Ok(response) => {
+            let found = response
+                .header("Content-Type")
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| {
+                    value
+                        .trim()
+                        .eq_ignore_ascii_case("application/x-git-upload-pack-advertisement")
+                });
+            Ok(found.then_some(GitRemote {
+                url: Cow::Borrowed(url),
+                transport,
+            }))
+        }
+        Err(ureq::Error::Status(401, response)) => {
+            // Recognize authenticated HTTPS Git remotes (e.g. GitHub/GitLab `.git` URLs).
+            let has_auth_challenge = response.header("WWW-Authenticate").is_some();
+            if transport == Transport::Https
+                && has_auth_challenge
+                && url.trim_end_matches('/').ends_with(".git")
+            {
+                Ok(Some(GitRemote {
+                    url: Cow::Borrowed(url),
+                    transport: Transport::AuthenticatedHttps,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Return the persistent managed bare Git mirror path under `.lit/git-cache/` for `remote_url`.
+pub(super) fn cache_mirror_path(root: &Path, remote_url: &str) -> Result<PathBuf, LitError> {
+    let cache_root = root.join(".lit").join("git-cache");
+    if let Ok(meta) = fs::symlink_metadata(&cache_root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Invalid .lit/git-cache directory".into());
+        }
+    }
+    let key = hex::encode(Sha256::digest(remote_url.as_bytes()));
+    let mirror = cache_root.join(format!("{key}.git"));
+    if let Ok(meta) = fs::symlink_metadata(&mirror) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to use symlinked Git cache mirror".into());
+        }
+    }
+    Ok(mirror)
+}
+
+fn ensure_cache_mirror(root: &Path, remote_url: &str) -> Result<PathBuf, LitError> {
+    let mirror = cache_mirror_path(root, remote_url)?;
+    let parent = mirror.parent().ok_or("Git cache mirror has no parent")?;
+    fs::create_dir_all(parent).map_err(|e| format!("Create .lit/git-cache: {e}"))?;
+    let valid_existing = mirror.join("HEAD").is_file()
+        && mirror.join("objects").is_dir()
+        && checked_output(git(&mirror).args(["rev-parse", "--show-object-format"]))
+            .is_ok_and(|out| text(&out.stdout).is_ok_and(|s| s.trim() == "sha1"));
+    if !valid_existing {
+        if mirror.exists() {
+            fs::remove_dir_all(&mirror)
+                .map_err(|e| format!("Reset corrupt Git cache mirror: {e}"))?;
+        }
+        fs::create_dir_all(&mirror).map_err(|e| format!("Create Git cache mirror: {e}"))?;
+        init_bare(&mirror)?;
+    }
+    let url_file = parent.join(format!(
+        "{}.url",
+        hex::encode(Sha256::digest(remote_url.as_bytes()))
+    ));
+    let _ = fs::write(url_file, format!("{remote_url}\n"));
+    Ok(mirror)
 }
 
 fn git_transport(root: &Path, remote: &GitRemote<'_>) -> Result<Command, LitError> {
@@ -247,11 +343,12 @@ pub(super) fn clone_into(
     root: &Path,
     endpoint: &GitRemote<'_>,
 ) -> Result<(Vec<String>, usize), LitError> {
-    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let mirror = temp.path().join("mirror.git");
-    let source = mirror.to_str().ok_or("Temporary Git path is not UTF-8")?;
+    let mirror = cache_mirror_path(root, endpoint.url.as_ref())?;
+    let parent = mirror.parent().ok_or("Git cache mirror has no parent")?;
+    fs::create_dir_all(parent).map_err(|e| format!("Create .lit/git-cache: {e}"))?;
+    let source = mirror.to_str().ok_or("Git cache path is not UTF-8")?;
     transport_output(
-        git_transport(temp.path(), endpoint)?.args([
+        git_transport(parent, endpoint)?.args([
             "clone",
             "--mirror",
             "--no-local",
@@ -261,6 +358,12 @@ pub(super) fn clone_into(
         ]),
         "clone",
     )?;
+    let url_file = parent.join(format!(
+        "{}.url",
+        hex::encode(Sha256::digest(endpoint.url.as_bytes()))
+    ));
+    let _ = fs::write(url_file, format!("{}\n", endpoint.url));
+
     let imported = super::import_git::execute_at(source.to_owned(), Some(root))?;
     let branches = list_refs(root, "heads")?;
     let default_branch = get_current_branch(root).ok();
@@ -272,6 +375,7 @@ pub(super) fn clone_into(
     }
     if let Ok(head) = read_head(root) {
         super::worktree::install(root, None, &head, None)?;
+        sync_gitlinks_into_index(root, &head)?;
     }
     Ok((
         branches.into_iter().map(|branch| branch.name).collect(),
@@ -285,51 +389,80 @@ pub(super) fn fetch(
     endpoint: &GitRemote<'_>,
     branch: Option<String>,
 ) -> Result<FetchResponse, LitError> {
-    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let stage = temp.path();
-    init_bare(stage)?;
+    let mirror = ensure_cache_mirror(root, endpoint.url.as_ref())?;
+    let mut fetch_args = vec!["fetch", "--prune", "--", endpoint.url.as_ref()];
     let refspec = if let Some(branch) = &branch {
         format!("+refs/heads/{branch}:refs/heads/{branch}")
     } else {
         "+refs/heads/*:refs/heads/*".to_owned()
     };
-    transport_output(
-        git_transport(stage, endpoint)?.args([
-            "fetch",
-            "--no-tags",
-            "--",
-            endpoint.url.as_ref(),
-            &refspec,
-        ]),
-        "fetch",
-    )?;
-    let output = checked_output(git(stage).args([
+    fetch_args.push(&refspec);
+    let tag_spec = "+refs/tags/*:refs/tags/*";
+    if branch.is_none() {
+        fetch_args.push(tag_spec);
+    }
+    transport_output(git_transport(&mirror, endpoint)?.args(fetch_args), "fetch")?;
+
+    let head_output = checked_output(git(&mirror).args([
         "for-each-ref",
         "--format=%(objectname)%09%(refname:strip=2)",
         "refs/heads",
     ]))?;
-    let mut refs = Vec::new();
-    for line in text(&output.stdout)?.lines() {
-        let (oid, branch) = line
+    let mut head_refs = Vec::new();
+    for line in text(&head_output.stdout)?.lines() {
+        let (oid, b) = line
             .split_once('\t')
             .ok_or("Invalid Git branch advertisement")?;
         if !valid_oid(oid) {
             return Err("Only SHA-1 Git remotes are supported".into());
         }
-        super::remote::validate_ref(branch)?;
-        refs.push((oid, branch));
+        super::remote::validate_ref(b)?;
+        head_refs.push((oid.to_owned(), b.to_owned()));
     }
-    let roots = refs.iter().map(|(oid, _)| (*oid).to_owned()).collect();
-    let (objects, count) = super::import_git::read_objects(stage, root, roots, false)?;
-    let mut branches_updated = Vec::new();
-    for (oid, branch) in refs {
-        let hash = objects.get(oid).ok_or("Missing Git branch object")?;
-        let tracking = format!("remotes/{remote}/{branch}");
-        if read_ref(root, &tracking).ok().as_deref() != Some(hash.as_str()) {
-            update_remote_tracking_ref(root, &remote, branch, hash.as_str())?;
-            branches_updated.push(format!("{} -> {remote}/{branch}", hash.short()));
+
+    let mut tag_refs = Vec::new();
+    if branch.is_none() {
+        let tag_output = checked_output(git(&mirror).args([
+            "for-each-ref",
+            "--format=%(objectname)%09%(refname:strip=2)",
+            "refs/tags",
+        ]))?;
+        for line in text(&tag_output.stdout)?.lines() {
+            let (oid, t) = line
+                .split_once('\t')
+                .ok_or("Invalid Git tag advertisement")?;
+            if valid_oid(oid) && super::remote::validate_ref(t).is_ok() {
+                tag_refs.push((oid.to_owned(), t.to_owned()));
+            }
         }
     }
+
+    let mut roots: Vec<String> = head_refs.iter().map(|(oid, _)| oid.clone()).collect();
+    for (oid, _) in &tag_refs {
+        if !roots.contains(oid) {
+            roots.push(oid.clone());
+        }
+    }
+    let (objects, count) = super::import_git::read_objects(&mirror, root, roots, false)?;
+
+    let mut branches_updated = Vec::new();
+    for (oid, b) in head_refs {
+        let hash = objects.get(&oid).ok_or("Missing Git branch object")?;
+        let tracking = format!("remotes/{remote}/{b}");
+        if read_ref(root, &tracking).ok().as_deref() != Some(hash.as_str()) {
+            update_remote_tracking_ref(root, &remote, &b, hash.as_str())?;
+            branches_updated.push(format!("{} -> {remote}/{b}", hash.short()));
+        }
+    }
+    for (oid, t) in tag_refs {
+        if let Some(hash) = objects.get(&oid) {
+            let tag_ref = format!("tags/{t}");
+            if read_ref(root, &tag_ref).ok().as_deref() != Some(hash.as_str()) {
+                write_ref(root, &tag_ref, hash.as_str())?;
+            }
+        }
+    }
+
     Ok(FetchResponse {
         message: format!(
             "Fetched from {remote}: {count} new Lit objects, {} branches updated",
@@ -341,6 +474,64 @@ pub(super) fn fetch(
     })
 }
 
+/// Load reverse Lit->Git mappings for OIDs verified to exist in `mirror`.
+fn load_verified_export_map(root: &Path, mirror: &Path) -> HashMap<String, String> {
+    let mapping_dir = root.join(".lit/git-export-map");
+    let Ok(entries) = fs::read_dir(&mapping_dir) else {
+        return HashMap::new();
+    };
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let git_id = entry.file_name().to_string_lossy().to_string();
+        if !valid_oid(&git_id) {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(entry.path()) {
+            let lit_id = content.trim().to_string();
+            if crate::core::ObjectHash::is_full_hex(&lit_id) {
+                candidates.push((git_id, lit_id));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut existing_oids = std::collections::HashSet::new();
+    if let Ok(mut child) = git(mirror)
+        .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            for (git_id, _) in &candidates {
+                let _ = writeln!(stdin, "{git_id}");
+            }
+        }
+        if let Ok(output) = child.wait_with_output() {
+            if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
+                for line in stdout.lines() {
+                    if let Some((oid, kind)) = line.split_once(' ') {
+                        if kind != "missing" && valid_oid(oid) {
+                            existing_oids.insert(oid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut known = HashMap::new();
+    for (git_id, lit_id) in candidates {
+        if existing_oids.contains(&git_id) {
+            known.insert(lit_id, git_id);
+        }
+    }
+    known
+}
+
 pub(super) fn push(
     root: &Path,
     remote: String,
@@ -350,17 +541,23 @@ pub(super) fn push(
 ) -> Result<PushResponse, LitError> {
     let _lock = super::transaction::lock_writes(root)?;
     let local_hash = read_ref(root, &format!("heads/{branch}"))?;
-    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let stage = temp.path();
-    init_bare(stage)?;
-    let (objects, _) = super::export_git::write_objects(root, stage, vec![local_hash.clone()])?;
+    let mirror = ensure_cache_mirror(root, endpoint.url.as_ref())?;
+    let known = load_verified_export_map(root, &mirror);
+    let (objects, written_count) = super::export_git::write_objects_incremental(
+        root,
+        &mirror,
+        vec![local_hash.clone()],
+        &known,
+    )?;
     let tip = objects
         .get(&local_hash)
         .ok_or("Missing converted Git branch tip")?;
-    checked_output(git(stage).args(["update-ref", "refs/heads/main", tip]))?;
-    checked_output(git(stage).args(["fsck", "--full", "--strict"]))?;
-    // Preserve local identities when a future fetch sees a Git object we
-    // exported. Record them before push so a successful push is recoverable.
+
+    // Stage the push tip under a temporary ref so a failed push never poisons cache heads.
+    let staging_ref = format!("refs/lit-push/{branch}");
+    checked_output(git(&mirror).args(["update-ref", &staging_ref, tip]))?;
+
+    // Preserve local identities when a future fetch sees a Git object we exported.
     let mapping = root.join(".lit/git-export-map");
     fs::create_dir_all(&mapping).map_err(|e| e.to_string())?;
     for (lit_id, git_id) in &objects {
@@ -371,12 +568,13 @@ pub(super) fn push(
             file.persist(path).map_err(|e| e.error.to_string())?;
         }
     }
+
     let refspec = format!(
-        "{}refs/heads/main:refs/heads/{branch}",
+        "{}{staging_ref}:refs/heads/{branch}",
         if force { "+" } else { "" }
     );
-    let result = transport_output(
-        git_transport(stage, endpoint)?.args([
+    let push_res = transport_output(
+        git_transport(&mirror, endpoint)?.args([
             "push",
             "--porcelain",
             "--",
@@ -384,21 +582,29 @@ pub(super) fn push(
             &refspec,
         ]),
         "push",
-    )?;
+    );
+    let _ = checked_output(git(&mirror).args(["update-ref", "-d", &staging_ref]));
+    let result = push_res?;
+
+    let _ = checked_output(git(&mirror).args(["update-ref", &format!("refs/heads/{branch}"), tip]));
     let stdout = text(&result.stdout)?;
     let updated = stdout.lines().any(|line| line.starts_with([' ', '*', '+']));
     update_remote_tracking_ref(root, &remote, &branch, &local_hash)?;
     let message = if updated {
-        "Git branch updated (pack object count unavailable)"
+        if written_count > 0 {
+            format!("Git branch updated ({written_count} new objects exported)")
+        } else {
+            "Git branch updated".to_string()
+        }
     } else {
-        "Everything up to date"
+        "Everything up to date".to_string()
     };
     Ok(PushResponse {
         remote,
         branch,
-        objects_transferred: 0,
+        objects_transferred: written_count,
         updated,
-        message: message.into(),
+        message,
     })
 }
 

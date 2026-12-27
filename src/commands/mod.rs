@@ -4,6 +4,7 @@ pub mod batch;
 pub mod bisect;
 pub mod blame;
 pub mod branch;
+pub mod bundle;
 pub mod checkout;
 pub mod cherry_pick;
 pub mod clone;

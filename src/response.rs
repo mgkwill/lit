@@ -1564,3 +1564,52 @@ impl CommandResponse for SandboxResponse {
         out
     }
 }
+
+// ============================================================================
+// Bundle Response
+// ============================================================================
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action")]
+pub enum BundleResponse {
+    #[serde(rename = "create")]
+    Create {
+        path: String,
+        version: u32,
+        refs: Vec<String>,
+        prerequisites: Vec<String>,
+        object_count: usize,
+        message: String,
+    },
+    #[serde(rename = "verify")]
+    Verify {
+        path: String,
+        valid: bool,
+        version: u32,
+        refs: Vec<String>,
+        prerequisites: Vec<String>,
+        missing_prerequisites: Vec<String>,
+        object_count: usize,
+        message: String,
+    },
+    #[serde(rename = "unbundle")]
+    Unbundle {
+        path: String,
+        refs_updated: Vec<String>,
+        objects_imported: usize,
+        message: String,
+    },
+}
+
+impl CommandResponse for BundleResponse {
+    fn command_name(&self) -> &'static str {
+        "bundle"
+    }
+    fn human_readable(&self) -> String {
+        match self {
+            BundleResponse::Create { message, .. }
+            | BundleResponse::Verify { message, .. }
+            | BundleResponse::Unbundle { message, .. } => format!("{message}\n"),
+        }
+    }
+}

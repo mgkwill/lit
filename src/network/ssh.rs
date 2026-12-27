@@ -1,21 +1,27 @@
-//! SSH transport for remote Lit repositories
+//! SSH transport v2 (with v1 fallback) for remote Lit repositories.
 //!
 //! Communicates with a remote `lit serve --stdio` instance over SSH.
-//! The SSH client spawns the system `ssh` command and communicates
-//! via newline-delimited JSON over stdin/stdout pipes.
+//! Hardened against SSH option injection, host-key downgrade, forwarding,
+//! unbounded frame reads, and unclean `SIGKILL` shutdowns.
 
+use crate::commands::transport_server::{read_bounded_line, MAX_DAEMON_LINE_BYTES};
+use crate::core::refs::ExpectedRef;
 use crate::core::{Object, ObjectHash};
 use crate::network::transport::RemoteRef;
 use crate::storage::ObjectStore;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
-/// Check whether a URL uses the SSH transport
+const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+const CLOSE_GRACE_PERIOD: Duration = Duration::from_secs(2);
+
+/// Check whether a URL uses the SSH transport.
 pub fn is_ssh_url(url: &str) -> bool {
     url.starts_with("ssh://") || (url.contains('@') && url.contains(':') && !url.contains("://"))
 }
 
-/// Parsed SSH URL components
+/// Parsed SSH URL components.
 #[derive(Debug, Clone)]
 pub struct SshUrl {
     pub user: Option<String>,
@@ -24,19 +30,40 @@ pub struct SshUrl {
     pub path: String,
 }
 
+fn validate_ssh_token(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("Empty {label} in SSH URL"));
+    }
+    if value.starts_with('-') {
+        return Err(format!(
+            "Invalid {label} in SSH URL: must not start with '-'"
+        ));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '%' || c == '\\')
+    {
+        return Err(format!("Invalid characters in SSH {label}"));
+    }
+    Ok(())
+}
+
 /// Parse an SSH URL into its components.
 ///
 /// Supports two formats:
 /// - `ssh://[user@]host[:port]/path`
 /// - `user@host:path` (SCP-style)
 pub fn parse_ssh_url(url: &str) -> Result<SshUrl, String> {
+    if url.chars().any(char::is_control) {
+        return Err("Invalid control characters in SSH URL".to_string());
+    }
     if let Some(rest) = url.strip_prefix("ssh://") {
-        // ssh://[user@]host[:port]/path
         let (userhost, path) = rest
             .split_once('/')
-            .ok_or_else(|| format!("Invalid SSH URL (missing path): {}", url))?;
+            .ok_or_else(|| format!("Invalid SSH URL (missing path): {url}"))?;
 
         let (user, hostport) = if let Some((u, hp)) = userhost.split_once('@') {
+            validate_ssh_token("username", u)?;
             (Some(u.to_string()), hp)
         } else {
             (None, userhost)
@@ -45,33 +72,35 @@ pub fn parse_ssh_url(url: &str) -> Result<SshUrl, String> {
         let (host, port) = if let Some((h, p)) = hostport.split_once(':') {
             let port_num = p
                 .parse::<u16>()
-                .map_err(|_| format!("Invalid port in SSH URL: {}", p))?;
+                .map_err(|_| format!("Invalid port in SSH URL: {p}"))?;
             (h.to_string(), Some(port_num))
         } else {
             (hostport.to_string(), None)
         };
 
-        if host.is_empty() {
-            return Err(format!("Empty host in SSH URL: {}", url));
+        validate_ssh_token("host", &host)?;
+        if path.is_empty() {
+            return Err(format!("Empty path in SSH URL: {url}"));
         }
 
         Ok(SshUrl {
             user,
             host,
             port,
-            path: format!("/{}", path),
+            path: format!("/{path}"),
         })
     } else if url.contains('@') && url.contains(':') && !url.contains("://") {
-        // user@host:path (SCP-style)
         let (user_host, path) = url
             .split_once(':')
-            .ok_or_else(|| format!("Invalid SCP-style SSH URL: {}", url))?;
+            .ok_or_else(|| format!("Invalid SCP-style SSH URL: {url}"))?;
         let (user, host) = user_host
             .split_once('@')
-            .ok_or_else(|| format!("Invalid SCP-style SSH URL: {}", url))?;
+            .ok_or_else(|| format!("Invalid SCP-style SSH URL: {url}"))?;
 
-        if host.is_empty() || path.is_empty() {
-            return Err(format!("Invalid SCP-style SSH URL: {}", url));
+        validate_ssh_token("username", user)?;
+        validate_ssh_token("host", host)?;
+        if path.is_empty() {
+            return Err(format!("Invalid SCP-style SSH URL: {url}"));
         }
 
         Ok(SshUrl {
@@ -82,39 +111,79 @@ pub fn parse_ssh_url(url: &str) -> Result<SshUrl, String> {
         })
     } else {
         Err(format!(
-            "Not an SSH URL: {}. Use ssh://[user@]host[:port]/path or user@host:path",
-            url
+            "Not an SSH URL: {url}. Use ssh://[user@]host[:port]/path or user@host:path"
         ))
     }
 }
 
-/// An SSH pipe connection to a remote `lit serve --stdio` instance
+/// An SSH pipe connection to a remote `lit serve --stdio` instance.
 pub struct SshPipe {
     child: Child,
     reader: BufReader<std::process::ChildStdout>,
-    writer: BufWriter<std::process::ChildStdin>,
+    writer: Option<BufWriter<std::process::ChildStdin>>,
 }
 
 impl SshPipe {
-    /// Open an SSH pipe to a remote repository
+    /// Open a hardened SSH pipe to a remote repository.
     pub fn open(parsed: &SshUrl) -> Result<Self, String> {
-        let mut cmd = Command::new("ssh");
+        validate_ssh_token("host", &parsed.host)?;
+        if let Some(ref user) = parsed.user {
+            validate_ssh_token("username", user)?;
+        }
+        if parsed.path.is_empty() || parsed.path.chars().any(char::is_control) {
+            return Err("Invalid repository path in SSH URL".to_string());
+        }
 
-        // Disable interactive prompts for batch mode
-        cmd.arg("-o").arg("BatchMode=yes");
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "UpdateHostKeys=no",
+            "-o",
+            "ClearAllForwardings=yes",
+        ]);
+
+        if let Ok(known_hosts) = std::env::var("LIT_SSH_KNOWN_HOSTS") {
+            let p = std::path::Path::new(&known_hosts);
+            if !p.is_absolute() || known_hosts.chars().any(char::is_control) {
+                return Err("LIT_SSH_KNOWN_HOSTS must be an absolute path".to_string());
+            }
+            let escaped = known_hosts
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%");
+            cmd.arg("-o").arg("GlobalKnownHostsFile=none");
+            cmd.arg("-o")
+                .arg(format!("UserKnownHostsFile=\"{escaped}\""));
+        }
+
+        if let Ok(identity) = std::env::var("LIT_SSH_IDENTITY") {
+            let p = std::path::Path::new(&identity);
+            if !p.is_absolute() || identity.chars().any(char::is_control) {
+                return Err("LIT_SSH_IDENTITY must be an absolute path".to_string());
+            }
+            cmd.arg("-o").arg("IdentitiesOnly=yes");
+            cmd.arg("-i").arg(identity.replace('%', "%%"));
+        }
 
         if let Some(port) = parsed.port {
             cmd.arg("-p").arg(port.to_string());
         }
 
         let target = if let Some(ref user) = parsed.user {
-            format!("{}@{}", user, parsed.host)
+            format!("{user}@{}", parsed.host)
         } else {
             parsed.host.clone()
         };
-        cmd.arg(&target);
+        if target.starts_with('-') {
+            return Err("Invalid SSH target".to_string());
+        }
 
-        // Remote command: cd to repo path and run lit serve --stdio
+        // Terminate SSH option parsing before passing target/command.
+        cmd.arg("--").arg(&target);
         let remote_cmd = format!("cd {} && lit serve --stdio", shell_escape(&parsed.path));
         cmd.arg(remote_cmd);
 
@@ -125,30 +194,24 @@ impl SshPipe {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Failed to spawn ssh: {}", e))?;
-
+            .map_err(|e| format!("Failed to spawn ssh: {e}"))?;
         let stdout = child.stdout.take().ok_or("Failed to capture ssh stdout")?;
         let stdin = child.stdin.take().ok_or("Failed to capture ssh stdin")?;
 
         Ok(SshPipe {
             child,
             reader: BufReader::new(stdout),
-            writer: BufWriter::new(stdin),
+            writer: Some(BufWriter::new(stdin)),
         })
     }
 
-    /// Open a pipe directly to a `lit serve --stdio` process (for testing without SSH)
+    /// Open a pipe directly to a `lit serve --stdio` process (for testing without SSH).
     pub fn open_local(repo_path: &std::path::Path) -> Result<Self, String> {
-        // Locate an adjacent installed binary. Integration tests should use
-        // open_local_with_binary with Cargo's explicit executable path.
-        let current_exe = std::env::current_exe()
-            .map_err(|e| format!("Cannot find current executable: {}", e))?;
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("Cannot find current executable: {e}"))?;
         let exe_dir = current_exe
             .parent()
             .ok_or("Cannot determine executable directory")?;
-
-        // In test builds, the test binary is in target/debug/deps/ but
-        // the lit binary is in target/debug/
         let lit_exe = if exe_dir.ends_with("deps") {
             exe_dir
                 .parent()
@@ -160,7 +223,6 @@ impl SshPipe {
                 .join("lit")
                 .with_extension(std::env::consts::EXE_EXTENSION)
         };
-
         Self::open_local_with_binary(repo_path, &lit_exe)
     }
 
@@ -184,7 +246,7 @@ impl SshPipe {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Failed to spawn lit serve --stdio: {}", e))?;
+            .map_err(|e| format!("Failed to spawn lit serve --stdio: {e}"))?;
 
         let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
         let stdin = child.stdin.take().ok_or("Failed to capture stdin")?;
@@ -192,68 +254,78 @@ impl SshPipe {
         Ok(SshPipe {
             child,
             reader: BufReader::new(stdout),
-            writer: BufWriter::new(stdin),
+            writer: Some(BufWriter::new(stdin)),
         })
     }
 
-    /// Send a request and read the response
     fn request(
         &mut self,
         method: &str,
         path: &str,
         body: &str,
     ) -> Result<(u16, serde_json::Value), String> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| "SSH pipe is already closed".to_string())?;
         let req = serde_json::json!({
             "method": method,
             "path": path,
             "body": body,
         });
-        writeln!(self.writer, "{}", req)
-            .map_err(|e| format!("Failed to write to SSH pipe: {}", e))?;
-        self.writer
+        writeln!(writer, "{req}").map_err(|e| format!("Failed to write to SSH pipe: {e}"))?;
+        writer
             .flush()
-            .map_err(|e| format!("Failed to flush SSH pipe: {}", e))?;
+            .map_err(|e| format!("Failed to flush SSH pipe: {e}"))?;
 
-        let mut line = String::new();
-        self.reader
-            .read_line(&mut line)
-            .map_err(|e| format!("Failed to read from SSH pipe: {}", e))?;
-
-        if line.is_empty() {
-            return Err("SSH pipe closed unexpectedly".to_string());
-        }
+        let line = read_bounded_line(&mut self.reader, MAX_DAEMON_LINE_BYTES)
+            .map_err(|e| format!("Failed to read from SSH pipe: {e}"))?
+            .ok_or_else(|| "SSH pipe closed unexpectedly".to_string())?;
 
         let resp: serde_json::Value = serde_json::from_str(line.trim())
-            .map_err(|e| format!("Invalid JSON from SSH pipe: {}", e))?;
+            .map_err(|e| format!("Invalid JSON from SSH pipe: {e}"))?;
 
         let status = resp.get("status").and_then(|v| v.as_u64()).unwrap_or(500) as u16;
-
-        // The body field is a JSON string that needs to be parsed
         let body_str = resp.get("body").and_then(|v| v.as_str()).unwrap_or("{}");
-
         let body_json: serde_json::Value =
             serde_json::from_str(body_str).unwrap_or_else(|_| serde_json::json!({"raw": body_str}));
 
         Ok((status, body_json))
     }
 
-    /// Close the SSH pipe gracefully.
-    /// The `Drop` implementation will kill the process if not already exited.
+    /// Close stdin cleanly to signal EOF, wait briefly for graceful exit, then kill if needed.
     pub fn close(&mut self) {
-        // Signal EOF to the remote process by closing our stdin handle,
-        // using a zero-byte write attempt followed by checking the child status.
-        let _ = self.child.try_wait();
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+            drop(writer);
+        }
+        let deadline = Instant::now() + CLOSE_GRACE_PERIOD;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
     }
 }
 
 impl Drop for SshPipe {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.close();
     }
 }
 
-/// Check response status and extract error messages
+fn is_strict_hash(s: &str) -> bool {
+    ObjectHash::is_full_hex(s) && s.bytes().all(|b| !b.is_ascii_uppercase())
+}
+
 fn check_status(status: u16, body: &serde_json::Value) -> Result<(), String> {
     if status >= 400 {
         let msg = body
@@ -262,16 +334,44 @@ fn check_status(status: u16, body: &serde_json::Value) -> Result<(), String> {
             .and_then(|m| m.as_str())
             .or_else(|| body.get("raw").and_then(|v| v.as_str()))
             .unwrap_or("Unknown error");
-        Err(format!("SSH transport error ({}): {}", status, msg))
+        Err(format!("SSH transport error ({status}): {msg}"))
     } else {
         Ok(())
     }
 }
 
-/// List refs from a remote server via SSH pipe
+fn decode_and_verify_object(expected_hash: &str, b64_data: &str) -> Result<Object, String> {
+    if !is_strict_hash(expected_hash) {
+        return Err(format!("Invalid 192-hex object hash: {expected_hash}"));
+    }
+    let compressed = base64_decode(b64_data)?;
+    let decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
+    let mut raw = Vec::new();
+    decoder
+        .take(MAX_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Decompress error: {e}"))?;
+    if raw.len() as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err("Downloaded object exceeds size limit".to_string());
+    }
+    let obj = Object::from_bytes(&raw)?;
+    if obj.hash().as_str() != expected_hash {
+        return Err(format!(
+            "Downloaded object integrity check failed: expected {expected_hash}, got {}",
+            obj.hash()
+        ));
+    }
+    Ok(obj)
+}
+
+/// List refs from a remote server via SSH pipe.
 pub fn list_refs_ssh(pipe: &mut SshPipe, kind: &str) -> Result<Vec<RemoteRef>, String> {
-    let path = format!("/api/v1/transport/refs?kind={}", kind);
-    let (status, body) = pipe.request("GET", &path, "")?;
+    let v2 = format!("/api/v2/transport/refs?kind={kind}");
+    let (mut status, mut body) = pipe.request("GET", &v2, "")?;
+    if status == 404 {
+        let v1 = format!("/api/v1/transport/refs?kind={kind}");
+        (status, body) = pipe.request("GET", &v1, "")?;
+    }
     check_status(status, &body)?;
 
     let refs = body
@@ -279,7 +379,7 @@ pub fn list_refs_ssh(pipe: &mut SshPipe, kind: &str) -> Result<Vec<RemoteRef>, S
         .and_then(|v| v.as_array())
         .ok_or("Invalid refs response from SSH")?;
 
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(refs.len());
     for r in refs {
         let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("heads");
         let name = r
@@ -290,6 +390,9 @@ pub fn list_refs_ssh(pipe: &mut SshPipe, kind: &str) -> Result<Vec<RemoteRef>, S
             .get("hash")
             .and_then(|v| v.as_str())
             .ok_or("Missing ref hash")?;
+        if !is_strict_hash(hash) {
+            return Err(format!("Remote returned invalid hash for {kind}/{name}"));
+        }
         result.push(RemoteRef {
             kind: kind.to_string(),
             name: name.to_string(),
@@ -299,48 +402,113 @@ pub fn list_refs_ssh(pipe: &mut SshPipe, kind: &str) -> Result<Vec<RemoteRef>, S
     Ok(result)
 }
 
-/// Read a branch ref from a remote server via SSH pipe
+/// Read a branch ref from a remote server via SSH pipe.
 pub fn read_ref_ssh(pipe: &mut SshPipe, branch: &str) -> Result<String, String> {
-    let path = format!("/api/v1/transport/refs/heads/{}", branch);
-    let (status, body) = pipe.request("GET", &path, "")?;
+    let v2 = format!("/api/v2/transport/refs/heads/{branch}");
+    let (mut status, mut body) = pipe.request("GET", &v2, "")?;
+    if status == 404 {
+        let v1 = format!("/api/v1/transport/refs/heads/{branch}");
+        (status, body) = pipe.request("GET", &v1, "")?;
+    }
     check_status(status, &body)?;
-    body.get("hash")
+    let hash = body
+        .get("hash")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or("Missing hash in SSH response".to_string())
+        .ok_or("Missing hash in SSH response")?;
+    if !is_strict_hash(hash) {
+        return Err(format!("Remote returned invalid hash for heads/{branch}"));
+    }
+    Ok(hash.to_string())
 }
 
-/// Read HEAD from a remote server via SSH pipe
+/// Read HEAD from a remote server via SSH pipe.
 pub fn read_head_ssh(pipe: &mut SshPipe) -> Result<String, String> {
-    let (status, body) = pipe.request("GET", "/api/v1/transport/head", "")?;
+    let (mut status, mut body) = pipe.request("GET", "/api/v2/transport/head", "")?;
+    if status == 404 {
+        (status, body) = pipe.request("GET", "/api/v1/transport/head", "")?;
+    }
     check_status(status, &body)?;
     body.get("head")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or("Missing head in SSH response".to_string())
+        .map(str::to_string)
+        .ok_or_else(|| "Missing head in SSH response".to_string())
 }
 
-/// Update a branch ref on a remote server via SSH pipe
+/// Update a branch or tag ref on a remote server via SSH pipe with optional CAS.
+pub fn update_ref_cas_ssh(
+    pipe: &mut SshPipe,
+    kind: &str,
+    name: &str,
+    hash: &str,
+    expected: Option<&ExpectedRef>,
+    force: bool,
+) -> Result<(), String> {
+    if !is_strict_hash(hash) {
+        return Err(format!("Refusing to push invalid hash: {hash}"));
+    }
+    let mut payload = serde_json::json!({"hash": hash, "force": force});
+    if let Some(exp) = expected {
+        payload["expected"] = match exp {
+            ExpectedRef::Absent => serde_json::Value::Null,
+            ExpectedRef::Exact(old) => serde_json::Value::String(old.clone()),
+            ExpectedRef::Any => serde_json::Value::String("any".to_string()),
+        };
+    }
+    let v2 = format!("/api/v2/transport/refs/{kind}/{name}");
+    let (mut status, mut resp) = pipe.request("PUT", &v2, &payload.to_string())?;
+    if status == 404 && kind == "heads" {
+        let v1 = format!("/api/v1/transport/refs/heads/{name}");
+        let v1_body = serde_json::json!({"hash": hash, "force": force}).to_string();
+        (status, resp) = pipe.request("PUT", &v1, &v1_body)?;
+    }
+    check_status(status, &resp)
+}
+
+/// Update a branch ref on a remote server via SSH pipe.
 pub fn update_ref_ssh(
     pipe: &mut SshPipe,
     branch: &str,
     hash: &str,
     force: bool,
 ) -> Result<(), String> {
-    let path = format!("/api/v1/transport/refs/heads/{}", branch);
-    let body = serde_json::json!({"hash": hash, "force": force}).to_string();
-    let (status, resp) = pipe.request("PUT", &path, &body)?;
+    update_ref_cas_ssh(pipe, "heads", branch, hash, None, force)
+}
+
+/// Delete a branch or tag ref on a remote server via SSH pipe.
+pub fn delete_ref_ssh(
+    pipe: &mut SshPipe,
+    kind: &str,
+    name: &str,
+    expected: Option<&ExpectedRef>,
+) -> Result<(), String> {
+    let mut path = format!("/api/v2/transport/refs/{kind}/{name}");
+    if let Some(exp) = expected {
+        match exp {
+            ExpectedRef::Exact(old) => path.push_str(&format!("?expected={old}")),
+            ExpectedRef::Any => path.push_str("?expected=any"),
+            ExpectedRef::Absent => return Err("Cannot delete ref expecting absent".to_string()),
+        }
+    }
+    let (status, resp) = pipe.request("DELETE", &path, "")?;
     check_status(status, &resp)
 }
 
-/// Negotiate which objects are needed via SSH pipe
+/// Negotiate which objects are needed via SSH pipe.
 pub fn negotiate_ssh(
     pipe: &mut SshPipe,
     wants: &[String],
     haves: &[String],
 ) -> Result<Vec<ObjectHash>, String> {
+    for h in wants.iter().chain(haves.iter()) {
+        if !is_strict_hash(h) {
+            return Err(format!("Invalid 192-hex hash in negotiation: {h}"));
+        }
+    }
     let body = serde_json::json!({"wants": wants, "haves": haves}).to_string();
-    let (status, resp) = pipe.request("POST", "/api/v1/transport/negotiate", &body)?;
+    let (mut status, mut resp) = pipe.request("POST", "/api/v2/transport/negotiate", &body)?;
+    if status == 404 {
+        (status, resp) = pipe.request("POST", "/api/v1/transport/negotiate", &body)?;
+    }
     check_status(status, &resp)?;
 
     let needed = resp
@@ -348,77 +516,135 @@ pub fn negotiate_ssh(
         .and_then(|v| v.as_array())
         .ok_or("Invalid negotiate response from SSH")?;
 
-    Ok(needed
-        .iter()
-        .filter_map(|v| v.as_str())
-        .map(|s| ObjectHash::from_hex(s.to_string()))
-        .collect())
+    let mut result = Vec::with_capacity(needed.len());
+    for v in needed {
+        let Some(s) = v.as_str().filter(|s| is_strict_hash(s)) else {
+            return Err("Remote returned invalid hash during negotiation".to_string());
+        };
+        result.push(ObjectHash::from_hex(s.to_string()));
+    }
+    Ok(result)
 }
 
-/// Download objects from a remote server via SSH pipe
+/// Download objects from a remote server via SSH pipe (v2 batched, v1 fallback).
 pub fn download_objects_ssh(
     pipe: &mut SshPipe,
     local_store: &ObjectStore,
     hashes: &[ObjectHash],
 ) -> Result<usize, String> {
-    let mut count = 0;
+    let mut queue: Vec<String> = Vec::new();
     for hash in hashes {
-        if local_store.exists(hash) {
-            continue;
+        if !is_strict_hash(hash.as_str()) {
+            return Err(format!("Invalid hash: {}", hash.as_str()));
         }
-        let path = format!("/api/v1/transport/objects/{}", hash.as_str());
-        let (status, body) = pipe.request("GET", &path, "")?;
-        check_status(status, &body)?;
+        if !local_store.exists(hash) {
+            queue.push(hash.as_str().to_string());
+        }
+    }
+    if queue.is_empty() {
+        return Ok(0);
+    }
 
-        let b64_data = body
-            .get("data")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing object data in SSH response")?;
+    let mut count = 0usize;
+    let mut use_v1 = false;
+    while !queue.is_empty() && !use_v1 {
+        let take = queue.len().min(256);
+        let batch: Vec<String> = queue.drain(..take).collect();
+        let body = serde_json::json!({"hashes": batch}).to_string();
+        let (status, resp) = pipe.request("POST", "/api/v2/transport/objects/batch", &body)?;
+        if status == 404 {
+            for s in batch.into_iter().rev() {
+                queue.insert(0, s);
+            }
+            use_v1 = true;
+            break;
+        }
+        check_status(status, &resp)?;
+        let objects = resp
+            .get("objects")
+            .and_then(|v| v.as_array())
+            .ok_or("Invalid batch response from SSH")?;
+        if objects.is_empty() && !batch.is_empty() {
+            return Err("SSH remote returned empty batch without progress".to_string());
+        }
+        for entry in objects {
+            let h = entry
+                .get("hash")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing object hash in SSH batch")?;
+            let b64 = entry
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing object data in SSH batch")?;
+            let obj = decode_and_verify_object(h, b64)?;
+            local_store.write(&obj)?;
+            count += 1;
+        }
+        if let Some(remaining) = resp.get("remaining").and_then(|v| v.as_array()) {
+            for rem in remaining.iter().rev() {
+                if let Some(s) = rem.as_str() {
+                    queue.insert(0, s.to_string());
+                }
+            }
+        }
+    }
 
-        let compressed = base64_decode(b64_data)?;
-
-        use std::io::Read as _;
-        let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
-        let mut raw = Vec::new();
-        decoder
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("Decompress error: {}", e))?;
-
-        let obj = Object::from_bytes(&raw)?;
-        local_store.write(&obj)?;
-        count += 1;
+    if use_v1 {
+        for hash_str in queue {
+            let path = format!("/api/v1/transport/objects/{hash_str}");
+            let (status, body) = pipe.request("GET", &path, "")?;
+            check_status(status, &body)?;
+            let b64_data = body
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing object data in SSH response")?;
+            let obj = decode_and_verify_object(&hash_str, b64_data)?;
+            local_store.write(&obj)?;
+            count += 1;
+        }
     }
     Ok(count)
 }
 
-/// Upload objects from a local store to a remote server via SSH pipe
+/// Upload objects from a local store to a remote server via SSH pipe.
 pub fn upload_objects_ssh(
     pipe: &mut SshPipe,
     local_store: &ObjectStore,
     hashes: &[ObjectHash],
 ) -> Result<usize, String> {
-    // Upload in batches of 50
-    let mut total = 0;
+    let mut total = 0usize;
+    let mut use_v1 = false;
     for chunk in hashes.chunks(50) {
         let mut objects_json = Vec::new();
         for hash in chunk {
-            let obj = local_store.read(hash)?;
+            if !is_strict_hash(hash.as_str()) {
+                return Err(format!("Invalid hash: {}", hash.as_str()));
+            }
+            let obj = local_store.read_verified(hash)?;
             let data = obj.to_bytes();
-            use std::io::Write as _;
             let mut encoder =
                 flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
             encoder
                 .write_all(&data)
-                .map_err(|e| format!("Compress error: {}", e))?;
+                .map_err(|e| format!("Compress error: {e}"))?;
             let compressed = encoder
                 .finish()
-                .map_err(|e| format!("Compress error: {}", e))?;
+                .map_err(|e| format!("Compress error: {e}"))?;
             let b64 = base64_encode(&compressed);
             objects_json.push(serde_json::json!({"hash": hash.as_str(), "data": b64}));
         }
 
         let body = serde_json::json!({"objects": objects_json}).to_string();
-        let (status, resp) = pipe.request("POST", "/api/v1/transport/objects", &body)?;
+        let path = if use_v1 {
+            "/api/v1/transport/objects"
+        } else {
+            "/api/v2/transport/objects"
+        };
+        let (mut status, mut resp) = pipe.request("POST", path, &body)?;
+        if status == 404 && !use_v1 {
+            use_v1 = true;
+            (status, resp) = pipe.request("POST", "/api/v1/transport/objects", &body)?;
+        }
         check_status(status, &resp)?;
         total += resp.get("written").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     }
@@ -485,8 +711,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Escape a path for use in a shell command
+/// Escape a path for use in a shell command.
 fn shell_escape(s: &str) -> String {
-    // Use single quotes, escaping any single quotes in the string
     format!("'{}'", s.replace('\'', "'\\''"))
 }

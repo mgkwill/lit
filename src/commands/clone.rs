@@ -63,6 +63,18 @@ fn clone_native(root: &Path, url: &str) -> Result<(Vec<String>, usize), LitError
     let tags = remote.list_refs("tags")?;
     let head = remote.read_head()?;
     let detached = super::transport_server::is_valid_hex_hash(&head);
+    for (branch, hash) in &branches {
+        super::remote::validate_ref(branch)?;
+        if !super::transport_server::is_valid_hex_hash(hash) {
+            return Err(format!("Invalid 192-hex hash for remote branch '{branch}'").into());
+        }
+    }
+    for tag in &tags {
+        super::remote::validate_ref(&tag.name)?;
+        if !super::transport_server::is_valid_hex_hash(&tag.hash) {
+            return Err(format!("Invalid 192-hex hash for remote tag '{}'", tag.name).into());
+        }
+    }
     let mut wants: Vec<_> = branches
         .iter()
         .map(|(_, hash)| hash.clone())
@@ -72,19 +84,18 @@ fn clone_native(root: &Path, url: &str) -> Result<(Vec<String>, usize), LitError
         wants.push(head.clone());
     }
     let store = ObjectStore::new(root);
-    let needed = remote.negotiate_download(&store, &wants)?;
+    let needed = remote.negotiate_download_in(root, &store, &wants)?;
     let transferred = remote.download_objects(&store, &needed)?;
 
     for (branch, hash) in &branches {
-        super::remote::validate_ref(branch)?;
         transport::update_remote_tracking_ref(root, "origin", branch, hash)?;
     }
     for tag in tags {
-        super::remote::validate_ref(&tag.name)?;
         crate::core::write_ref(root, &format!("tags/{}", tag.name), &tag.hash)?;
     }
     if detached {
         super::worktree::install(root, None, &head, None)?;
+        transport::sync_gitlinks_into_index(root, &head)?;
         set_head_detached(root, &head)?;
     } else {
         let branch = head
@@ -93,6 +104,7 @@ fn clone_native(root: &Path, url: &str) -> Result<(Vec<String>, usize), LitError
         super::remote::validate_ref(branch)?;
         if let Some((_, tip)) = branches.iter().find(|(name, _)| name == branch) {
             super::worktree::install(root, None, tip, Some(branch))?;
+            transport::sync_gitlinks_into_index(root, tip)?;
         }
         update_head(root, branch)?;
     }

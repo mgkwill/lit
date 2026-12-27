@@ -41,28 +41,50 @@ pub(super) fn fetch_from(
     } else {
         remote_repo.list_branches()?
     };
+    let tags_to_fetch = if branch.is_none() {
+        remote_repo.list_refs("tags").unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
-    if branches_to_fetch.is_empty() {
+    if branches_to_fetch.is_empty() && tags_to_fetch.is_empty() {
         return Ok((
             FetchResponse {
                 remote: remote.clone(),
                 branches_updated: vec![],
                 objects_transferred: 0,
-                message: format!("No branches found on remote '{}'", remote),
+                message: format!("No branches found on remote '{remote}'"),
             },
             false,
         ));
     }
 
-    // Negotiate and download objects
-    let wants: Vec<String> = branches_to_fetch.iter().map(|(_, h)| h.clone()).collect();
-    let needed = remote_repo.negotiate_download(&local_store, &wants)?;
+    for (branch_name, hash) in &branches_to_fetch {
+        super::remote::validate_ref(branch_name)?;
+        if !super::transport_server::is_valid_hex_hash(hash) {
+            return Err(format!("Invalid 192-hex hash for remote branch '{branch_name}'").into());
+        }
+    }
+    for tag in &tags_to_fetch {
+        super::remote::validate_ref(&tag.name)?;
+        if !super::transport_server::is_valid_hex_hash(&tag.hash) {
+            return Err(format!("Invalid 192-hex hash for remote tag '{}'", tag.name).into());
+        }
+    }
+
+    // Negotiate using compact commit frontier and download objects
+    let mut wants: Vec<String> = branches_to_fetch.iter().map(|(_, h)| h.clone()).collect();
+    for tag in &tags_to_fetch {
+        if !wants.contains(&tag.hash) {
+            wants.push(tag.hash.clone());
+        }
+    }
+    let needed = remote_repo.negotiate_download_in(repo_root, &local_store, &wants)?;
     let total_transferred = remote_repo.download_objects(&local_store, &needed)?;
 
     // Update remote-tracking refs
     let mut updated_branches = Vec::new();
     for (branch_name, hash) in &branches_to_fetch {
-        super::remote::validate_ref(branch_name)?;
         crate::network::transport::update_remote_tracking_ref(
             repo_root,
             &remote,
@@ -70,22 +92,28 @@ pub(super) fn fetch_from(
             hash,
         )?;
         updated_branches.push(format!(
-            "{} -> {}/{}",
-            &hash[..16.min(hash.len())],
-            remote,
-            branch_name
+            "{} -> {remote}/{branch_name}",
+            &hash[..16.min(hash.len())]
         ));
+    }
+    for tag in &tags_to_fetch {
+        let ref_name = format!("tags/{}", tag.name);
+        if crate::core::refs::read_ref(repo_root, &ref_name)
+            .ok()
+            .as_deref()
+            != Some(tag.hash.as_str())
+        {
+            crate::core::refs::write_ref(repo_root, &ref_name, &tag.hash)?;
+        }
     }
 
     let message = if total_transferred > 0 {
         format!(
-            "From {}\n  {} objects transferred, {} branches updated",
-            remote_url,
-            total_transferred,
+            "From {remote_url}\n  {total_transferred} objects transferred, {} branches updated",
             updated_branches.len()
         )
     } else {
-        format!("From {}\n  Already up to date", remote_url)
+        format!("From {remote_url}\n  Already up to date")
     };
 
     Ok((
