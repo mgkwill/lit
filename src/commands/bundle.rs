@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const BUNDLE_MAGIC: &[u8; 8] = b"LITBNDL\0";
@@ -405,10 +405,10 @@ fn read_and_verify_bundle(bundle_path: &Path) -> Result<VerifiedBundle, LitError
         return Err("Bundle integrity check failed: SHA-256 footer mismatch".into());
     }
 
-    // 2. Re-open and parse header, manifest, and pack payload.
-    let file = File::open(bundle_path)
-        .map_err(|e| format!("Cannot reopen bundle '{}': {e}", bundle_path.display()))?;
-    let mut reader = BufReader::new(file);
+    // 2. Rewind the SAME open file handle (prevents TOCTOU substitution after checksum check).
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Rewind bundle '{}': {e}", bundle_path.display()))?;
 
     let mut magic = [0u8; 8];
     reader
@@ -452,11 +452,21 @@ fn read_and_verify_bundle(bundle_path: &Path) -> Result<VerifiedBundle, LitError
         return Err("Bundle pack length does not match manifest".into());
     }
 
-    // 3. Validate refs & prerequisites.
+    // 3. Validate refs (syntax, duplicates, file/dir prefix conflicts) & prerequisites.
+    let mut seen_refs = HashSet::new();
     for r in &manifest.refs {
         validate_bundle_ref_name(&r.name)?;
         if !is_strict_hash(&r.hash) {
             return Err(format!("Bundle ref '{}' has invalid 192-hex hash", r.name).into());
+        }
+        if !seen_refs.insert(r.name.clone()) {
+            return Err(format!("Duplicate ref '{}' in bundle", r.name).into());
+        }
+    }
+    for name in &seen_refs {
+        let prefix = format!("{name}/");
+        if seen_refs.iter().any(|other| other.starts_with(&prefix)) {
+            return Err(format!("Conflicting ref file/directory prefix at '{name}'").into());
         }
     }
     for prereq in &manifest.prerequisites {
@@ -553,56 +563,114 @@ fn verify_closure(verified: &VerifiedBundle, store: Option<&ObjectStore>) -> Res
         .iter()
         .map(String::as_str)
         .collect();
-    let available = |hash: &str| -> bool {
-        if verified.objects.contains_key(hash) || prereqs.contains(hash) {
-            return true;
+    let check_obj = |hash: &str, expected_kind: Option<&str>| -> Result<(), LitError> {
+        if let Some(obj) = verified.objects.get(hash) {
+            if let Some(want) = expected_kind {
+                if obj.type_name() != want {
+                    return Err(format!(
+                        "Bundle object '{hash}' has wrong type: expected {want}, got {}",
+                        obj.type_name()
+                    )
+                    .into());
+                }
+            }
+            return Ok(());
         }
-        store.is_some_and(|s| s.exists(&ObjectHash::from_hex(hash.to_string())))
+        if prereqs.contains(hash) {
+            if let Some(s) = store {
+                if let Ok(obj) = s.read_verified(&ObjectHash::from_hex(hash.to_string())) {
+                    if let Some(want) = expected_kind {
+                        if obj.type_name() != want {
+                            return Err(format!(
+                                "Prerequisite '{hash}' has wrong type: expected {want}, got {}",
+                                obj.type_name()
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        match store {
+            Some(s) => {
+                let obj = s
+                    .read_verified(&ObjectHash::from_hex(hash.to_string()))
+                    .map_err(|_| {
+                        format!("Object '{hash}' is missing or corrupt in bundle and repository")
+                    })?;
+                if let Some(want) = expected_kind {
+                    if obj.type_name() != want {
+                        return Err(format!(
+                            "Repository object '{hash}' has wrong type: expected {want}, got {}",
+                            obj.type_name()
+                        )
+                        .into());
+                    }
+                }
+                Ok(())
+            }
+            None => Err(format!("Object '{hash}' is missing from bundle").into()),
+        }
     };
 
     for r in &verified.manifest.refs {
-        if !available(&r.hash) {
-            return Err(format!(
-                "Bundle ref '{}' target '{}' is missing from bundle and repository",
-                r.name, r.hash
-            )
-            .into());
+        let (kind, _) = validate_bundle_ref_name(&r.name)?;
+        check_obj(&r.hash, None)?;
+        if let Some(obj) = verified.objects.get(&r.hash) {
+            match kind {
+                "heads" if !matches!(obj, Object::Commit(_)) => {
+                    return Err(
+                        format!("Bundle branch '{}' does not point to a commit", r.name).into(),
+                    );
+                }
+                "tags" if !matches!(obj, Object::Commit(_) | Object::Tag(_)) => {
+                    return Err(format!(
+                        "Bundle tag '{}' does not point to a commit or tag",
+                        r.name
+                    )
+                    .into());
+                }
+                _ => {}
+            }
         }
     }
 
     for (hash, obj) in &verified.objects {
         match obj {
             Object::Commit(c) => {
-                if !available(c.tree.as_str()) {
-                    return Err(
-                        format!("Commit '{hash}' references missing tree '{}'", c.tree).into(),
-                    );
-                }
+                check_obj(c.tree.as_str(), Some("tree"))?;
                 for p in &c.parents {
-                    if !available(p.as_str()) {
-                        return Err(
-                            format!("Commit '{hash}' references missing parent '{p}'").into()
-                        );
-                    }
+                    check_obj(p.as_str(), Some("commit"))?;
                 }
             }
             Object::Tree(t) => {
                 for e in &t.entries {
-                    if e.mode != "160000" && !available(e.hash.as_str()) {
-                        return Err(format!(
-                            "Tree '{hash}' references missing entry '{}' ({})",
-                            e.name, e.hash
-                        )
-                        .into());
+                    crate::network::transport::validate_tree_entry(e)?;
+                    if e.mode == "160000" {
+                        continue;
                     }
+                    let want = if matches!(e.mode.as_str(), "040000" | "40000") {
+                        "tree"
+                    } else {
+                        "blob"
+                    };
+                    check_obj(e.hash.as_str(), Some(want))?;
                 }
             }
             Object::Tag(tag) => {
-                if !available(tag.target.as_str()) {
-                    return Err(
-                        format!("Tag '{hash}' references missing target '{}'", tag.target).into(),
-                    );
-                }
+                let want = match tag.target_type.as_str() {
+                    "commit" => "commit",
+                    "tree" => "tree",
+                    "blob" => "blob",
+                    "tag" => "tag",
+                    other => {
+                        return Err(
+                            format!("Tag '{hash}' has invalid target_type '{other}'").into()
+                        );
+                    }
+                };
+                check_obj(tag.target.as_str(), Some(want))?;
             }
             Object::Blob(_) => {}
         }
@@ -691,10 +759,15 @@ pub fn execute_unbundle_at(
     verify_closure(&verified, Some(&store))?;
 
     // Persist verified objects before publishing any refs.
+    // Also verify any pre-existing local copies so corrupt store entries cannot pass unbundle.
     let mut imported = 0usize;
     for obj in verified.objects.values() {
         let hash = obj.hash();
-        if !store.exists(&hash) {
+        if store.exists(&hash) {
+            store.read_verified(&hash).map_err(|e| {
+                format!("Existing repository object '{hash}' failed integrity check: {e}")
+            })?;
+        } else {
             store.write(obj)?;
             imported += 1;
         }

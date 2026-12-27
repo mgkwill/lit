@@ -279,6 +279,116 @@ pub fn update_remote_branch_ref(
     update_remote_branch_ref_cas(remote_path, branch, hash, None, force)
 }
 
+/// Verify full typed object-graph closure from `roots` using `store.read_verified`.
+/// Enforces commit/tree/tag/blob type constraints, safe tree entry names, mode/type
+/// consistency, and valid 40-hex SHA-1 gitlink IDs without requiring submodule objects.
+pub(crate) fn verify_object_closure(
+    store: &ObjectStore,
+    roots: &[ObjectHash],
+) -> Result<(), String> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut stack: Vec<(ObjectHash, Option<&'static str>)> =
+        roots.iter().cloned().map(|h| (h, None)).collect();
+
+    while let Some((hash, expected_kind)) = stack.pop() {
+        let hash_str = hash.as_str();
+        if !ObjectHash::is_full_hex(hash_str) || hash_str.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(format!("Invalid 192-hex object hash: {hash_str}"));
+        }
+        let is_new = visited.insert(hash_str.to_string());
+        if !is_new && expected_kind.is_none() {
+            continue;
+        }
+        let obj = store.read_verified(&hash)?;
+        if let Some(want) = expected_kind {
+            if obj.type_name() != want {
+                return Err(format!(
+                    "Object type mismatch for {hash_str}: expected {want}, got {}",
+                    obj.type_name()
+                ));
+            }
+        }
+        if !is_new {
+            continue;
+        }
+        match obj {
+            Object::Commit(commit) => {
+                stack.push((commit.tree, Some("tree")));
+                for parent in commit.parents {
+                    stack.push((parent, Some("commit")));
+                }
+            }
+            Object::Tree(tree) => {
+                for entry in tree.entries {
+                    validate_tree_entry(&entry)?;
+                    if entry.mode == "160000" {
+                        continue;
+                    }
+                    let want = if matches!(entry.mode.as_str(), "040000" | "40000") {
+                        "tree"
+                    } else {
+                        "blob"
+                    };
+                    stack.push((entry.hash, Some(want)));
+                }
+            }
+            Object::Tag(tag) => {
+                let want = match tag.target_type.as_str() {
+                    "commit" => Some("commit"),
+                    "tree" => Some("tree"),
+                    "blob" => Some("blob"),
+                    "tag" => Some("tag"),
+                    other => {
+                        return Err(format!(
+                            "Invalid tag target type '{other}' in tag {hash_str}"
+                        ));
+                    }
+                };
+                stack.push((tag.target, want));
+            }
+            Object::Blob(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Validate a single tree entry's name, mode, object type, and hash format.
+pub(crate) fn validate_tree_entry(entry: &crate::core::TreeEntry) -> Result<(), String> {
+    let name = &entry.name;
+    if name.is_empty()
+        || name.contains(['/', '\\', '\0'])
+        || matches!(name.as_str(), "." | "..")
+        || name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case(".lit")
+    {
+        return Err(format!("Invalid tree entry name: '{name}'"));
+    }
+    match (entry.mode.as_str(), entry.object_type.as_str()) {
+        ("160000", "gitlink") => {
+            let oid = entry.hash.as_str();
+            if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("Invalid gitlink SHA-1 ID for '{name}': '{oid}'"));
+            }
+        }
+        ("040000" | "40000", "tree") => {
+            if !ObjectHash::is_full_hex(entry.hash.as_str()) {
+                return Err(format!("Invalid tree hash for '{name}'"));
+            }
+        }
+        ("100644" | "100755" | "120000", "blob") => {
+            if !ObjectHash::is_full_hex(entry.hash.as_str()) {
+                return Err(format!("Invalid blob hash for '{name}'"));
+            }
+        }
+        (mode, kind) => {
+            return Err(format!(
+                "Invalid tree entry mode/type ({mode}/{kind}) for '{name}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Update a branch ref on a local remote repository with optional CAS expectation.
 pub fn update_remote_branch_ref_cas(
     remote_path: &Path,
@@ -294,6 +404,8 @@ pub fn update_remote_branch_ref_cas(
     if !matches!(store.read_verified(&next), Ok(Object::Commit(_))) {
         return Err("Push rejected: branch tip must name an existing commit".into());
     }
+    verify_object_closure(&store, std::slice::from_ref(&next))
+        .map_err(|e| format!("Push rejected: incomplete or invalid object graph: {e}"))?;
     let reference = format!("heads/{branch}");
     let current = crate::core::read_ref(remote_path, &reference).ok();
     if !force {
@@ -559,6 +671,9 @@ impl RemoteRepo {
                             "Push rejected: tag target must name an existing commit or tag".into(),
                         );
                     }
+                    verify_object_closure(&store, std::slice::from_ref(&next)).map_err(|e| {
+                        format!("Push rejected: incomplete or invalid tag graph: {e}")
+                    })?;
                     let cas = expected.cloned().unwrap_or(if force {
                         ExpectedRef::Any
                     } else {
@@ -621,13 +736,19 @@ impl RemoteRepo {
                     }
                 }
                 let reference = format!("{kind}/{name}");
-                if let Some(ExpectedRef::Exact(want)) = expected {
-                    let existing = crate::core::refs::read_ref(path, &reference)?;
-                    if &existing != want {
-                        return Err(format!(
-                            "Ref conflict on '{reference}': expected {want}, found {existing}"
-                        ));
+                match expected {
+                    Some(ExpectedRef::Exact(want)) => {
+                        let existing = crate::core::refs::read_ref(path, &reference)?;
+                        if &existing != want {
+                            return Err(format!(
+                                "Ref conflict on '{reference}': expected {want}, found {existing}"
+                            ));
+                        }
                     }
+                    Some(ExpectedRef::Absent) => {
+                        return Err("Cannot delete ref expecting it absent".to_string());
+                    }
+                    Some(ExpectedRef::Any) | None => {}
                 }
                 crate::core::refs::delete_ref(path, &reference)
             }

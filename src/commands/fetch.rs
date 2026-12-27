@@ -42,7 +42,7 @@ pub(super) fn fetch_from(
         remote_repo.list_branches()?
     };
     let tags_to_fetch = if branch.is_none() {
-        remote_repo.list_refs("tags").unwrap_or_default()
+        remote_repo.list_refs("tags")?
     } else {
         Vec::new()
     };
@@ -72,6 +72,20 @@ pub(super) fn fetch_from(
         }
     }
 
+    // Preflight tag collisions BEFORE transferring or updating any refs (never silently overwrite).
+    for tag in &tags_to_fetch {
+        let ref_name = format!("tags/{}", tag.name);
+        if let Ok(existing) = crate::core::refs::read_ref(repo_root, &ref_name) {
+            if existing != tag.hash {
+                return Err(format!(
+                    "Fetch refused: local tag '{}' already exists with a different target",
+                    tag.name
+                )
+                .into());
+            }
+        }
+    }
+
     // Negotiate using compact commit frontier and download objects
     let mut wants: Vec<String> = branches_to_fetch.iter().map(|(_, h)| h.clone()).collect();
     for tag in &tags_to_fetch {
@@ -81,6 +95,14 @@ pub(super) fn fetch_from(
     }
     let needed = remote_repo.negotiate_download_in(repo_root, &local_store, &wants)?;
     let total_transferred = remote_repo.download_objects(&local_store, &needed)?;
+
+    // Verify full typed graph closure before publishing any tracking refs or tags.
+    let want_hashes: Vec<crate::core::ObjectHash> = wants
+        .iter()
+        .map(|h| crate::core::ObjectHash::from_hex(h.clone()))
+        .collect();
+    crate::network::transport::verify_object_closure(&local_store, &want_hashes)
+        .map_err(|e| format!("Fetch verification failed: {e}"))?;
 
     // Update remote-tracking refs
     let mut updated_branches = Vec::new();
@@ -98,11 +120,7 @@ pub(super) fn fetch_from(
     }
     for tag in &tags_to_fetch {
         let ref_name = format!("tags/{}", tag.name);
-        if crate::core::refs::read_ref(repo_root, &ref_name)
-            .ok()
-            .as_deref()
-            != Some(tag.hash.as_str())
-        {
+        if crate::core::refs::read_ref(repo_root, &ref_name).is_err() {
             crate::core::refs::write_ref(repo_root, &ref_name, &tag.hash)?;
         }
     }

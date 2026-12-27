@@ -87,6 +87,14 @@ fn clone_native(root: &Path, url: &str) -> Result<(Vec<String>, usize), LitError
     let needed = remote.negotiate_download_in(root, &store, &wants)?;
     let transferred = remote.download_objects(&store, &needed)?;
 
+    // Verify full typed graph closure of every wanted ref before publishing refs or HEAD.
+    let want_hashes: Vec<crate::core::ObjectHash> = wants
+        .iter()
+        .map(|h| crate::core::ObjectHash::from_hex(h.clone()))
+        .collect();
+    transport::verify_object_closure(&store, &want_hashes)
+        .map_err(|e| format!("Clone verification failed: {e}"))?;
+
     for (branch, hash) in &branches {
         transport::update_remote_tracking_ref(root, "origin", branch, hash)?;
     }

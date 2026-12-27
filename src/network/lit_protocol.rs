@@ -71,8 +71,27 @@ pub struct LitConnection {
 
 impl LitConnection {
     /// Connect to a remote `lit://` daemon.
+    /// Automatically attaches `LIT_TOKEN` only for loopback hosts unless
+    /// `LIT_ALLOW_PLAINTEXT_TOKEN=1` is explicitly set.
     pub fn open(parsed: &LitUrl) -> Result<Self, String> {
+        let is_loopback = matches!(
+            parsed.host.as_str(),
+            "127.0.0.1" | "localhost" | "::1" | "[::1]"
+        );
+        let allow_plaintext = std::env::var("LIT_ALLOW_PLAINTEXT_TOKEN")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let token = std::env::var("LIT_TOKEN").ok().filter(|s| !s.is_empty());
+        let token = match token {
+            Some(t) if is_loopback || allow_plaintext => Some(t),
+            Some(_) => {
+                return Err(
+                    "Refusing to send LIT_TOKEN over plaintext lit:// to non-loopback host (set LIT_ALLOW_PLAINTEXT_TOKEN=1 to override)"
+                        .to_string(),
+                );
+            }
+            None => None,
+        };
         Self::open_with_token(parsed, token)
     }
 
@@ -293,6 +312,12 @@ pub fn update_ref_cas_lit(
     let v2 = format!("/api/v2/transport/refs/{kind}/{name}");
     let (mut status, mut resp) = conn.request("PUT", &v2, &payload.to_string())?;
     if status == 404 && kind == "heads" {
+        if matches!(expected, Some(ExpectedRef::Exact(_) | ExpectedRef::Absent)) {
+            return Err(
+                "Remote does not support Transport v2 CAS ref updates; refusing unsafe v1 downgrade"
+                    .to_string(),
+            );
+        }
         let v1 = format!("/api/v1/transport/refs/heads/{name}");
         let v1_body = serde_json::json!({"hash": hash, "force": force}).to_string();
         (status, resp) = conn.request("PUT", &v1, &v1_body)?;
@@ -400,28 +425,58 @@ pub fn download_objects_lit(
             .get("objects")
             .and_then(|v| v.as_array())
             .ok_or("Invalid batch response from lit://")?;
+        let remaining_arr = resp
+            .get("remaining")
+            .and_then(|v| v.as_array())
+            .ok_or("Invalid batch response from lit://: missing 'remaining'")?;
         if objects.is_empty() && !batch.is_empty() {
             return Err("lit:// remote returned empty batch without progress".to_string());
         }
+        let requested: std::collections::HashSet<&str> = batch.iter().map(String::as_str).collect();
+        let mut returned_ids = std::collections::HashSet::new();
+        let mut remaining_ids = std::collections::HashSet::new();
+        let mut next_remaining = Vec::with_capacity(remaining_arr.len());
+        for rem in remaining_arr {
+            let Some(s) = rem.as_str().filter(|s| is_strict_hash(s)) else {
+                return Err("Remote returned invalid hash in 'remaining'".to_string());
+            };
+            if !requested.contains(s) || !remaining_ids.insert(s.to_string()) {
+                return Err(format!(
+                    "Remote returned invalid/duplicate remaining hash '{s}'"
+                ));
+            }
+            next_remaining.push(s.to_string());
+        }
+        let mut verified_objs = Vec::with_capacity(objects.len());
         for entry in objects {
             let h = entry
                 .get("hash")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing object hash in lit:// batch")?;
+            if !requested.contains(h)
+                || !returned_ids.insert(h.to_string())
+                || remaining_ids.contains(h)
+            {
+                return Err(format!(
+                    "Remote returned unrequested or duplicate object '{h}'"
+                ));
+            }
             let b64 = entry
                 .get("data")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing object data in lit:// batch")?;
             let obj = decode_and_verify_object(h, b64)?;
+            verified_objs.push(obj);
+        }
+        if returned_ids.len() + remaining_ids.len() != requested.len() {
+            return Err("lit:// remote omitted requested objects in batch".to_string());
+        }
+        for obj in verified_objs {
             local_store.write(&obj)?;
             count += 1;
         }
-        if let Some(remaining) = resp.get("remaining").and_then(|v| v.as_array()) {
-            for rem in remaining.iter().rev() {
-                if let Some(s) = rem.as_str() {
-                    queue.insert(0, s.to_string());
-                }
-            }
+        for s in next_remaining.into_iter().rev() {
+            queue.insert(0, s);
         }
     }
 
@@ -442,48 +497,65 @@ pub fn download_objects_lit(
     Ok(count)
 }
 
-/// Upload objects from a local store to a remote server via `lit://` connection.
+/// Upload objects from a local store to a remote server via `lit://` connection
+/// using size-bounded batches to stay within the daemon frame limit.
 pub fn upload_objects_lit(
     conn: &mut LitConnection,
     local_store: &ObjectStore,
     hashes: &[ObjectHash],
 ) -> Result<usize, String> {
+    const MAX_FRAME_BATCH_BYTES: usize = 4 * 1024 * 1024;
     let mut total = 0usize;
     let mut use_v1 = false;
-    for chunk in hashes.chunks(50) {
-        let mut objects_json = Vec::new();
-        for hash in chunk {
-            if !is_strict_hash(hash.as_str()) {
-                return Err(format!("Invalid hash: {}", hash.as_str()));
-            }
-            let obj = local_store.read_verified(hash)?;
-            let data = obj.to_bytes();
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-            encoder
-                .write_all(&data)
-                .map_err(|e| format!("Compress error: {e}"))?;
-            let compressed = encoder
-                .finish()
-                .map_err(|e| format!("Compress error: {e}"))?;
-            let b64 = base64_encode(&compressed);
-            objects_json.push(serde_json::json!({"hash": hash.as_str(), "data": b64}));
-        }
+    let mut batch: Vec<serde_json::Value> = Vec::new();
+    let mut batch_bytes = 32usize;
 
-        let body = serde_json::json!({"objects": objects_json}).to_string();
-        let path = if use_v1 {
+    let flush = |conn: &mut LitConnection,
+                 batch: &mut Vec<serde_json::Value>,
+                 batch_bytes: &mut usize,
+                 use_v1: &mut bool|
+     -> Result<usize, String> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let body = serde_json::json!({"objects": std::mem::take(batch)}).to_string();
+        *batch_bytes = 32;
+        let path = if *use_v1 {
             "/api/v1/transport/objects"
         } else {
             "/api/v2/transport/objects"
         };
         let (mut status, mut resp) = conn.request("POST", path, &body)?;
-        if status == 404 && !use_v1 {
-            use_v1 = true;
+        if status == 404 && !*use_v1 {
+            *use_v1 = true;
             (status, resp) = conn.request("POST", "/api/v1/transport/objects", &body)?;
         }
         check_status(status, &resp)?;
-        total += resp.get("written").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        Ok(resp.get("written").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    };
+
+    for hash in hashes {
+        if !is_strict_hash(hash.as_str()) {
+            return Err(format!("Invalid hash: {}", hash.as_str()));
+        }
+        let obj = local_store.read_verified(hash)?;
+        let data = obj.to_bytes();
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(&data)
+            .map_err(|e| format!("Compress error: {e}"))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| format!("Compress error: {e}"))?;
+        let b64 = base64_encode(&compressed);
+        let entry_bytes = b64.len() + hash.as_str().len() + 32;
+        if !batch.is_empty() && batch_bytes + entry_bytes > MAX_FRAME_BATCH_BYTES {
+            total += flush(conn, &mut batch, &mut batch_bytes, &mut use_v1)?;
+        }
+        batch_bytes += entry_bytes;
+        batch.push(serde_json::json!({"hash": hash.as_str(), "data": b64}));
     }
+    total += flush(conn, &mut batch, &mut batch_bytes, &mut use_v1)?;
     Ok(total)
 }
 

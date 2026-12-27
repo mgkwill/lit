@@ -40,7 +40,16 @@ pub(super) fn execute_locked_in(
         if file_pattern == "." {
             total_added += add_directory(repo_root, repo_root, &store, &mut index)?;
         } else {
-            let full_path = ctx.resolve_path(file_pattern)?;
+            // Check explicit symlinks (including dangling symlinks) BEFORE canonicalizing.
+            let candidate = repo_root.join(file_pattern);
+            let is_direct_symlink = !file_pattern.contains("..")
+                && !Path::new(file_pattern).is_absolute()
+                && fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink());
+            let full_path = if is_direct_symlink {
+                candidate
+            } else {
+                ctx.resolve_path(file_pattern)?
+            };
 
             match fs::symlink_metadata(&full_path) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {

@@ -281,14 +281,24 @@ impl ObjectWriter<'_> {
             if !object_path.exists() {
                 fs::create_dir_all(&dir)
                     .map_err(|e| format!("Create Git object directory: {e}"))?;
-                let file = fs::File::create(&object_path)
-                    .map_err(|e| format!("Create Git object {oid}: {e}"))?;
-                let mut encoder =
-                    flate2::write::ZlibEncoder::new(file, flate2::Compression::default());
-                write!(encoder, "{kind} {}\0", content.len())
-                    .and_then(|_| encoder.write_all(content))
-                    .and_then(|_| encoder.finish())
-                    .map_err(|e| format!("Write Git object {oid}: {e}"))?;
+                let mut tmp = tempfile::NamedTempFile::new_in(&dir)
+                    .map_err(|e| format!("Stage Git object {oid}: {e}"))?;
+                {
+                    let mut encoder =
+                        flate2::write::ZlibEncoder::new(&mut tmp, flate2::Compression::default());
+                    write!(encoder, "{kind} {}\0", content.len())
+                        .and_then(|_| encoder.write_all(content))
+                        .and_then(|_| encoder.finish())
+                        .map_err(|e| format!("Write Git object {oid}: {e}"))?;
+                }
+                tmp.as_file()
+                    .sync_all()
+                    .map_err(|e| format!("Sync Git object {oid}: {e}"))?;
+                if let Err(err) = tmp.persist_noclobber(&object_path) {
+                    if err.error.kind() != ErrorKind::AlreadyExists {
+                        return Err(format!("Persist Git object {oid}: {}", err.error).into());
+                    }
+                }
             }
         }
         Ok(oid)

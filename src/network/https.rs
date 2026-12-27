@@ -344,6 +344,12 @@ pub fn update_ref_cas_http(
     match check_response_typed(put(&v2, token)?.send_json(body.clone())) {
         Ok(_) => Ok(()),
         Err(err) if err.is_not_found() && kind == "heads" => {
+            if matches!(expected, Some(ExpectedRef::Exact(_) | ExpectedRef::Absent)) {
+                return Err(
+                    "Remote does not support Transport v2 CAS ref updates; refusing unsafe v1 downgrade"
+                        .to_string(),
+                );
+            }
             let v1 = format!("{base_url}/api/v1/transport/refs/heads/{name}");
             let v1_body = serde_json::json!({"hash": hash, "force": force});
             check_response_typed(put(&v1, token)?.send_json(v1_body))
@@ -426,6 +432,7 @@ pub fn negotiate_http(
 }
 
 /// Ask a v2 server which hashes from `candidates` it does not yet have.
+/// Strictly requires each returned hash to be a unique subset of its offered batch.
 pub fn filter_missing_http(
     base_url: &str,
     candidates: &[ObjectHash],
@@ -435,6 +442,8 @@ pub fn filter_missing_http(
     let mut missing = Vec::new();
     for chunk in candidates.chunks(MISSING_CHECK_BATCH) {
         let hashes: Vec<&str> = chunk.iter().map(ObjectHash::as_str).collect();
+        let allowed: std::collections::HashSet<&str> = hashes.iter().copied().collect();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let body = serde_json::json!({"hashes": hashes});
         match check_response_typed(post(&url, token)?.send_json(body)) {
             Ok(resp) => {
@@ -447,6 +456,16 @@ pub fn filter_missing_http(
                     let Some(s) = v.as_str().filter(|s| is_strict_hash(s)) else {
                         return Err("Remote returned invalid hash in missing response".to_string());
                     };
+                    if !allowed.contains(s) {
+                        return Err(format!(
+                            "Remote requested unoffered object '{s}' during missing check"
+                        ));
+                    }
+                    if !seen.insert(s.to_string()) {
+                        return Err(format!(
+                            "Remote returned duplicate object '{s}' during missing check"
+                        ));
+                    }
                     missing.push(ObjectHash::from_hex(s.to_string()));
                 }
             }
@@ -493,28 +512,72 @@ pub fn download_objects_http(
                     .get("objects")
                     .and_then(|v| v.as_array())
                     .ok_or("Invalid batch download response")?;
+                let remaining_arr = json
+                    .get("remaining")
+                    .and_then(|v| v.as_array())
+                    .ok_or("Invalid batch download response: missing 'remaining'")?;
                 if objects.is_empty() && !batch.is_empty() {
                     return Err("Remote returned empty batch without progress".to_string());
                 }
+                let requested: std::collections::HashSet<&str> =
+                    batch.iter().map(String::as_str).collect();
+                let mut returned_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut remaining_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut next_remaining: Vec<String> = Vec::with_capacity(remaining_arr.len());
+
+                for rem in remaining_arr {
+                    let Some(s) = rem.as_str().filter(|s| is_strict_hash(s)) else {
+                        return Err("Remote returned invalid hash in 'remaining'".to_string());
+                    };
+                    if !requested.contains(s) {
+                        return Err(format!(
+                            "Remote returned unrequested hash '{s}' in 'remaining'"
+                        ));
+                    }
+                    if !remaining_ids.insert(s.to_string()) {
+                        return Err(format!(
+                            "Remote returned duplicate hash '{s}' in 'remaining'"
+                        ));
+                    }
+                    next_remaining.push(s.to_string());
+                }
+
+                // Verify all objects strictly match the requested batch before writing any.
+                let mut verified_objs = Vec::with_capacity(objects.len());
                 for entry in objects {
                     let hash = entry
                         .get("hash")
                         .and_then(|v| v.as_str())
                         .ok_or("Missing hash in downloaded object")?;
+                    if !requested.contains(hash) {
+                        return Err(format!("Remote returned unrequested object '{hash}'"));
+                    }
+                    if !returned_ids.insert(hash.to_string()) {
+                        return Err(format!("Remote returned duplicate object '{hash}'"));
+                    }
+                    if remaining_ids.contains(hash) {
+                        return Err(format!(
+                            "Remote listed object '{hash}' in both 'objects' and 'remaining'"
+                        ));
+                    }
                     let b64_data = entry
                         .get("data")
                         .and_then(|v| v.as_str())
                         .ok_or("Missing data in downloaded object")?;
                     let obj = decode_and_verify_object(hash, b64_data)?;
+                    verified_objs.push(obj);
+                }
+                if returned_ids.len() + remaining_ids.len() != requested.len() {
+                    return Err("Remote omitted one or more requested objects in batch".to_string());
+                }
+                for obj in verified_objs {
                     local_store.write(&obj)?;
                     count += 1;
                 }
-                if let Some(remaining) = json.get("remaining").and_then(|v| v.as_array()) {
-                    for rem in remaining.iter().rev() {
-                        if let Some(s) = rem.as_str() {
-                            queue.insert(0, s.to_string());
-                        }
-                    }
+                for s in next_remaining.into_iter().rev() {
+                    queue.insert(0, s);
                 }
             }
             Err(err) if err.is_not_found() => {
@@ -560,10 +623,10 @@ pub fn upload_objects_http(
     }
 
     // Try v2 missing filter so we skip objects the server already possesses.
-    let to_upload: Vec<ObjectHash> = match filter_missing_http(base_url, hashes, token) {
-        Ok(Some(missing)) => missing,
-        Ok(None) => hashes.to_vec(),
-        Err(_) => hashes.to_vec(),
+    // Strictly propagate any protocol/security errors instead of falling back.
+    let to_upload: Vec<ObjectHash> = match filter_missing_http(base_url, hashes, token)? {
+        Some(missing) => missing,
+        None => hashes.to_vec(),
     };
     if to_upload.is_empty() {
         return Ok(0);
@@ -655,7 +718,7 @@ pub fn upload_objects_http(
     Ok(total)
 }
 
-/// Download a verified LFS object from a v2 server.
+/// Download a verified LFS object from a v2 server using ranged chunks when large.
 pub fn lfs_download_http(
     base_url: &str,
     oid: &str,
@@ -664,18 +727,54 @@ pub fn lfs_download_http(
     if !is_strict_hash(oid) {
         return Err(format!("Invalid 192-hex LFS object ID: {oid}"));
     }
-    let url = format!("{base_url}/api/v2/transport/lfs/objects/{oid}");
-    let resp = check_response_typed(get(&url, token)?.call()).map_err(HttpError::into_string)?;
-    let json = read_json(resp)?;
-    let b64 = json
-        .get("data")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing LFS object data")?;
-    let bytes = base64_decode(b64)?;
-    if ObjectHash::from_bytes(&bytes).as_str() != oid {
+    const MAX_LFS_BYTES: u64 = 64 * 1024 * 1024;
+    let chunk_len = 4 * 1024 * 1024usize;
+    let mut offset = 0usize;
+    let mut total_size: Option<u64> = None;
+    let mut full = Vec::new();
+
+    loop {
+        let url = format!(
+            "{base_url}/api/v2/transport/lfs/objects/{oid}?offset={offset}&len={chunk_len}"
+        );
+        let resp =
+            check_response_typed(get(&url, token)?.call()).map_err(HttpError::into_string)?;
+        let json = read_json(resp)?;
+        let size = json
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .ok_or("Missing LFS object size")?;
+        if size > MAX_LFS_BYTES {
+            return Err("LFS object exceeds maximum allowed size".to_string());
+        }
+        match total_size {
+            None => total_size = Some(size),
+            Some(prev) if prev != size => {
+                return Err("LFS object size changed during download".to_string());
+            }
+            Some(_) => {}
+        }
+        let b64 = json
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing LFS object data")?;
+        let chunk = base64_decode(b64)?;
+        if chunk.is_empty() && (offset as u64) < size {
+            return Err("LFS download stalled before reaching expected size".to_string());
+        }
+        full.extend_from_slice(&chunk);
+        offset += chunk.len();
+        if (offset as u64) >= size {
+            break;
+        }
+    }
+    if full.len() as u64 != total_size.unwrap_or(0) {
+        return Err("LFS download length mismatch".to_string());
+    }
+    if ObjectHash::from_bytes(&full).as_str() != oid {
         return Err("Downloaded LFS object integrity check failed".to_string());
     }
-    Ok(bytes)
+    Ok(full)
 }
 
 /// Upload a verified LFS object to a v2 server in bounded chunks.

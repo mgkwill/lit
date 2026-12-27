@@ -714,6 +714,228 @@ fn git_interop_cache_gitlink_symlink_and_clean_non_ff_pull() {
     assert_eq!(idx3.entries.get("dangling-link").unwrap().mode, "120000");
 }
 
+#[test]
+fn astra_c1_h1_h2_h3_h4_h5_regression_guards() {
+    // ── C1: Remote returning an unoffered hash in /objects/missing is rejected ──
+    let src_dir = TempDir::new().unwrap();
+    lit_json(src_dir.path(), &["init", "."]);
+    fs::write(src_dir.path().join("pub.txt"), "public\n").unwrap();
+    fs::write(src_dir.path().join("secret.txt"), "top-secret\n").unwrap();
+    let src_store = ObjectStore::new(src_dir.path());
+    let pub_hash = src_store
+        .write(&Object::Blob(Blob::new(b"public\n".to_vec())))
+        .unwrap();
+    let secret_hash = src_store
+        .write(&Object::Blob(Blob::new(b"top-secret\n".to_vec())))
+        .unwrap();
+
+    let c1_port = free_port();
+    let secret_str = secret_hash.as_str().to_string();
+    let uploaded_secret = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let uploaded_secret_bg = std::sync::Arc::clone(&uploaded_secret);
+    let secret_check = secret_str.clone();
+    thread::spawn(move || {
+        let srv = tiny_http::Server::http(format!("127.0.0.1:{c1_port}")).unwrap();
+        for mut req in srv.incoming_requests().take(2) {
+            let url = req.url().to_string();
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            if url.ends_with("/objects/missing") {
+                let resp = tiny_http::Response::from_string(
+                    serde_json::json!({"missing": [secret_str]}).to_string(),
+                )
+                .with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                );
+                let _ = req.respond(resp);
+            } else {
+                if body.contains(&secret_check) {
+                    uploaded_secret_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let resp = tiny_http::Response::from_string(r#"{"written":0}"#).with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                );
+                let _ = req.respond(resp);
+            }
+        }
+    });
+    wait_port(c1_port);
+    let err = lit::network::https::upload_objects_http(
+        &format!("http://127.0.0.1:{c1_port}"),
+        &src_store,
+        &[pub_hash],
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("unoffered"),
+        "expected unoffered object rejection, got: {err}"
+    );
+    assert!(!uploaded_secret.load(std::sync::atomic::Ordering::SeqCst));
+
+    // ── H1: Correctly hashed UNREQUESTED object in batch download is rejected ──
+    let wanted_obj = Object::Blob(Blob::new(b"wanted".to_vec()));
+    let unreq_obj = Object::Blob(Blob::new(b"unrequested".to_vec()));
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&unreq_obj.to_bytes()).unwrap();
+    let unreq_b64 = base64_encode_test(&enc.finish().unwrap());
+    let unreq_hash = unreq_obj.hash().as_str().to_string();
+
+    let h1_port = free_port();
+    let unreq_hash_bg = unreq_hash.clone();
+    thread::spawn(move || {
+        let srv = tiny_http::Server::http(format!("127.0.0.1:{h1_port}")).unwrap();
+        if let Some(req) = srv.incoming_requests().next() {
+            let body = serde_json::json!({
+                "objects": [{"hash": unreq_hash_bg, "data": unreq_b64}],
+                "remaining": []
+            })
+            .to_string();
+            let resp = tiny_http::Response::from_string(body).with_header(
+                tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+            );
+            let _ = req.respond(resp);
+        }
+    });
+    wait_port(h1_port);
+    let client_dir = TempDir::new().unwrap();
+    lit_json(client_dir.path(), &["init", "."]);
+    let client_store = ObjectStore::new(client_dir.path());
+    let h1_err = lit::network::https::download_objects_http(
+        &format!("http://127.0.0.1:{h1_port}"),
+        &client_store,
+        &[wanted_obj.hash()],
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        h1_err.contains("unrequested"),
+        "expected unrequested rejection, got: {h1_err}"
+    );
+    assert!(!client_store.exists(&unreq_obj.hash()));
+
+    // ── H2: Server rejects branch ref publication when commit tree is missing ──
+    let server_dir = TempDir::new().unwrap();
+    lit_json(server_dir.path(), &["init", "--bare", "."]);
+    let h2_port = start_http_server(server_dir.path(), None);
+    let h2_url = format!("http://127.0.0.1:{h2_port}");
+    let dangling_commit = Object::Commit(lit::core::Commit::new(
+        ObjectHash::from_hex("1".repeat(192)),
+        vec![],
+        "Author".into(),
+        "missing tree".into(),
+    ));
+    let dangling_hash = dangling_commit.hash().as_str().to_string();
+    let mut enc_c = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc_c.write_all(&dangling_commit.to_bytes()).unwrap();
+    let c_b64 = base64_encode_test(&enc_c.finish().unwrap());
+    ureq::Agent::new()
+        .post(&format!("{h2_url}/api/v2/transport/objects"))
+        .send_json(serde_json::json!({"objects": [{"hash": dangling_hash, "data": c_b64}]}))
+        .unwrap();
+    let h2_err = lit::network::https::update_ref_cas_http(
+        &h2_url,
+        "heads",
+        "main",
+        &dangling_hash,
+        Some(&ExpectedRef::Absent),
+        false,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        h2_err.contains("incomplete") || h2_err.contains("400"),
+        "expected incomplete graph rejection, got: {h2_err}"
+    );
+    assert!(!server_dir.path().join(".lit/refs/heads/main").exists());
+
+    // ── H3: Client refuses unsafe v1 downgrade when CAS lease is required ──
+    let h3_port = free_port();
+    let put_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let put_seen_bg = std::sync::Arc::clone(&put_seen);
+    thread::spawn(move || {
+        let srv = tiny_http::Server::http(format!("127.0.0.1:{h3_port}")).unwrap();
+        for req in srv.incoming_requests().take(2) {
+            put_seen_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let resp = tiny_http::Response::from_string(r#"{"status":"error"}"#)
+                .with_status_code(tiny_http::StatusCode(404));
+            let _ = req.respond(resp);
+        }
+    });
+    wait_port(h3_port);
+    let h3_err = lit::network::https::update_ref_cas_http(
+        &format!("http://127.0.0.1:{h3_port}"),
+        "heads",
+        "main",
+        &dangling_hash,
+        Some(&ExpectedRef::Exact("2".repeat(192))),
+        true,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        h3_err.contains("refusing unsafe v1 downgrade"),
+        "expected v1 downgrade refusal, got: {h3_err}"
+    );
+    assert_eq!(put_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // ── H4: Native fetch refuses to silently overwrite divergent local tag ──
+    let remote_repo = TempDir::new().unwrap();
+    let local_repo = TempDir::new().unwrap();
+    lit_json(remote_repo.path(), &["init", "."]);
+    fs::write(remote_repo.path().join("x.txt"), "r1\n").unwrap();
+    lit_json(remote_repo.path(), &["add", "x.txt"]);
+    let rc1 = lit_json(remote_repo.path(), &["commit", "-m", "r1"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(remote_repo.path().join("x.txt"), "r2\n").unwrap();
+    lit_json(remote_repo.path(), &["add", "x.txt"]);
+    let rc2 = lit_json(remote_repo.path(), &["commit", "-m", "r2"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    lit::core::refs::write_ref(remote_repo.path(), "tags/rel", &rc2).unwrap();
+
+    lit_json(local_repo.path(), &["init", "."]);
+    fs::write(local_repo.path().join("y.txt"), "l1\n").unwrap();
+    lit_json(local_repo.path(), &["add", "y.txt"]);
+    let lc1 = lit_json(local_repo.path(), &["commit", "-m", "l1"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    lit::core::refs::write_ref(local_repo.path(), "tags/rel", &lc1).unwrap();
+    let remote_url = format!("file://{}", remote_repo.path().display());
+    lit_json(local_repo.path(), &["remote", "add", "origin", &remote_url]);
+    let fetch_fail = lit_cmd(local_repo.path(), &["fetch", "origin"]);
+    assert!(!fetch_fail.status.success());
+    assert_eq!(
+        lit::core::refs::read_ref(local_repo.path(), "tags/rel").unwrap(),
+        lc1
+    );
+    let _ = rc1;
+
+    // ── H5: Bundle unbundle rejects corrupt pre-existing repository object ──
+    let bdir = TempDir::new().unwrap();
+    let bpath = bdir.path().join("r.litbundle");
+    lit_json(
+        remote_repo.path(),
+        &["bundle", "create", bpath.to_str().unwrap()],
+    );
+    let target_repo = TempDir::new().unwrap();
+    lit_json(target_repo.path(), &["init", "."]);
+    let (shard, rest) = rc2.split_at(4);
+    let corrupt_dir = target_repo.path().join(".lit/objects").join(shard);
+    fs::create_dir_all(&corrupt_dir).unwrap();
+    fs::write(corrupt_dir.join(rest), b"corrupt-object-bytes").unwrap();
+    let bad_unbundle = lit_cmd(
+        target_repo.path(),
+        &["bundle", "unbundle", bpath.to_str().unwrap()],
+    );
+    assert!(!bad_unbundle.status.success());
+    assert!(!target_repo.path().join(".lit/refs/heads/main").exists());
+}
+
 fn base64_encode_test(data: &[u8]) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

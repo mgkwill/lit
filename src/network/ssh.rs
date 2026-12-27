@@ -457,6 +457,12 @@ pub fn update_ref_cas_ssh(
     let v2 = format!("/api/v2/transport/refs/{kind}/{name}");
     let (mut status, mut resp) = pipe.request("PUT", &v2, &payload.to_string())?;
     if status == 404 && kind == "heads" {
+        if matches!(expected, Some(ExpectedRef::Exact(_) | ExpectedRef::Absent)) {
+            return Err(
+                "Remote does not support Transport v2 CAS ref updates; refusing unsafe v1 downgrade"
+                    .to_string(),
+            );
+        }
         let v1 = format!("/api/v1/transport/refs/heads/{name}");
         let v1_body = serde_json::json!({"hash": hash, "force": force}).to_string();
         (status, resp) = pipe.request("PUT", &v1, &v1_body)?;
@@ -564,28 +570,58 @@ pub fn download_objects_ssh(
             .get("objects")
             .and_then(|v| v.as_array())
             .ok_or("Invalid batch response from SSH")?;
+        let remaining_arr = resp
+            .get("remaining")
+            .and_then(|v| v.as_array())
+            .ok_or("Invalid batch response from SSH: missing 'remaining'")?;
         if objects.is_empty() && !batch.is_empty() {
             return Err("SSH remote returned empty batch without progress".to_string());
         }
+        let requested: std::collections::HashSet<&str> = batch.iter().map(String::as_str).collect();
+        let mut returned_ids = std::collections::HashSet::new();
+        let mut remaining_ids = std::collections::HashSet::new();
+        let mut next_remaining = Vec::with_capacity(remaining_arr.len());
+        for rem in remaining_arr {
+            let Some(s) = rem.as_str().filter(|s| is_strict_hash(s)) else {
+                return Err("SSH remote returned invalid hash in 'remaining'".to_string());
+            };
+            if !requested.contains(s) || !remaining_ids.insert(s.to_string()) {
+                return Err(format!(
+                    "SSH remote returned invalid/duplicate remaining hash '{s}'"
+                ));
+            }
+            next_remaining.push(s.to_string());
+        }
+        let mut verified_objs = Vec::with_capacity(objects.len());
         for entry in objects {
             let h = entry
                 .get("hash")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing object hash in SSH batch")?;
+            if !requested.contains(h)
+                || !returned_ids.insert(h.to_string())
+                || remaining_ids.contains(h)
+            {
+                return Err(format!(
+                    "SSH remote returned unrequested or duplicate object '{h}'"
+                ));
+            }
             let b64 = entry
                 .get("data")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing object data in SSH batch")?;
             let obj = decode_and_verify_object(h, b64)?;
+            verified_objs.push(obj);
+        }
+        if returned_ids.len() + remaining_ids.len() != requested.len() {
+            return Err("SSH remote omitted requested objects in batch".to_string());
+        }
+        for obj in verified_objs {
             local_store.write(&obj)?;
             count += 1;
         }
-        if let Some(remaining) = resp.get("remaining").and_then(|v| v.as_array()) {
-            for rem in remaining.iter().rev() {
-                if let Some(s) = rem.as_str() {
-                    queue.insert(0, s.to_string());
-                }
-            }
+        for s in next_remaining.into_iter().rev() {
+            queue.insert(0, s);
         }
     }
 
@@ -606,48 +642,65 @@ pub fn download_objects_ssh(
     Ok(count)
 }
 
-/// Upload objects from a local store to a remote server via SSH pipe.
+/// Upload objects from a local store to a remote server via SSH pipe
+/// using size-bounded batches.
 pub fn upload_objects_ssh(
     pipe: &mut SshPipe,
     local_store: &ObjectStore,
     hashes: &[ObjectHash],
 ) -> Result<usize, String> {
+    const MAX_FRAME_BATCH_BYTES: usize = 4 * 1024 * 1024;
     let mut total = 0usize;
     let mut use_v1 = false;
-    for chunk in hashes.chunks(50) {
-        let mut objects_json = Vec::new();
-        for hash in chunk {
-            if !is_strict_hash(hash.as_str()) {
-                return Err(format!("Invalid hash: {}", hash.as_str()));
-            }
-            let obj = local_store.read_verified(hash)?;
-            let data = obj.to_bytes();
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-            encoder
-                .write_all(&data)
-                .map_err(|e| format!("Compress error: {e}"))?;
-            let compressed = encoder
-                .finish()
-                .map_err(|e| format!("Compress error: {e}"))?;
-            let b64 = base64_encode(&compressed);
-            objects_json.push(serde_json::json!({"hash": hash.as_str(), "data": b64}));
-        }
+    let mut batch: Vec<serde_json::Value> = Vec::new();
+    let mut batch_bytes = 32usize;
 
-        let body = serde_json::json!({"objects": objects_json}).to_string();
-        let path = if use_v1 {
+    let flush = |pipe: &mut SshPipe,
+                 batch: &mut Vec<serde_json::Value>,
+                 batch_bytes: &mut usize,
+                 use_v1: &mut bool|
+     -> Result<usize, String> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let body = serde_json::json!({"objects": std::mem::take(batch)}).to_string();
+        *batch_bytes = 32;
+        let path = if *use_v1 {
             "/api/v1/transport/objects"
         } else {
             "/api/v2/transport/objects"
         };
         let (mut status, mut resp) = pipe.request("POST", path, &body)?;
-        if status == 404 && !use_v1 {
-            use_v1 = true;
+        if status == 404 && !*use_v1 {
+            *use_v1 = true;
             (status, resp) = pipe.request("POST", "/api/v1/transport/objects", &body)?;
         }
         check_status(status, &resp)?;
-        total += resp.get("written").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        Ok(resp.get("written").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    };
+
+    for hash in hashes {
+        if !is_strict_hash(hash.as_str()) {
+            return Err(format!("Invalid hash: {}", hash.as_str()));
+        }
+        let obj = local_store.read_verified(hash)?;
+        let data = obj.to_bytes();
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(&data)
+            .map_err(|e| format!("Compress error: {e}"))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| format!("Compress error: {e}"))?;
+        let b64 = base64_encode(&compressed);
+        let entry_bytes = b64.len() + hash.as_str().len() + 32;
+        if !batch.is_empty() && batch_bytes + entry_bytes > MAX_FRAME_BATCH_BYTES {
+            total += flush(pipe, &mut batch, &mut batch_bytes, &mut use_v1)?;
+        }
+        batch_bytes += entry_bytes;
+        batch.push(serde_json::json!({"hash": hash.as_str(), "data": b64}));
     }
+    total += flush(pipe, &mut batch, &mut batch_bytes, &mut use_v1)?;
     Ok(total)
 }
 

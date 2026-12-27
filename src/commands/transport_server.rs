@@ -410,6 +410,13 @@ fn handle_v2(
                 let obj = store.read_verified(&obj_hash)?;
                 let b64 = encode_object_b64(&obj)?;
                 let entry_size = b64.len() + h.len() + 32;
+                if entry_size > MAX_BATCH_DOWNLOAD_BYTES {
+                    return Ok(error_json(
+                        413,
+                        "PAYLOAD_TOO_LARGE",
+                        "Object exceeds maximum batch download frame size",
+                    ));
+                }
                 // Always return at least one object per batch to guarantee progress.
                 if !objects_out.is_empty() && encoded_bytes.saturating_add(entry_size) > max_bytes {
                     overflowed = true;
@@ -1125,6 +1132,14 @@ fn update_remote_ref_cas(
         }
         _ => unreachable!(),
     }
+    crate::network::transport::verify_object_closure(&store, std::slice::from_ref(&next)).map_err(
+        |e| {
+            (
+                400,
+                format!("Push rejected: incomplete or invalid object graph: {e}"),
+            )
+        },
+    )?;
 
     let reference = format!("{kind}/{name}");
     let current = crate::core::refs::read_ref(repo_root, &reference).ok();

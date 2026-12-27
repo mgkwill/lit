@@ -339,14 +339,56 @@ fn transport_output(
     Ok(output)
 }
 
+enum MirrorHandle {
+    Persistent(PathBuf),
+    Ephemeral(tempfile::TempDir),
+}
+
+impl MirrorHandle {
+    fn path(&self) -> &Path {
+        match self {
+            MirrorHandle::Persistent(p) => p.as_path(),
+            MirrorHandle::Ephemeral(d) => d.path(),
+        }
+    }
+}
+
+fn ensure_mirror_handle(root: &Path, remote_url: &str) -> Result<MirrorHandle, LitError> {
+    if crate::storage::ObjectStore::new(root).encryption_enabled()? {
+        if root.join(".lit").join("git-cache").exists() {
+            return Err(
+                "Encrypted repository contains a plaintext .lit/git-cache directory; remove it before running Git remote operations"
+                    .into(),
+            );
+        }
+        let temp = tempfile::tempdir().map_err(|e| format!("Create ephemeral Git stage: {e}"))?;
+        init_bare(temp.path())?;
+        return Ok(MirrorHandle::Ephemeral(temp));
+    }
+    Ok(MirrorHandle::Persistent(ensure_cache_mirror(
+        root, remote_url,
+    )?))
+}
+
 pub(super) fn clone_into(
     root: &Path,
     endpoint: &GitRemote<'_>,
 ) -> Result<(Vec<String>, usize), LitError> {
-    let mirror = cache_mirror_path(root, endpoint.url.as_ref())?;
-    let parent = mirror.parent().ok_or("Git cache mirror has no parent")?;
-    fs::create_dir_all(parent).map_err(|e| format!("Create .lit/git-cache: {e}"))?;
-    let source = mirror.to_str().ok_or("Git cache path is not UTF-8")?;
+    let encrypted = crate::storage::ObjectStore::new(root).encryption_enabled()?;
+    let (mirror_path, _ephemeral) = if encrypted {
+        let temp = tempfile::tempdir().map_err(|e| format!("Create ephemeral Git stage: {e}"))?;
+        let p = temp.path().join("mirror.git");
+        (p, Some(temp))
+    } else {
+        let mirror = cache_mirror_path(root, endpoint.url.as_ref())?;
+        let parent = mirror.parent().ok_or("Git cache mirror has no parent")?;
+        fs::create_dir_all(parent).map_err(|e| format!("Create .lit/git-cache: {e}"))?;
+        (mirror, None)
+    };
+    let parent = mirror_path
+        .parent()
+        .ok_or("Git cache mirror has no parent")?;
+    let source = mirror_path.to_str().ok_or("Git cache path is not UTF-8")?;
     transport_output(
         git_transport(parent, endpoint)?.args([
             "clone",
@@ -358,11 +400,13 @@ pub(super) fn clone_into(
         ]),
         "clone",
     )?;
-    let url_file = parent.join(format!(
-        "{}.url",
-        hex::encode(Sha256::digest(endpoint.url.as_bytes()))
-    ));
-    let _ = fs::write(url_file, format!("{}\n", endpoint.url));
+    if !encrypted {
+        let url_file = parent.join(format!(
+            "{}.url",
+            hex::encode(Sha256::digest(endpoint.url.as_bytes()))
+        ));
+        let _ = fs::write(url_file, format!("{}\n", endpoint.url));
+    }
 
     let imported = super::import_git::execute_at(source.to_owned(), Some(root))?;
     let branches = list_refs(root, "heads")?;
@@ -389,7 +433,8 @@ pub(super) fn fetch(
     endpoint: &GitRemote<'_>,
     branch: Option<String>,
 ) -> Result<FetchResponse, LitError> {
-    let mirror = ensure_cache_mirror(root, endpoint.url.as_ref())?;
+    let handle = ensure_mirror_handle(root, endpoint.url.as_ref())?;
+    let mirror = handle.path();
     let mut fetch_args = vec!["fetch", "--prune", "--", endpoint.url.as_ref()];
     let refspec = if let Some(branch) = &branch {
         format!("+refs/heads/{branch}:refs/heads/{branch}")
@@ -401,12 +446,17 @@ pub(super) fn fetch(
     if branch.is_none() {
         fetch_args.push(tag_spec);
     }
-    transport_output(git_transport(&mirror, endpoint)?.args(fetch_args), "fetch")?;
+    transport_output(git_transport(mirror, endpoint)?.args(fetch_args), "fetch")?;
 
-    let head_output = checked_output(git(&mirror).args([
+    // Only enumerate the requested branch when branch-specific fetch was asked (M7).
+    let ref_pattern = match &branch {
+        Some(b) => format!("refs/heads/{b}"),
+        None => "refs/heads".to_string(),
+    };
+    let head_output = checked_output(git(mirror).args([
         "for-each-ref",
         "--format=%(objectname)%09%(refname:strip=2)",
-        "refs/heads",
+        &ref_pattern,
     ]))?;
     let mut head_refs = Vec::new();
     for line in text(&head_output.stdout)?.lines() {
@@ -422,7 +472,7 @@ pub(super) fn fetch(
 
     let mut tag_refs = Vec::new();
     if branch.is_none() {
-        let tag_output = checked_output(git(&mirror).args([
+        let tag_output = checked_output(git(mirror).args([
             "for-each-ref",
             "--format=%(objectname)%09%(refname:strip=2)",
             "refs/tags",
@@ -443,7 +493,22 @@ pub(super) fn fetch(
             roots.push(oid.clone());
         }
     }
-    let (objects, count) = super::import_git::read_objects(&mirror, root, roots, false)?;
+    let (objects, count) = super::import_git::read_objects(mirror, root, roots, false)?;
+
+    // H4: Preflight tag collisions BEFORE publishing any refs.
+    for (oid, t) in &tag_refs {
+        if let Some(hash) = objects.get(oid) {
+            let tag_ref = format!("tags/{t}");
+            if let Ok(existing) = read_ref(root, &tag_ref) {
+                if existing != hash.as_str() {
+                    return Err(format!(
+                        "Fetch refused: local tag '{t}' already exists with a different target"
+                    )
+                    .into());
+                }
+            }
+        }
+    }
 
     let mut branches_updated = Vec::new();
     for (oid, b) in head_refs {
@@ -457,7 +522,7 @@ pub(super) fn fetch(
     for (oid, t) in tag_refs {
         if let Some(hash) = objects.get(&oid) {
             let tag_ref = format!("tags/{t}");
-            if read_ref(root, &tag_ref).ok().as_deref() != Some(hash.as_str()) {
+            if read_ref(root, &tag_ref).is_err() {
                 write_ref(root, &tag_ref, hash.as_str())?;
             }
         }
@@ -474,13 +539,15 @@ pub(super) fn fetch(
     })
 }
 
-/// Load reverse Lit->Git mappings for OIDs verified to exist in `mirror`.
+/// Load reverse Lit->Git mappings for objects whose SHA-1 identity AND Lit object hash
+/// both verify inside `mirror`. Uses concurrent stdin/stdout threads to prevent pipe deadlocks.
 fn load_verified_export_map(root: &Path, mirror: &Path) -> HashMap<String, String> {
+    use std::io::{BufRead, BufReader, Read};
     let mapping_dir = root.join(".lit/git-export-map");
     let Ok(entries) = fs::read_dir(&mapping_dir) else {
         return HashMap::new();
     };
-    let mut candidates = Vec::new();
+    let mut git_to_lit: HashMap<String, String> = HashMap::new();
     for entry in entries.flatten() {
         let git_id = entry.file_name().to_string_lossy().to_string();
         if !valid_oid(&git_id) {
@@ -489,47 +556,133 @@ fn load_verified_export_map(root: &Path, mirror: &Path) -> HashMap<String, Strin
         if let Ok(content) = fs::read_to_string(entry.path()) {
             let lit_id = content.trim().to_string();
             if crate::core::ObjectHash::is_full_hex(&lit_id) {
-                candidates.push((git_id, lit_id));
+                git_to_lit.insert(git_id, lit_id);
             }
         }
     }
-    if candidates.is_empty() {
+    if git_to_lit.is_empty() {
         return HashMap::new();
     }
 
-    let mut existing_oids = std::collections::HashSet::new();
-    if let Ok(mut child) = git(mirror)
-        .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+    let oids: Vec<String> = git_to_lit.keys().cloned().collect();
+    let Ok(mut child) = git(mirror)
+        .args(["cat-file", "--batch"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            for (git_id, _) in &candidates {
-                let _ = writeln!(stdin, "{git_id}");
-            }
-        }
-        if let Ok(output) = child.wait_with_output() {
-            if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
-                for line in stdout.lines() {
-                    if let Some((oid, kind)) = line.split_once(' ') {
-                        if kind != "missing" && valid_oid(oid) {
-                            existing_oids.insert(oid.to_string());
-                        }
-                    }
+    else {
+        return HashMap::new();
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return HashMap::new();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return HashMap::new();
+    };
+
+    // H8: Write stdin on a scoped thread while draining stdout concurrently.
+    let loaded: HashMap<String, super::git_interop::GitObject> = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            for oid in &oids {
+                if writeln!(stdin, "{oid}").is_err() {
+                    break;
                 }
             }
+            drop(stdin);
+        });
+        let mut reader = BufReader::new(stdout);
+        let mut objects = HashMap::new();
+        loop {
+            let mut header = String::new();
+            match reader.read_line(&mut header) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let parts: Vec<&str> = header.split_ascii_whitespace().collect();
+            let [oid, kind, len_str] = parts.as_slice() else {
+                continue;
+            };
+            if *kind == "missing" || !valid_oid(oid) {
+                continue;
+            }
+            let Ok(length) = len_str.parse::<usize>() else {
+                break;
+            };
+            let mut body = Vec::new();
+            if (&mut reader)
+                .take(length as u64)
+                .read_to_end(&mut body)
+                .is_err()
+                || body.len() != length
+            {
+                break;
+            }
+            let mut nl = [0u8; 1];
+            if reader.read_exact(&mut nl).is_err() || nl[0] != b'\n' {
+                break;
+            }
+            if super::git_interop::git_oid(kind, &body) == *oid {
+                objects.insert(
+                    (*oid).to_string(),
+                    super::git_interop::GitObject {
+                        kind: (*kind).to_string(),
+                        body,
+                    },
+                );
+            }
         }
+        let _ = writer.join();
+        objects
+    });
+
+    let Ok(status) = child.wait() else {
+        return HashMap::new();
+    };
+    if !status.success() {
+        return HashMap::new();
     }
 
-    let mut known = HashMap::new();
-    for (git_id, lit_id) in candidates {
-        if existing_oids.contains(&git_id) {
-            known.insert(lit_id, git_id);
+    // H7: Verify every mapped Git object actually hashes to its recorded Lit ID (including deps).
+    let mut verified_git_to_lit: HashMap<String, crate::core::ObjectHash> = HashMap::new();
+    let mut remaining: Vec<String> = loaded.keys().cloned().collect();
+    loop {
+        let mut progressed = false;
+        let mut next_remaining = Vec::new();
+        for git_id in remaining {
+            let Some(obj) = loaded.get(&git_id) else {
+                continue;
+            };
+            let Ok(deps) = obj.dependencies() else {
+                continue;
+            };
+            if deps.iter().all(|d| verified_git_to_lit.contains_key(d)) {
+                if let Ok(lit_obj) = obj.to_lit(&verified_git_to_lit) {
+                    let computed = lit_obj.hash();
+                    if git_to_lit.get(&git_id).map(String::as_str) == Some(computed.as_str()) {
+                        verified_git_to_lit.insert(git_id, computed);
+                        progressed = true;
+                        continue;
+                    }
+                }
+                continue;
+            }
+            next_remaining.push(git_id);
         }
+        if !progressed || next_remaining.is_empty() {
+            break;
+        }
+        remaining = next_remaining;
     }
-    known
+
+    verified_git_to_lit
+        .into_iter()
+        .map(|(git_id, lit_hash)| (lit_hash.to_string(), git_id))
+        .collect()
 }
 
 pub(super) fn push(
@@ -541,21 +694,33 @@ pub(super) fn push(
 ) -> Result<PushResponse, LitError> {
     let _lock = super::transaction::lock_writes(root)?;
     let local_hash = read_ref(root, &format!("heads/{branch}"))?;
-    let mirror = ensure_cache_mirror(root, endpoint.url.as_ref())?;
-    let known = load_verified_export_map(root, &mirror);
-    let (objects, written_count) = super::export_git::write_objects_incremental(
-        root,
-        &mirror,
-        vec![local_hash.clone()],
-        &known,
-    )?;
+    let handle = ensure_mirror_handle(root, endpoint.url.as_ref())?;
+    let mirror = handle.path();
+    let is_persistent = matches!(handle, MirrorHandle::Persistent(_));
+    let (objects, written_count) = if is_persistent {
+        let known = load_verified_export_map(root, mirror);
+        super::export_git::write_objects_incremental(
+            root,
+            mirror,
+            vec![local_hash.clone()],
+            &known,
+        )?
+    } else {
+        super::export_git::write_objects(root, mirror, vec![local_hash.clone()])?
+    };
     let tip = objects
         .get(&local_hash)
         .ok_or("Missing converted Git branch tip")?;
 
     // Stage the push tip under a temporary ref so a failed push never poisons cache heads.
     let staging_ref = format!("refs/lit-push/{branch}");
-    checked_output(git(&mirror).args(["update-ref", &staging_ref, tip]))?;
+    checked_output(git(mirror).args(["update-ref", &staging_ref, tip]))?;
+    // H7: Restore strict Git integrity check before pushing.
+    let fsck = checked_output(git(mirror).args(["fsck", "--full", "--strict", "--no-dangling"]));
+    if let Err(err) = fsck {
+        let _ = checked_output(git(mirror).args(["update-ref", "-d", &staging_ref]));
+        return Err(err);
+    }
 
     // Preserve local identities when a future fetch sees a Git object we exported.
     let mapping = root.join(".lit/git-export-map");
@@ -574,7 +739,7 @@ pub(super) fn push(
         if force { "+" } else { "" }
     );
     let push_res = transport_output(
-        git_transport(&mirror, endpoint)?.args([
+        git_transport(mirror, endpoint)?.args([
             "push",
             "--porcelain",
             "--",
@@ -583,18 +748,23 @@ pub(super) fn push(
         ]),
         "push",
     );
-    let _ = checked_output(git(&mirror).args(["update-ref", "-d", &staging_ref]));
+    let _ = checked_output(git(mirror).args(["update-ref", "-d", &staging_ref]));
     let result = push_res?;
 
-    let _ = checked_output(git(&mirror).args(["update-ref", &format!("refs/heads/{branch}"), tip]));
+    if is_persistent {
+        let _ =
+            checked_output(git(mirror).args(["update-ref", &format!("refs/heads/{branch}"), tip]));
+    }
     let stdout = text(&result.stdout)?;
     let updated = stdout.lines().any(|line| line.starts_with([' ', '*', '+']));
     update_remote_tracking_ref(root, &remote, &branch, &local_hash)?;
     let message = if updated {
         if written_count > 0 {
-            format!("Git branch updated ({written_count} new objects exported)")
+            format!(
+                "Git branch updated ({written_count} new objects exported; wire count unavailable)"
+            )
         } else {
-            "Git branch updated".to_string()
+            "Git branch updated (wire count unavailable)".to_string()
         }
     } else {
         "Everything up to date".to_string()
@@ -602,7 +772,7 @@ pub(super) fn push(
     Ok(PushResponse {
         remote,
         branch,
-        objects_transferred: written_count,
+        objects_transferred: 0,
         updated,
         message,
     })
