@@ -14,7 +14,7 @@ import sqlite3
 
 _ASCII_UINT_RE = re.compile(r'^[0-9]+$')
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 CORE_SCHEMA_VERSION = 1
 BUSY_TIMEOUT_MS = 5000
 
@@ -36,7 +36,11 @@ ADMISSION_TABLES = (
     'publication_heads',
 )
 
-BROKER_TABLES = CORE_TABLES + ('publications',) + ADMISSION_TABLES
+ARTIFACT_TABLES = (
+    'artifact_manifests',
+)
+
+BROKER_TABLES = CORE_TABLES + ('publications',) + ADMISSION_TABLES + ARTIFACT_TABLES
 
 SIDECAR_SUFFIXES = ('-wal', '-shm', '-journal')
 
@@ -81,6 +85,15 @@ CREATE TABLE IF NOT EXISTS registration_jobs(
     owner TEXT NOT NULL, spec TEXT NOT NULL, phase TEXT NOT NULL, error TEXT);
 CREATE TABLE IF NOT EXISTS publication_heads(
     claim TEXT PRIMARY KEY, head TEXT NOT NULL);
+"""
+
+_ARTIFACT_DDL = """
+CREATE TABLE IF NOT EXISTS artifact_manifests(
+    artifact_id TEXT PRIMARY KEY, owner TEXT NOT NULL, kind TEXT NOT NULL,
+    sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+    commit_count INTEGER NOT NULL DEFAULT 1, metadata TEXT NOT NULL,
+    phase TEXT NOT NULL, created_at REAL NOT NULL, claim TEXT,
+    UNIQUE(owner, sha256));
 """
 
 _BUMP_SQL = (
@@ -332,10 +345,12 @@ def initialize_admission(db):
     }
     with db:
         db.executescript(_ADMISSION_DDL)
+        db.executescript(_ARTIFACT_DDL)
         if existing_schema is None and _table_exists(db, 'metadata'):
             db.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('mutation_revision', '0')")
-        preexisting = tuple(t for t in ('publications',) + ADMISSION_TABLES if t in existing_tables)
-        fresh = tuple(t for t in ('publications',) + ADMISSION_TABLES if t not in existing_tables)
+        tracked = ('publications',) + ADMISSION_TABLES + ARTIFACT_TABLES
+        preexisting = tuple(t for t in tracked if t in existing_tables)
+        fresh = tuple(t for t in tracked if t not in existing_tables)
         repaired_old = _install_triggers(db, preexisting, treat_missing_as_repair=(existing_schema is not None))
         repaired_new = _install_triggers(db, fresh, treat_missing_as_repair=False)
         if (repaired_old or repaired_new) and _table_exists(db, 'metadata'):
@@ -361,6 +376,7 @@ def initialize_broker(db):
         db.executescript(_CORE_DDL)
         db.executescript(_PUBLICATION_DDL)
         db.executescript(_ADMISSION_DDL)
+        db.executescript(_ARTIFACT_DDL)
         _ensure_metadata_defaults(db, SCHEMA_VERSION)
         preexisting = tuple(t for t in BROKER_TABLES if t in existing_tables)
         fresh = tuple(t for t in BROKER_TABLES if t not in existing_tables)

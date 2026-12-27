@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import broker_admission as admission
 import broker_db
 import broker_observability as obs
+import forge_adapter
 from github_app_credentials import InstallationToken
 import github_queue_coordinator as queue
 import task_ownership as ownership
@@ -332,7 +333,9 @@ class Handler(BaseHTTPRequestHandler):
                 or (self.path == '/policy' and role != 'policy_observer')
                 or (route == '/metrics' and role not in ('scheduler', 'policy_observer'))
                 or (route in ('/claims','/repository-token','/register','/propose',
-                              '/publication','/registration') and role!='worker')):
+                              '/publication','/registration','/v4/propose') and role!='worker')
+                or (route == '/v4/artifacts' and self.command == 'POST' and role != 'worker')
+                or (route == '/v4/artifacts' and self.command == 'GET' and role not in ('worker', 'scheduler'))):
             return self.reply(403,{'error':'forbidden'})
         try:
             config=self.server.config
@@ -369,10 +372,58 @@ class Handler(BaseHTTPRequestHandler):
                             'path_hints':ownership.path_hints(db),
                             'dependency_plans':[ownership.dependency_plan_status(db,r['task']) for r in
                                 db.execute('SELECT DISTINCT task FROM task_dependencies ORDER BY task')]})
+                    if route == '/v4/artifacts':
+                        if self.server.replica is not None:
+                            raise admission.Rejected('artifact_replication_unsupported',503,False)
+                        query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
+                        if set(query)!={'sha256'} or len(query['sha256'])!=1 or not re.fullmatch(r'[0-9a-f]{64}',query['sha256'][0]):
+                            raise admission.Rejected('invalid_artifact_digest',400)
+                        digest=query['sha256'][0]
+                        if role == 'worker':
+                            row=db.execute('SELECT * FROM artifact_manifests WHERE owner=? AND sha256=?',(principal['owner'],digest)).fetchone()
+                        else:
+                            row=db.execute('SELECT * FROM artifact_manifests WHERE sha256=? ORDER BY created_at DESC LIMIT 1',(digest,)).fetchone()
+                        if not row:
+                            raise admission.Rejected('artifact_not_found',404)
+                        # Verify integrity on read without exposing raw host paths.
+                        admission.read_artifact(state,digest,max_bytes=int(config.get('max_artifact_bytes',admission.MAX_ARTIFACT_BYTES)))
+                        return self.reply(200,{
+                            'artifact_id':row['artifact_id'],'sha256':row['sha256'],
+                            'size_bytes':row['size_bytes'],'kind':row['kind'],
+                            'commit_count':row['commit_count'],'phase':row['phase'],
+                            'claim':row['claim'],'metadata':json.loads(row['metadata']),
+                        })
                     if self.path == '/health':
                         return self.reply(200,{'service':'lit-task-broker','last_cycle':self.server.last_cycle,
-                                               'last_error':self.server.last_error,'api_version':3})
-            if self.command != 'POST' or self.path not in ('/assign','/dependencies','/path-hints','/register','/policy','/recover-removed','/reconcile-publication','/propose'):
+                                               'last_error':self.server.last_error,'api_version':3,
+                                               'supported_api_versions':[3,4]})
+            if self.command == 'POST' and route == '/v4/artifacts':
+                if self.server.replica is not None:
+                    raise admission.Rejected('artifact_replication_unsupported',503,False)
+                lengths=self.headers.get_all('Content-Length',[])
+                max_bytes=int(config.get('max_artifact_bytes',admission.MAX_ARTIFACT_BYTES))
+                if (len(lengths)!=1 or not lengths[0].isdigit() or not 0<int(lengths[0])<=max_bytes
+                        or self.headers.get('Transfer-Encoding')
+                        or self.headers.get('Content-Type')!='application/octet-stream'):
+                    return self.reply(400,{'error':'invalid_artifact_body'})
+                kind=self.headers.get('X-Lit-Artifact-Kind','')
+                expected_sha=self.headers.get('X-Lit-Artifact-Sha256') or None
+                commit_header=self.headers.get('X-Lit-Commit-Count','1')
+                if not commit_header.isdigit():
+                    return self.reply(400,{'error':'invalid_commit_count'})
+                raw_data=self.rfile.read(int(lengths[0]))
+                if len(raw_data)!=int(lengths[0]):
+                    return self.reply(400,{'error':'truncated_artifact_body'})
+                with queue.database(state) as db:
+                    manifest=admission.register_artifact_manifest(
+                        db,state,principal['owner'],raw_data,kind=kind,
+                        expected_sha256=expected_sha,commit_count=int(commit_header),
+                        max_bytes=max_bytes,
+                        max_store_bytes=int(config.get('max_artifact_store_bytes',admission.MAX_ARTIFACT_STORE_BYTES)),
+                        max_count=int(config.get('max_artifact_count',admission.MAX_ARTIFACT_COUNT)),
+                    )
+                return self.reply(201,manifest)
+            if self.command != 'POST' or self.path not in ('/assign','/dependencies','/path-hints','/register','/policy','/recover-removed','/reconcile-publication','/propose','/v4/propose'):
                 return self.reply(404,{'error':'unknown_route'})
             lengths=self.headers.get_all('Content-Length',[])
             if (len(lengths)!=1 or not lengths[0].isdigit() or not 0<int(lengths[0])<=65536
@@ -403,6 +454,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/propose':
                 if role!='worker':return self.reply(403,{'error':'worker_identity_required'})
                 code,result=admission.submit(self.server,principal,body)
+                return self.reply(code,result)
+            if self.path == '/v4/propose':
+                if role!='worker':return self.reply(403,{'error':'worker_identity_required'})
+                code,result=admission.submit_v4_proposal(self.server,principal,body)
                 return self.reply(code,result)
             if self.path == '/recover-removed':
                 if (set(body)!={'number','event'} or type(body['number']) is not int or body['number']<=0
@@ -636,8 +691,9 @@ def propose(server,principal,body,db=None):
         with db:
             db.execute('INSERT INTO publication_heads VALUES (?,?)',(claim['claim'],expected_head))
         branch='agents/broker/attempt/'+claim['claim']
+        target_branch=queue.manifest_target_branch(server.config['manifest'])
         github.api(f'{git_api}/refs',{'ref':'refs/heads/'+branch,'sha':expected_head},writer=True)
-        pr=github.api(f'repos/{repo}/pulls',{'head':branch,'base':'main',
+        pr=github.api(f'repos/{repo}/pulls',{'head':branch,'base':target_branch,
             'title':'Task '+claim['task']+' attempt '+str(claim['generation']),
             'body':'Broker publication for a TLS-authenticated task owner. Admission requires a frozen ref and active claim.'},writer=True)
         if (pr['head']['sha']!=expected_head or pr['head']['ref']!=branch
@@ -693,7 +749,8 @@ def reconcile_publication(server, state, claim_id, auth=None):
 def observed_publication(server, repo, branch, head, author):
     unavailable='publication_proof_unavailable'
     github=repository_reader(server,unavailable)
-    query=urlencode({'head':repo.split('/')[0]+':'+branch,'base':'main','state':'all','per_page':2})
+    target_branch=queue.manifest_target_branch(server.config['manifest'])
+    query=urlencode({'head':repo.split('/')[0]+':'+branch,'base':target_branch,'state':'all','per_page':2})
     try:
         pulls=github.api(f'repos/{repo}/pulls?{query}')
         ref=github.api(f'repos/{repo}/git/ref/heads/{branch}')
@@ -710,7 +767,7 @@ def observed_publication(server, repo, branch, head, author):
             or pr['state']!='open' or pr['merged_at'] is not None
             or pr['head']['ref']!=branch or pr['head']['sha']!=head
             or (pr['head']['repo'] or {}).get('full_name')!=repo
-            or pr['base']['ref']!='main' or (pr['base']['repo'] or {}).get('full_name')!=repo
+            or pr['base']['ref']!=target_branch or (pr['base']['repo'] or {}).get('full_name')!=repo
             or pr['user']['type']!='Bot' or pr['user']['login']!=author
             or type(pr['number']) is not int or pr['number']<=0):
         raise admission.Rejected('publication_not_observed')
@@ -759,7 +816,8 @@ def recover_removed(server,number,event_id):
 
 class PolicyGitHub(queue.GitHub):
     def __init__(self,server,url,token):
-        super().__init__(url,token=token,observer_token='')
+        target_branch=queue.manifest_target_branch(server.config.get('manifest') or {})
+        super().__init__(url,token=token,observer_token='',target_branch=target_branch)
         self.server=server
 
     def observation(self):
@@ -909,13 +967,19 @@ def main():
         if not isinstance(config, dict):
             raise ValueError('config root must be an object')
         manifest=config['manifest']
-        if (set(manifest)!={'repo','main_ruleset','freeze_ruleset'}
-                or not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+',manifest['repo'])
+        required_manifest={'repo','main_ruleset','freeze_ruleset'}
+        optional_manifest={'target_branch','api_base_url'}
+        if (not isinstance(manifest,dict)
+                or not required_manifest <= set(manifest)
+                or not set(manifest) <= (required_manifest | optional_manifest)
                 or any(type(manifest[k]) is not int or manifest[k]<=0 for k in ('main_ruleset','freeze_ruleset'))
                 or type(config['broker_app_id']) is not int or config['broker_app_id']<=0
                 or type(config['publication_ruleset']) is not int or config['publication_ruleset']<=0
                 or not re.fullmatch(r'[A-Za-z0-9-]+\[bot\]',config['broker_author'])):
             raise ValueError('broker requires pinned repository, identity and policy IDs')
+        forge_adapter.validate_repo_slug(manifest['repo'])
+        forge_adapter.validate_target_branch(manifest.get('target_branch','main'))
+        manifest_api_url=forge_adapter.validate_github_api_url(manifest.get('api_base_url','https://api.github.com'))
         for owner,worker in config['worker_installations'].items():
             if (not re.fullmatch(r'[A-Za-z0-9-]+\[bot\]',owner)
                     or set(worker)!={'app_id','installation_id'}
@@ -999,7 +1063,9 @@ def main():
         server.last_cycle=None;server.last_error=None
         server.policy_lock=threading.Lock();server.policy=None;server.policy_received=0
         server.stopping=threading.Event()
-        api_url=args.test_api_url or 'https://api.github.com'
+        api_url=args.test_api_url or manifest_api_url
+        if not args.test_api_url and forge_adapter.is_loopback_api_url(api_url):
+            raise ValueError('production broker requires an HTTPS GitHub or GHES API URL')
         if replica:
             if args.test_api_url:
                 if not queue.GitHub(api_url,token='test',observer_token='').local:

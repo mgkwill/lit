@@ -5,6 +5,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.client import HTTPException
+import importlib.util
 import io
 import json
 import os
@@ -28,7 +29,96 @@ from pi_pilot_runner import Journal, PilotError
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FIXTURES = REPO_ROOT / "tests/fixtures/github-merge-queue"
+DEFAULT_FIXTURES_DIR = REPO_ROOT / "tests/fixtures/github-merge-queue"
+
+
+class WorkloadAdapter:
+    """Pluggable workload/verification adapter decoupled from test fixtures."""
+
+    def source_files(self):
+        return []
+
+    def worker_bundle_files(self):
+        raise PilotError("no workload adapter configured for worker staging")
+
+    def verify_contract(self, lit_binary, scope, selected):
+        raise PilotError("no workload adapter configured for contract verification")
+
+    def verify_source(self, source_path, selected):
+        raise PilotError("no workload adapter configured for source verification")
+
+    def source_function_map(self, data):
+        raise PilotError("no workload adapter configured for source inspection")
+
+    def project_rust(self, original, target, selected):
+        raise PilotError("no workload adapter configured for rust projection")
+
+
+class NullWorkloadAdapter(WorkloadAdapter):
+    """Explicit no-fixture adapter used when running without bundled test scripts."""
+
+
+class FixtureWorkloadAdapter(WorkloadAdapter):
+    """Adapter backed by the github-merge-queue fixture scripts, loaded without sys.path mutation."""
+
+    _SCRIPT_NAMES = ("pi-workspace-worker.py", "pi_lit_contracts.py", "pi_source_cases.py", "pi_rust_workload.py")
+
+    def __init__(self, fixtures_dir=None):
+        path = Path(fixtures_dir) if fixtures_dir is not None else DEFAULT_FIXTURES_DIR
+        self.fixtures_dir = path.resolve(strict=True)
+        if not self.fixtures_dir.is_dir():
+            raise PilotError(f"workload fixtures directory not found: {self.fixtures_dir}")
+        self._modules = {}
+
+    def _load_module(self, stem):
+        if stem not in self._modules:
+            script = self.fixtures_dir / f"{stem}.py"
+            if not script.is_file():
+                raise PilotError(f"missing workload adapter module: {script.name}")
+            spec = importlib.util.spec_from_file_location(f"lit_pilot_workload_{stem}", script)
+            if spec is None or spec.loader is None:
+                raise PilotError(f"cannot load workload adapter module: {script.name}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self._modules[stem] = module
+        return self._modules[stem]
+
+    def source_files(self):
+        return [self.fixtures_dir / name for name in self._SCRIPT_NAMES]
+
+    def worker_bundle_files(self):
+        files = {"pi-worker.py": self.fixtures_dir / "pi-workspace-worker.py"}
+        files.update({name: self.fixtures_dir / name for name in self._SCRIPT_NAMES[1:]})
+        return files
+
+    def verify_contract(self, lit_binary, scope, selected):
+        return self._load_module("pi_lit_contracts").verify(lit_binary, scope, selected)
+
+    def verify_source(self, source_path, selected):
+        return self._load_module("pi_source_cases").verify(source_path, selected)
+
+    def source_function_map(self, data):
+        return self._load_module("pi_source_cases").function_map(data)
+
+    def project_rust(self, original, target, selected):
+        return self._load_module("pi_rust_workload").projected(original, target, selected)
+
+
+def resolve_workload_adapter(config, explicit=None):
+    if explicit is not None:
+        return explicit
+    spec = config.get("workload_adapter")
+    if spec is None:
+        return FixtureWorkloadAdapter(DEFAULT_FIXTURES_DIR)
+    require(isinstance(spec, dict), "workload_adapter must be an object")
+    kind = spec.get("type")
+    if kind == "none":
+        require(set(spec) == {"type"}, "none workload_adapter takes no extra options")
+        return NullWorkloadAdapter()
+    if kind == "fixtures":
+        require(set(spec) <= {"type", "path"}, "fixtures workload_adapter accepts only type and path")
+        return FixtureWorkloadAdapter(spec.get("path"))
+    raise PilotError(f"unsupported workload_adapter type: {kind!r}")
 CLIENT = r"""
 import json, subprocess, sys
 result = subprocess.run(sys.argv[1:], input=sys.stdin.buffer.read(), capture_output=True)
@@ -118,10 +208,11 @@ def payload_archive(paths):
 
 
 class Lab:
-    def __init__(self, state, plan, config):
+    def __init__(self, state, plan, config, *, workload_adapter=None):
         self.state = state
         self.plan = plan
         self.config = config
+        self.workload_adapter = resolve_workload_adapter(config, explicit=workload_adapter)
         self.run = plan["run"]
         self.endpoint = plan["endpoint"].rstrip("/")
         self.folder = config["worker_root"]
@@ -373,8 +464,7 @@ class Lab:
 
     def stage_workers(self):
         self.require_live_controller()
-        files = {"pi-worker.py": FIXTURES / "pi-workspace-worker.py"}
-        files.update({name: FIXTURES / name for name in ("pi_lit_contracts.py", "pi_source_cases.py", "pi_rust_workload.py")})
+        files = self.workload_adapter.worker_bundle_files()
         archive = payload_archive(files)
         for host in self.hosts:
             self.ssh(host, ["tar", "-xf", "-", "-C", self.folder], archive, worker=True)
@@ -475,11 +565,7 @@ class Lab:
                          "proposal_head": head, "paths": paths, "merge_tree_sha256": digest(result.stdout)})
 
     def verify_tree(self, git, main, overlaps):
-        sys.path.insert(0, str(FIXTURES))
-        from pi_lit_contracts import verify as verify_contract
-        from pi_source_cases import function_map, verify as verify_source
-        from pi_rust_workload import projected
-
+        adapter = self.workload_adapter
         operations, cases = {}, defaultdict(list)
         for op in self.plan["agents"]:
             unit = op["work_unit"]
@@ -506,7 +592,7 @@ class Lab:
                     require(len(present) == len(absent) == 1, "Rust repair pin did not contain exactly its peer's test")
                     selected = present + absent
                     prior_preserved[unit] = True
-                rust[path] = projected(original, target, selected)
+                rust[path] = adapter.project_rust(original, target, selected)
                 proof.append({"unit": unit, "cases": selected, "assertions": len(selected), "path": path})
                 continue
             scope = self.state / "final-tree" / unit
@@ -519,16 +605,16 @@ class Lab:
                 files[path] = digest(checkout.read_bytes())
             if op.get("workload") == "source":
                 source = scope / "policy.py"
-                count = verify_source(source, selected)
+                count = adapter.verify_source(source, selected)
                 if unit in overlaps:
-                    previous = function_map(command(git + ["show", f"{overlaps[unit]['fresh_base']}:{paths[0]}"]))
-                    current = function_map(source.read_bytes())
+                    previous = adapter.source_function_map(command(git + ["show", f"{overlaps[unit]['fresh_base']}:{paths[0]}"]))
+                    current = adapter.source_function_map(source.read_bytes())
                     require(len(previous) == 1 and set(previous) < set(current)
                             and all(ast.dump(func) == ast.dump(current[name]) for name, func in previous.items()),
                             "conflict repair did not preserve the peer's source function")
                     prior_preserved[unit] = True
             else:
-                count = verify_contract(Path(self.config["lit_binary"]), scope, selected)
+                count = adapter.verify_contract(Path(self.config["lit_binary"]), scope, selected)
                 if unit in overlaps:
                     path = next(path for path in paths if path.endswith("cases.json"))
                     previous = json.loads(command(git + ["show", f"{overlaps[unit]['fresh_base']}:{path}"]))["cases"]
@@ -636,19 +722,19 @@ class Lab:
                          "native_queue_empty": True, "receipt_records_unchanged": True, "main_matches_the_audit": True})
 
 
-def open_lab(state, plan, journal, controller=None):
+def open_lab(state, plan, journal, controller=None, *, workload_adapter=None):
     require(__debug__, "run without Python optimization to keep all verification checks enabled")
     config = (state / "lab.json").read_bytes()
+    data = json.loads(config)
+    adapter = resolve_workload_adapter(data, explicit=workload_adapter)
     tools = Path(__file__).parent
     files = [tools / name for name in ("pi_pilot_lab.py", "pi_pilot_forge.py", "pi_pilot.py", "pi_pilot_runner.py",
                                       "pi_pilot_control.py",
                                       "github_queue_coordinator.py", "task_broker_client.py", "task_broker_workspace.py",
                                       "task_ownership.py")]
-    files += [FIXTURES / name for name in ("pi-workspace-worker.py", "pi_lit_contracts.py", "pi_source_cases.py",
-                                          "pi_rust_workload.py")]
+    files += list(adapter.source_files())
     journal.record("input", "lab-config-sha256", digest(config))
     journal.record("input", "lab-source-sha256", {path.name: digest(path.read_bytes()) for path in files})
-    data = json.loads(config)
     profiles = data.get("controllers")
     if profiles is not None:
         require(controller in profiles, "select a configured controller profile")
@@ -658,6 +744,6 @@ def open_lab(state, plan, journal, controller=None):
         data |= profile
     elif controller is not None:
         raise PilotError("--controller requires named profiles")
-    lab = Lab(state, plan, data)
+    lab = Lab(state, plan, data, workload_adapter=adapter)
     lab.controller = controller
     return lab

@@ -37,8 +37,7 @@ fn agents_dir(repo_root: &Path) -> PathBuf {
     swarm_dir(repo_root).join("agents")
 }
 
-/// Register an agent in the swarm — creates namespaced branch prefix
-pub fn execute_register(agent_id: String) -> Result<SwarmResponse, crate::errors::LitError> {
+fn validate_agent_id(agent_id: &str) -> Result<(), LitError> {
     if agent_id.is_empty()
         || !agent_id
             .bytes()
@@ -46,6 +45,105 @@ pub fn execute_register(agent_id: String) -> Result<SwarmResponse, crate::errors
     {
         return Err("Agent IDs must contain only letters, digits, hyphens, and underscores".into());
     }
+    Ok(())
+}
+
+fn read_enforce_flag(path: &Path) -> bool {
+    let content = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    let parsed: toml::Value = match toml::from_str(&content) {
+        Ok(val) => val,
+        Err(_) => return false,
+    };
+    parsed
+        .get("swarm")
+        .and_then(|section| section.get("enforce_leases"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Returns true when `swarm.enforce_leases = true` is configured in either
+/// `~/.litconfig.toml` or `<repo_root>/.lit/config.toml`. Off by default.
+pub fn enforce_leases_enabled(repo_root: &Path) -> bool {
+    let global = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(dirs::home_dir)
+        .is_some_and(|home| read_enforce_flag(&home.join(".litconfig.toml")));
+    global || read_enforce_flag(&repo_root.join(".lit").join("config.toml"))
+}
+
+/// Enforce active file leases when `swarm.enforce_leases = true`.
+/// Always returns `Ok(())` when enforcement is disabled (default).
+#[allow(dead_code)]
+pub fn check_lease_enforcement(
+    repo_root: &Path,
+    paths: &[String],
+    agent_id: Option<&str>,
+) -> Result<(), LitError> {
+    if !enforce_leases_enabled(repo_root) {
+        return Ok(());
+    }
+    let state = lease_state_path(repo_root)?;
+    let leases = load_leases(repo_root, &state)?;
+    let now = chrono::Utc::now().timestamp();
+    for raw in paths {
+        let key = lease_key(raw)?;
+        if let Some(lease) = leases.get(&key) {
+            if lease.expires_at > now && Some(lease.agent_id.as_str()) != agent_id {
+                return Err(format!(
+                    "Lease enforcement blocked '{key}': leased by agent '{}' until timestamp {}",
+                    lease.agent_id, lease.expires_at
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_agent_branches(repo_root: &Path, agent_id: &str) -> usize {
+    let base = repo_root
+        .join(".lit")
+        .join("refs")
+        .join("agents")
+        .join(agent_id);
+    if !base.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
+    let mut stack = vec![base];
+    let mut count = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(iter) => iter,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let meta = match entry.path().symlink_metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.is_file() {
+                count += 1;
+            } else if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    count
+}
+
+fn prune_expired_leases(leases: &mut BTreeMap<String, FileLease>, now: i64) -> usize {
+    let before = leases.len();
+    leases.retain(|_, lease| lease.expires_at > now);
+    before - leases.len()
+}
+
+/// Register an agent in the swarm — creates namespaced branch prefix
+pub fn execute_register(agent_id: String) -> Result<SwarmResponse, crate::errors::LitError> {
+    validate_agent_id(&agent_id)?;
     let repo_root = find_repo_root()?;
     let metadata = repo_root.join(".lit");
     if !metadata
@@ -109,7 +207,73 @@ pub fn execute_register(agent_id: String) -> Result<SwarmResponse, crate::errors
     })
 }
 
-/// List registered agents
+/// Unregister an agent from the swarm if it holds no active leases.
+pub fn execute_unregister(agent_id: String) -> Result<SwarmResponse, LitError> {
+    validate_agent_id(&agent_id)?;
+    let repo_root = find_repo_root()?;
+    let metadata = repo_root.join(".lit");
+    if !metadata
+        .symlink_metadata()
+        .is_ok_and(|entry| entry.is_dir())
+    {
+        return Err("Expected a local .lit metadata directory".into());
+    }
+    let _guard = super::transaction::lock_writes(&repo_root)?;
+    let path = super::worktree::safe_path(&metadata, &format!("swarm/agents/{agent_id}.json"))?;
+    match path.symlink_metadata() {
+        Ok(entry) if entry.is_file() => {}
+        Ok(_) => return Err("Agent registration path is blocked".into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(format!("Agent '{agent_id}' is not registered").into());
+        }
+        Err(error) => return Err(LitError::io(error.to_string())),
+    }
+
+    let state = lease_state_path(&repo_root)?;
+    let mut leases = load_leases(&repo_root, &state)?;
+    let now = chrono::Utc::now().timestamp();
+    let pruned = prune_expired_leases(&mut leases, now);
+    if pruned > 0 {
+        save_leases(&state, &leases)?;
+    }
+    let active_count = leases.values().filter(|l| l.agent_id == agent_id).count();
+    if active_count > 0 {
+        return Err(format!(
+            "Cannot unregister agent '{agent_id}': holds {active_count} active lease(s)"
+        )
+        .into());
+    }
+
+    fs::remove_file(&path).map_err(|e| format!("Failed to remove agent record: {e}"))?;
+    let refs_removed = {
+        let agent_refs = super::worktree::safe_path(&metadata, &format!("refs/agents/{agent_id}"))?;
+        if agent_refs.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let empty = fs::read_dir(&agent_refs)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_none();
+            if empty {
+                fs::remove_dir(&agent_refs).is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    Ok(SwarmResponse {
+        action: "unregister".to_string(),
+        agent_id: Some(agent_id.clone()),
+        message: format!("Agent '{agent_id}' unregistered"),
+        details: Some(serde_json::json!({
+            "expired_leases_pruned": pruned,
+            "refs_namespace_removed": refs_removed,
+        })),
+    })
+}
+
+/// List registered agents with live branch and active lease counts.
 pub fn execute_list() -> Result<SwarmResponse, crate::errors::LitError> {
     let repo_root = find_repo_root()?;
     let agents = agents_dir(&repo_root);
@@ -119,8 +283,21 @@ pub fn execute_list() -> Result<SwarmResponse, crate::errors::LitError> {
             action: "list".to_string(),
             agent_id: None,
             message: "No agents registered".to_string(),
-            details: Some(serde_json::json!({ "agents": [] })),
+            details: Some(serde_json::json!({
+                "agents": [],
+                "enforce_leases": enforce_leases_enabled(&repo_root),
+            })),
         });
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let state = lease_state_path(&repo_root)?;
+    let leases = load_leases(&repo_root, &state).unwrap_or_default();
+    let mut lease_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for lease in leases.values() {
+        if lease.expires_at > now {
+            *lease_counts.entry(lease.agent_id.clone()).or_insert(0) += 1;
+        }
     }
 
     let mut agent_list = Vec::new();
@@ -134,11 +311,13 @@ pub fn execute_list() -> Result<SwarmResponse, crate::errors::LitError> {
         {
             let data = fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
             if let Ok(record) = serde_json::from_str::<AgentRecord>(&data) {
+                let live_branches = count_agent_branches(&repo_root, &record.agent_id);
+                let live_leases = lease_counts.get(&record.agent_id).copied().unwrap_or(0);
                 agent_list.push(serde_json::json!({
                     "agent_id": record.agent_id,
                     "registered_at": record.registered_at,
-                    "branches": record.branches.len(),
-                    "leases": record.leases.len(),
+                    "branches": live_branches,
+                    "leases": live_leases,
                 }));
             }
         }
@@ -148,7 +327,10 @@ pub fn execute_list() -> Result<SwarmResponse, crate::errors::LitError> {
         action: "list".to_string(),
         agent_id: None,
         message: format!("{} agent(s) registered", agent_list.len()),
-        details: Some(serde_json::json!({ "agents": agent_list })),
+        details: Some(serde_json::json!({
+            "agents": agent_list,
+            "enforce_leases": enforce_leases_enabled(&repo_root),
+        })),
     })
 }
 
@@ -158,10 +340,21 @@ pub fn execute_lease_acquire(
     file_path: String,
     duration_secs: u64,
 ) -> Result<SwarmResponse, crate::errors::LitError> {
+    validate_agent_id(&agent_id)?;
     let file_path = lease_key(&file_path)?;
     let repo_root = find_repo_root()?;
     let state = lease_state_path(&repo_root)?;
     let _guard = super::transaction::lock_writes(&repo_root)?;
+    let enforced = enforce_leases_enabled(&repo_root);
+    if enforced {
+        let agent_record = super::worktree::safe_path(
+            &repo_root.join(".lit"),
+            &format!("swarm/agents/{agent_id}.json"),
+        )?;
+        if !agent_record.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err(format!("Lease enforcement requires registered agent '{agent_id}'").into());
+        }
+    }
     let now = chrono::Utc::now().timestamp();
     let expires_at = i64::try_from(duration_secs)
         .ok()
@@ -170,8 +363,12 @@ pub fn execute_lease_acquire(
         .ok_or("Lease duration must be positive and fit in the expiry timestamp")?;
 
     let mut leases = load_leases(&repo_root, &state)?;
+    let pruned = prune_expired_leases(&mut leases, now);
     if let Some(existing) = leases.get(&file_path) {
-        if existing.expires_at > now && existing.agent_id != agent_id {
+        if existing.agent_id != agent_id {
+            if pruned > 0 {
+                save_leases(&state, &leases)?;
+            }
             return Err(format!(
                 "File '{}' is leased by agent '{}' until timestamp {}",
                 file_path, existing.agent_id, existing.expires_at
@@ -199,6 +396,8 @@ pub fn execute_lease_acquire(
         details: Some(serde_json::json!({
             "path": file_path,
             "expires_at": expires_at,
+            "expired_leases_pruned": pruned,
+            "enforced": enforced,
         })),
     })
 }
@@ -236,12 +435,18 @@ pub fn execute_lease_release(
     })
 }
 
-/// List active and expired advisory leases.
+/// List active leases, pruning any expired entries.
 pub fn execute_lease_list() -> Result<SwarmResponse, LitError> {
     let repo_root = find_repo_root()?;
     let state = lease_state_path(&repo_root)?;
+    let _guard = super::transaction::lock_writes(&repo_root)?;
     let now = chrono::Utc::now().timestamp();
-    let leases: Vec<_> = load_leases(&repo_root, &state)?
+    let mut loaded = load_leases(&repo_root, &state)?;
+    let pruned = prune_expired_leases(&mut loaded, now);
+    if pruned > 0 {
+        save_leases(&state, &loaded)?;
+    }
+    let leases: Vec<_> = loaded
         .into_values()
         .map(|lease| {
             serde_json::json!({
@@ -249,7 +454,7 @@ pub fn execute_lease_list() -> Result<SwarmResponse, LitError> {
                 "path": lease.path,
                 "acquired_at": lease.acquired_at,
                 "expires_at": lease.expires_at,
-                "expired": lease.expires_at <= now,
+                "expired": false,
             })
         })
         .collect();
@@ -257,7 +462,11 @@ pub fn execute_lease_list() -> Result<SwarmResponse, LitError> {
         action: "lease-list".to_string(),
         agent_id: None,
         message: format!("{} lease(s)", leases.len()),
-        details: Some(serde_json::json!({ "leases": leases })),
+        details: Some(serde_json::json!({
+            "leases": leases,
+            "expired_leases_pruned": pruned,
+            "enforce_leases": enforce_leases_enabled(&repo_root),
+        })),
     })
 }
 
@@ -355,4 +564,111 @@ fn save_leases(state: &Path, leases: &BTreeMap<String, FileLease>) -> Result<(),
         .map_err(|e| e.to_string())?;
     let data = serde_json::to_vec(leases).map_err(|e| e.to_string())?;
     super::worktree::replace(state, &data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_repo(dir: &Path) {
+        fs::create_dir_all(dir.join(".lit/refs/agents")).unwrap();
+        fs::create_dir_all(dir.join(".lit/swarm/agents")).unwrap();
+        fs::create_dir_all(dir.join(".lit/swarm/leases")).unwrap();
+    }
+
+    #[test]
+    fn enforce_leases_defaults_false_and_reads_repo_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        assert!(!read_enforce_flag(&tmp.path().join(".lit/config.toml")));
+        fs::write(
+            tmp.path().join(".lit/config.toml"),
+            "[swarm]\nenforce_leases = true\n",
+        )
+        .unwrap();
+        assert!(read_enforce_flag(&tmp.path().join(".lit/config.toml")));
+        fs::write(
+            tmp.path().join(".lit/config.toml"),
+            "[swarm]\nenforce_leases = false\n",
+        )
+        .unwrap();
+        assert!(!read_enforce_flag(&tmp.path().join(".lit/config.toml")));
+    }
+
+    #[test]
+    fn prune_expired_leases_removes_only_expired() {
+        let mut leases = BTreeMap::new();
+        leases.insert(
+            "old.rs".into(),
+            FileLease {
+                agent_id: "a".into(),
+                path: "old.rs".into(),
+                acquired_at: 1,
+                expires_at: 10,
+            },
+        );
+        leases.insert(
+            "new.rs".into(),
+            FileLease {
+                agent_id: "b".into(),
+                path: "new.rs".into(),
+                acquired_at: 1,
+                expires_at: 100,
+            },
+        );
+        assert_eq!(prune_expired_leases(&mut leases, 50), 1);
+        assert!(!leases.contains_key("old.rs"));
+        assert!(leases.contains_key("new.rs"));
+    }
+
+    #[test]
+    fn count_agent_branches_counts_nested_regular_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let refs = tmp.path().join(".lit/refs/agents/worker-1/feat");
+        fs::create_dir_all(&refs).unwrap();
+        fs::write(refs.join("one"), "abc\n").unwrap();
+        fs::write(tmp.path().join(".lit/refs/agents/worker-1/main"), "def\n").unwrap();
+        assert_eq!(count_agent_branches(tmp.path(), "worker-1"), 2);
+        assert_eq!(count_agent_branches(tmp.path(), "missing"), 0);
+    }
+
+    #[test]
+    fn check_lease_enforcement_blocks_conflicts_when_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let state = lease_state_path(tmp.path()).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut leases = BTreeMap::new();
+        leases.insert(
+            "src/lib.rs".into(),
+            FileLease {
+                agent_id: "owner-a".into(),
+                path: "src/lib.rs".into(),
+                acquired_at: now,
+                expires_at: now + 300,
+            },
+        );
+        save_leases(&state, &leases).unwrap();
+
+        // Off by default: other agent allowed
+        assert!(
+            check_lease_enforcement(tmp.path(), &["src/lib.rs".to_string()], Some("owner-b"))
+                .is_ok()
+        );
+
+        // Turn on enforcement
+        fs::write(
+            tmp.path().join(".lit/config.toml"),
+            "[swarm]\nenforce_leases = true\n",
+        )
+        .unwrap();
+        assert!(
+            check_lease_enforcement(tmp.path(), &["src/lib.rs".to_string()], Some("owner-a"))
+                .is_ok()
+        );
+        assert!(
+            check_lease_enforcement(tmp.path(), &["src/lib.rs".to_string()], Some("owner-b"))
+                .is_err()
+        );
+    }
 }

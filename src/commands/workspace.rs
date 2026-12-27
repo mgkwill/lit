@@ -1,4 +1,5 @@
 use super::worktree::WORKSPACE_BASE_REF;
+use crate::context::RepoContext;
 use crate::core::{
     find_repo_root, read_head, read_ref, update_head, write_ref, Object, ObjectHash,
 };
@@ -10,9 +11,10 @@ use crate::storage::{Index, ObjectStore};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs::{self, File, Permissions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use walkdir::WalkDir;
 
 #[derive(Serialize)]
@@ -218,4 +220,496 @@ pub fn info() -> Result<WorkspaceResponse, LitError> {
         head: read_head(&root)?,
         branch: crate::core::get_current_branch(&root).ok(),
     })
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceSummary {
+    pub path: String,
+    pub base: String,
+    pub head: String,
+    pub branch: Option<String>,
+    pub clean: bool,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceListResponse {
+    pub root: String,
+    pub workspaces: Vec<WorkspaceSummary>,
+}
+
+impl CommandResponse for WorkspaceListResponse {
+    fn command_name(&self) -> &'static str {
+        "workspace"
+    }
+
+    fn human_readable(&self) -> String {
+        if self.workspaces.is_empty() {
+            return format!("No workspaces found under {}\n", self.root);
+        }
+        let mut out = format!(
+            "{} workspace(s) under {}\n",
+            self.workspaces.len(),
+            self.root
+        );
+        for ws in &self.workspaces {
+            let state = if ws.clean { "clean" } else { "dirty" };
+            let branch = ws.branch.as_deref().unwrap_or("(detached)");
+            out.push_str(&format!("  {} [{}] {}\n", ws.path, branch, state));
+        }
+        out
+    }
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceDestroyResponse {
+    pub path: String,
+    pub destroyed: bool,
+    pub forced: bool,
+}
+
+impl CommandResponse for WorkspaceDestroyResponse {
+    fn command_name(&self) -> &'static str {
+        "workspace"
+    }
+
+    fn human_readable(&self) -> String {
+        format!("Destroyed workspace {}\n", self.path)
+    }
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceProposeResponse {
+    pub broker_url: String,
+    pub workspace: String,
+    pub task: String,
+    pub generation: u64,
+    pub claim: String,
+    pub base: String,
+    pub request: String,
+    pub response: serde_json::Value,
+}
+
+impl CommandResponse for WorkspaceProposeResponse {
+    fn command_name(&self) -> &'static str {
+        "workspace"
+    }
+
+    fn human_readable(&self) -> String {
+        format!(
+            "Submitted workspace proposal for task '{}' (claim {}) to {}\n",
+            self.task, self.claim, self.broker_url
+        )
+    }
+}
+
+pub struct ProposeOptions {
+    pub broker_url: String,
+    pub standby_url: Option<String>,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub ca: PathBuf,
+    pub workspace: Option<PathBuf>,
+    pub task: String,
+    pub generation: u64,
+    pub claim: String,
+    pub base: String,
+    pub request: String,
+    pub capability_file: Option<PathBuf>,
+    pub capability_env: Option<String>,
+    pub capability_stdin: bool,
+    pub no_wait: bool,
+}
+
+fn inspect_workspace_dir(path: &Path) -> Result<Option<WorkspaceSummary>, LitError> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(_) => return Ok(None),
+    };
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let base = match read_ref(path, WORKSPACE_BASE_REF) {
+        Ok(value) if ObjectHash::is_full_hex(&value) => value,
+        _ => return Ok(None),
+    };
+    let head = read_head(path).unwrap_or_default();
+    let branch = crate::core::get_current_branch(path).ok();
+    let clean = RepoContext::at(path)
+        .ok()
+        .and_then(|ctx| super::status::execute_in(&ctx).ok())
+        .is_some_and(|st| st.clean);
+    Ok(Some(WorkspaceSummary {
+        path: path.display().to_string(),
+        base,
+        head,
+        branch,
+        clean,
+    }))
+}
+
+pub fn list(root: Option<&Path>) -> Result<WorkspaceListResponse, LitError> {
+    let scan_root = match root {
+        Some(path) => path.canonicalize()?,
+        None => match find_repo_root() {
+            Ok(repo) => {
+                let canon = repo.canonicalize()?;
+                canon.parent().map(Path::to_path_buf).unwrap_or(canon)
+            }
+            Err(_) => std::env::current_dir()?.canonicalize()?,
+        },
+    };
+    if !scan_root.is_dir() {
+        return Err(LitError::repository(
+            "Workspace scan root must be a directory",
+        ));
+    }
+    let mut entries: Vec<WorkspaceSummary> = Vec::new();
+    for entry in fs::read_dir(&scan_root)? {
+        let entry = entry?;
+        if let Some(summary) = inspect_workspace_dir(&entry.path())? {
+            entries.push(summary);
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(WorkspaceListResponse {
+        root: scan_root.display().to_string(),
+        workspaces: entries,
+    })
+}
+
+pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, LitError> {
+    let meta = path
+        .symlink_metadata()
+        .map_err(|e| LitError::repository(format!("Cannot inspect workspace path: {e}")))?;
+    if !meta.is_dir() {
+        return Err(LitError::repository(
+            "Workspace destroy target must be a real directory (not a symlink or file)",
+        ));
+    }
+    let target = path.canonicalize()?;
+    if target.parent().is_none() {
+        return Err(LitError::repository("Refusing to destroy filesystem root"));
+    }
+    if let Some(home) = dirs::home_dir().and_then(|h| h.canonicalize().ok()) {
+        if target == home {
+            return Err(LitError::repository("Refusing to destroy home directory"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir().and_then(|d| d.canonicalize()) {
+        if cwd.starts_with(&target) {
+            return Err(LitError::repository(
+                "Refusing to destroy a workspace containing the current working directory",
+            ));
+        }
+    }
+    let base = read_ref(&target, WORKSPACE_BASE_REF).map_err(|_| {
+        LitError::repository("Refusing to destroy directory without a pinned workspace base ref")
+    })?;
+    if !ObjectHash::is_full_hex(&base) {
+        return Err(LitError::repository("Workspace base ref is invalid"));
+    }
+    let head = read_head(&target)?;
+    if !force {
+        let ctx = RepoContext::at(&target)?;
+        let status = super::status::execute_in(&ctx)?;
+        if !status.clean {
+            return Err(LitError::repository(
+                "Workspace has uncommitted or untracked changes; re-run with --force to destroy",
+            ));
+        }
+        if head != base {
+            return Err(LitError::repository(
+                "Workspace has commits above its pinned base; re-run with --force to destroy",
+            ));
+        }
+    }
+    fs::remove_dir_all(&target)?;
+    Ok(WorkspaceDestroyResponse {
+        path: target.display().to_string(),
+        destroyed: true,
+        forced: force,
+    })
+}
+
+fn validate_https_origin(url: &str, label: &str) -> Result<(), LitError> {
+    if url.is_empty() || url.chars().any(char::is_whitespace) {
+        return Err(LitError::repository(format!(
+            "{label} must be a valid HTTPS origin"
+        )));
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| LitError::repository(format!("{label} must use https://")))?;
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        return Err(LitError::repository(format!(
+            "{label} must be an HTTPS origin without userinfo, path, query, or fragment"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_private_file(path: &Path, label: &str) -> Result<PathBuf, LitError> {
+    let meta = path
+        .symlink_metadata()
+        .map_err(|e| LitError::repository(format!("Cannot inspect {label}: {e}")))?;
+    if !meta.is_file() {
+        return Err(LitError::repository(format!(
+            "{label} must be a regular non-symlink file"
+        )));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(LitError::repository(format!(
+            "{label} must not be group- or world-accessible (expected mode 0600 or 0400)"
+        )));
+    }
+    Ok(path.canonicalize()?)
+}
+
+fn validate_existing_file(path: &Path, label: &str) -> Result<PathBuf, LitError> {
+    let meta = path
+        .symlink_metadata()
+        .map_err(|e| LitError::repository(format!("Cannot inspect {label}: {e}")))?;
+    if !meta.is_file() {
+        return Err(LitError::repository(format!(
+            "{label} must be a regular non-symlink file"
+        )));
+    }
+    Ok(path.canonicalize()?)
+}
+
+fn read_capability(opts: &ProposeOptions) -> Result<String, LitError> {
+    let sources = usize::from(opts.capability_file.is_some())
+        + usize::from(opts.capability_env.is_some())
+        + usize::from(opts.capability_stdin);
+    if sources > 1 {
+        return Err(LitError::repository(
+            "Specify at most one of --capability-file, --capability-env, or --capability-stdin",
+        ));
+    }
+    let raw = if let Some(ref file) = opts.capability_file {
+        let safe = validate_private_file(file, "capability file")?;
+        let mut buf = String::new();
+        File::open(safe)?.take(4097).read_to_string(&mut buf)?;
+        buf
+    } else if opts.capability_stdin {
+        let mut buf = String::new();
+        std::io::stdin().take(4097).read_to_string(&mut buf)?;
+        buf
+    } else {
+        let var = opts
+            .capability_env
+            .as_deref()
+            .unwrap_or("LIT_BROKER_CAPABILITY");
+        if var.is_empty() || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(LitError::repository(
+                "Invalid capability environment variable name",
+            ));
+        }
+        std::env::var(var).map_err(|_| {
+            LitError::repository(
+                "Missing broker capability token (provide --capability-stdin, --capability-file, or --capability-env)",
+            )
+        })?
+    };
+    let token = raw.trim_end_matches(['\r', '\n']).to_owned();
+    if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_control) {
+        return Err(LitError::repository("Invalid broker capability token"));
+    }
+    Ok(token)
+}
+
+fn locate_broker_client(workspace: &Path) -> Result<PathBuf, LitError> {
+    if let Ok(explicit) = std::env::var("LIT_BROKER_CLIENT") {
+        let path = PathBuf::from(explicit);
+        return validate_existing_file(&path, "LIT_BROKER_CLIENT helper");
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../tools/task_broker_client.py"));
+            candidates.push(dir.join("../../tools/task_broker_client.py"));
+        }
+    }
+    candidates.push(workspace.join("tools/task_broker_client.py"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("tools/task_broker_client.py"));
+    }
+    for candidate in candidates {
+        if let Ok(meta) = candidate.symlink_metadata() {
+            if meta.is_file() {
+                return Ok(candidate.canonicalize()?);
+            }
+        }
+    }
+    Err(LitError::repository(
+        "Broker client helper tools/task_broker_client.py not found (set LIT_BROKER_CLIENT)",
+    ))
+}
+
+fn is_lower_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn propose(opts: ProposeOptions) -> Result<WorkspaceProposeResponse, LitError> {
+    validate_https_origin(&opts.broker_url, "broker URL")?;
+    if let Some(ref standby) = opts.standby_url {
+        validate_https_origin(standby, "standby broker URL")?;
+        if standby == &opts.broker_url {
+            return Err(LitError::repository(
+                "Standby broker URL must differ from primary URL",
+            ));
+        }
+    }
+    if opts.task.is_empty() || opts.task.len() > 256 {
+        return Err(LitError::repository("Task name must be 1..=256 bytes"));
+    }
+    if opts.request.is_empty() || opts.request.len() > 256 {
+        return Err(LitError::repository("Request ID must be 1..=256 bytes"));
+    }
+    if opts.generation == 0 {
+        return Err(LitError::repository(
+            "Generation must be a positive integer",
+        ));
+    }
+    if !is_lower_hex(&opts.claim, 32) {
+        return Err(LitError::repository(
+            "Claim ID must be 32 lowercase hex characters",
+        ));
+    }
+    if !is_lower_hex(&opts.base, 40) {
+        return Err(LitError::repository(
+            "Base must be a full 40-hex Git commit ID",
+        ));
+    }
+
+    let cert = validate_existing_file(&opts.cert, "client certificate")?;
+    let key = validate_private_file(&opts.key, "client private key")?;
+    let ca = validate_existing_file(&opts.ca, "CA certificate")?;
+
+    let ws_path = match opts.workspace {
+        Some(ref p) => p.canonicalize()?,
+        None => find_repo_root()?.canonicalize()?,
+    };
+    let ws_base = read_ref(&ws_path, WORKSPACE_BASE_REF)
+        .map_err(|_| LitError::repository("Workspace base ref not found"))?;
+    if !ObjectHash::is_full_hex(&ws_base) {
+        return Err(LitError::repository("Invalid workspace base ref"));
+    }
+
+    let capability = read_capability(&opts)?;
+    let helper = locate_broker_client(&ws_path)?;
+    let lit_exe = std::env::current_exe()?.canonicalize()?;
+
+    let payload = serde_json::json!({
+        "task": opts.task,
+        "generation": opts.generation,
+        "claim": opts.claim,
+        "base": opts.base,
+        "capability": capability,
+        "request": opts.request,
+    });
+    let payload_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| LitError::repository(format!("Failed to encode proposal payload: {e}")))?;
+
+    let mut cmd = Command::new("python3");
+    cmd.arg("-B")
+        .arg(&helper)
+        .arg("--url")
+        .arg(&opts.broker_url)
+        .arg("--cert")
+        .arg(&cert)
+        .arg("--key")
+        .arg(&key)
+        .arg("--ca")
+        .arg(&ca)
+        .arg("--workspace")
+        .arg(&ws_path)
+        .arg("--lit")
+        .arg(&lit_exe);
+    if let Some(ref standby) = opts.standby_url {
+        cmd.arg("--standby-url").arg(standby);
+    }
+    if opts.no_wait {
+        cmd.arg("--no-wait");
+    }
+    cmd.arg("propose")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| LitError::repository(format!("Failed to invoke broker client helper: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&payload_bytes)
+            .map_err(|e| LitError::repository(format!("Failed to send proposal payload: {e}")))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| LitError::repository(format!("Broker client helper failed: {e}")))?;
+
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(1);
+        let parsed_error = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned));
+        let detail = parsed_error.unwrap_or_else(|| "broker_request_failed".to_owned());
+        return Err(LitError::repository(format!(
+            "Broker proposal failed (exit {code}): {detail}"
+        )));
+    }
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| LitError::repository("Broker client returned invalid JSON response"))?;
+
+    Ok(WorkspaceProposeResponse {
+        broker_url: opts.broker_url,
+        workspace: ws_path.display().to_string(),
+        task: opts.task,
+        generation: opts.generation,
+        claim: opts.claim,
+        base: opts.base,
+        request: opts.request,
+        response,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_https_origin_rejects_downgrade_and_userinfo() {
+        assert!(validate_https_origin("https://broker.example.test", "broker URL").is_ok());
+        assert!(validate_https_origin("https://127.0.0.1:8443", "broker URL").is_ok());
+        for bad in [
+            "http://broker.example.test",
+            "https://user:pass@broker.example.test",
+            "https://broker.example.test/path",
+            "https://broker.example.test?a=1",
+            "https://broker.example.test#frag",
+            "https://broker.example.test/",
+            "",
+        ] {
+            assert!(
+                validate_https_origin(bad, "broker URL").is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn destroy_refuses_symlink_and_unpinned_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&plain, &link).unwrap();
+        assert!(destroy(&link, true).is_err());
+        assert!(destroy(&plain, true).is_err());
+        assert!(plain.exists());
+    }
 }

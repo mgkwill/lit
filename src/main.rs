@@ -668,6 +668,72 @@ enum WorkspaceCommands {
     },
     /// Show this workspace's pinned base and current HEAD
     Info,
+    /// List pinned workspaces under a root directory
+    List {
+        /// Directory to scan for workspaces (defaults to repo parent)
+        #[arg(long)]
+        root: Option<std::path::PathBuf>,
+    },
+    /// Safely remove a pinned workspace directory
+    Destroy {
+        /// Workspace directory path to destroy
+        path: std::path::PathBuf,
+        /// Allow removing a dirty workspace or one with commits above its base
+        #[arg(long)]
+        force: bool,
+    },
+    /// Submit a pinned workspace proposal to the mTLS task broker
+    Propose(Box<WorkspaceProposeArgs>),
+}
+
+#[derive(clap::Args)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct WorkspaceProposeArgs {
+    /// Broker HTTPS origin URL
+    #[arg(long)]
+    broker_url: String,
+    /// Optional standby broker HTTPS origin URL
+    #[arg(long)]
+    standby_url: Option<String>,
+    /// Client mTLS certificate PEM path
+    #[arg(long)]
+    cert: std::path::PathBuf,
+    /// Client mTLS private key PEM path (mode 0600 or 0400)
+    #[arg(long)]
+    key: std::path::PathBuf,
+    /// Broker CA certificate PEM path
+    #[arg(long)]
+    ca: std::path::PathBuf,
+    /// Workspace directory (defaults to current repo root)
+    #[arg(long)]
+    workspace: Option<std::path::PathBuf>,
+    /// Assigned task name
+    #[arg(long)]
+    task: String,
+    /// Assignment generation number
+    #[arg(long)]
+    generation: u64,
+    /// 32-hex assignment claim ID
+    #[arg(long)]
+    claim: String,
+    /// Full 40-hex Git base commit ID
+    #[arg(long)]
+    base: String,
+    /// Idempotency request ID
+    #[arg(long)]
+    request: String,
+    /// Private file containing the broker capability token
+    #[arg(long)]
+    capability_file: Option<std::path::PathBuf>,
+    /// Environment variable containing the broker capability token
+    #[arg(long)]
+    capability_env: Option<String>,
+    /// Read the broker capability token from stdin
+    #[arg(long)]
+    capability_stdin: bool,
+    /// Do not wait for broker publication polling
+    #[arg(long)]
+    no_wait: bool,
 }
 
 #[derive(Subcommand)]
@@ -804,6 +870,11 @@ enum CliTxCommands {
 enum CliSwarmCommands {
     /// Register an agent in the swarm
     Register {
+        /// Unique agent identifier
+        agent_id: String,
+    },
+    /// Unregister an agent with no active leases
+    Unregister {
         /// Unique agent identifier
         agent_id: String,
     },
@@ -1453,6 +1524,29 @@ fn run() {
                 run!(commands::workspace::create(&destination, &base, &branch))
             }
             WorkspaceCommands::Info => run!(commands::workspace::info()),
+            WorkspaceCommands::List { root } => run!(commands::workspace::list(root.as_deref())),
+            WorkspaceCommands::Destroy { path, force } => {
+                run!(commands::workspace::destroy(&path, force))
+            }
+            WorkspaceCommands::Propose(args) => run!(commands::workspace::propose(
+                commands::workspace::ProposeOptions {
+                    broker_url: args.broker_url,
+                    standby_url: args.standby_url,
+                    cert: args.cert,
+                    key: args.key,
+                    ca: args.ca,
+                    workspace: args.workspace,
+                    task: args.task,
+                    generation: args.generation,
+                    claim: args.claim,
+                    base: args.base,
+                    request: args.request,
+                    capability_file: args.capability_file,
+                    capability_env: args.capability_env,
+                    capability_stdin: args.capability_stdin,
+                    no_wait: args.no_wait,
+                }
+            )),
         },
 
         // Phase 3
@@ -1551,6 +1645,9 @@ fn run() {
         Commands::Swarm { command } => match command {
             CliSwarmCommands::Register { agent_id } => {
                 run!(commands::swarm::execute_register(agent_id))
+            }
+            CliSwarmCommands::Unregister { agent_id } => {
+                run!(commands::swarm::execute_unregister(agent_id))
             }
             CliSwarmCommands::List => run!(commands::swarm::execute_list()),
             CliSwarmCommands::LeaseAcquire {

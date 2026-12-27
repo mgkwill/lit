@@ -22,6 +22,7 @@ from urllib.request import HTTPSHandler, Request, build_opener
 
 import broker_db
 import broker_observability as obs
+import forge_adapter
 import github_queue_coordinator as queue
 from github_app_credentials import InstallationToken
 from task_broker_checkpoint import staging_file, verify_checkpoint
@@ -47,6 +48,9 @@ class Authority:
     def __init__(self, root, manifest, github, reader, broker_reader):
         self.root = root
         self.manifest = manifest
+        forge_adapter.validate_target_branch(manifest.get('target_branch', 'main'))
+        if 'api_base_url' in manifest:
+            forge_adapter.validate_github_api_url(manifest['api_base_url'])
         self.github = github
         self.reader = reader
         self.broker_reader = broker_reader
@@ -173,9 +177,10 @@ class Authority:
         if path not in tuple(prefix+item for item in allowed) or not isinstance(payload,dict):
             raise Rejected('publication target is outside this repository')
         branch = r'agents/broker/attempt/[0-9a-f]{32}'
+        target_branch = forge_adapter.validate_target_branch(self.manifest.get('target_branch', 'main'))
         if path == prefix+'git/refs' and not re.fullmatch('refs/heads/'+branch,payload.get('ref','')):
             raise Rejected('ref is outside the broker namespace')
-        if path == prefix+'pulls' and (payload.get('base') != 'main' or not re.fullmatch(branch,payload.get('head',''))):
+        if path == prefix+'pulls' and (payload.get('base') != target_branch or not re.fullmatch(branch,payload.get('head',''))):
             raise Rejected('pull request is outside the broker namespace')
         return github.api(path,payload,writer=True)
 
@@ -500,19 +505,23 @@ def main():
             or not all(re.fullmatch(r'[0-9a-f]{64}',fingerprint) for fingerprint in config['actors'])):
         raise ValueError('replica needs distinct manager, primary and standby identities')
     repo = config['manifest']['repo']
+    target_branch = forge_adapter.validate_target_branch(config['manifest'].get('target_branch', 'main'))
+    api_base_url = forge_adapter.validate_github_api_url(config['manifest'].get('api_base_url', 'https://api.github.com'))
     quorum = config.get('quorum')
     if args.test_api_url:
         if quorum:
             raise ValueError('live quorum requires scoped GitHub credentials')
-        if not queue.GitHub(args.test_api_url,token='test',observer_token='').local:
+        if not queue.GitHub(args.test_api_url,token='test',observer_token='',target_branch=target_branch).local:
             raise ValueError('test provider requires loopback')
         def github():
-            return queue.GitHub(args.test_api_url,token=private_file(args.test_token_file).read_text().strip(),observer_token='')
+            return queue.GitHub(args.test_api_url,token=private_file(args.test_token_file).read_text().strip(),observer_token='',target_branch=target_branch)
         reader = lambda:(private_file(args.test_read_token_file).read_text().strip(),time.time()+300)
         broker_reader = reader
     else:
         if args.test_token_file or args.test_read_token_file:
             raise ValueError('test credentials require a loopback provider')
+        if forge_adapter.is_loopback_api_url(api_base_url):
+            raise ValueError('production replica requires an HTTPS GitHub or GHES API URL')
         key = private_file(config['app_key'])
         writer = InstallationToken(config['broker_app_id'],config['installation_id'],key,repo)
         reader = InstallationToken(config['broker_app_id'],config['installation_id'],key,repo,
@@ -520,7 +529,7 @@ def main():
         broker_reader = InstallationToken(config['broker_app_id'],config['installation_id'],key,repo,
             permissions=BROKER_READ).credentials
         def github(token=None):
-            return queue.GitHub('https://api.github.com',token=token if token is not None else writer(),observer_token='')
+            return queue.GitHub(api_base_url,token=token if token is not None else writer(),observer_token='',target_branch=target_branch)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.verify_mode = ssl.CERT_REQUIRED
