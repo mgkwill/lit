@@ -262,28 +262,47 @@ fn test_serve_concurrent_multi_repo_isolation_and_cwd_free_routes() {
     t_a.join().unwrap();
     t_b.join().unwrap();
 
-    // Chunked oversized body -> 413
+    // Chunked oversized body -> 413 (read concurrently so Windows TCP RST after 413 never drops headers)
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let mut reader_stream = stream.try_clone().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader_stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&out).to_string()
+    });
     let header = format!(
         "POST /api/v1/commit HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth}\r\nX-Lit-Repo: alpha\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
     );
     let _ = stream.write_all(header.as_bytes());
     let chunk = vec![b'x'; 65536];
+    let mut write_failed = false;
     for _ in 0..18 {
         let ch = format!("{:x}\r\n", chunk.len());
         if stream.write_all(ch.as_bytes()).is_err()
             || stream.write_all(&chunk).is_err()
             || stream.write_all(b"\r\n").is_err()
         {
+            write_failed = true;
             break;
         }
     }
-    let _ = stream.write_all(b"0\r\n\r\n");
-    let mut raw = String::new();
-    let _ = stream.read_to_string(&mut raw);
+    if !write_failed {
+        let _ = stream.write_all(b"0\r\n\r\n");
+    }
+    let _ = stream.flush();
+    drop(stream);
+    let raw = reader.join().unwrap();
     assert!(
         raw.starts_with("HTTP/1.1 413"),
         "expected 413 on oversized chunked REST body, got: {}",
