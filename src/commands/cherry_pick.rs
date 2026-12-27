@@ -1,20 +1,19 @@
 use super::merge::{entries as tree_entries, get_commit_tree, read_tree};
-use super::worktree::force_install_tree;
+use super::worktree::{transition_tree, RefPublication};
 use crate::core::merge::{merge_trees, FileMergeStatus, MergeStrategy};
 use crate::core::refs::HeadState;
 use crate::core::revparse::resolve_commit;
-use crate::core::{
-    find_repo_root, read_head_state, set_head_detached, write_ref, Commit, Object, ObjectHash,
-};
+use crate::core::{find_repo_root, read_head_state, Commit, Object, ObjectHash};
 use crate::errors::LitError;
 use crate::response::CherryPickResponse;
-use crate::storage::{Index, ObjectStore};
+use crate::storage::ObjectStore;
 use std::collections::BTreeSet;
 
 pub fn execute(target: String) -> Result<CherryPickResponse, LitError> {
     let repo_root = find_repo_root()?;
     let _guard = super::transaction::lock_writes(&repo_root)?;
     super::merge::require_inactive(&repo_root)?;
+    super::rebase::require_inactive(&repo_root)?;
     let store = ObjectStore::new(&repo_root);
 
     let commit_hash = resolve_commit(&repo_root, &target)?;
@@ -40,7 +39,13 @@ pub fn execute(target: String) -> Result<CherryPickResponse, LitError> {
         }
     };
 
-    let head_tree = get_commit_tree(&store, &head_hash)?;
+    super::reflog::validate_head_reflog(&repo_root, active_branch)?;
+
+    let head_commit = match store.read(&head_hash)? {
+        Object::Commit(c) => c,
+        _ => return Err("HEAD is not a commit".into()),
+    };
+    let head_tree = read_tree(&store, &head_commit.tree)?;
     let commit_tree = read_tree(&store, &commit.tree)?;
 
     let merge_result = merge_trees(
@@ -72,10 +77,6 @@ pub fn execute(target: String) -> Result<CherryPickResponse, LitError> {
 
     let old_entries = tree_entries(&store, &head_tree)?;
     let new_entries = tree_entries(&store, &read_tree(&store, &new_tree_hash)?)?;
-    let mut old_tracked: BTreeSet<String> = old_entries.keys().cloned().collect();
-    if let Ok(index) = Index::load(&repo_root) {
-        old_tracked.extend(index.entries.into_keys());
-    }
     let changed_files = count_changed_paths(&old_entries, &new_entries);
 
     let author = std::env::var("USER")
@@ -90,12 +91,22 @@ pub fn execute(target: String) -> Result<CherryPickResponse, LitError> {
     );
     let new_hash = store.write(&Object::Commit(new_commit))?;
 
-    force_install_tree(&repo_root, &store, &old_tracked, &new_tree_hash)?;
-
-    match active_branch {
-        Some(branch) => write_ref(&repo_root, &format!("heads/{branch}"), new_hash.as_str())?,
-        None => set_head_detached(&repo_root, new_hash.as_str())?,
-    }
+    let publication = match active_branch {
+        Some(branch) => RefPublication::Branch {
+            name: branch,
+            hash: new_hash.as_str(),
+        },
+        None => RefPublication::Detached {
+            hash: new_hash.as_str(),
+        },
+    };
+    transition_tree(
+        &repo_root,
+        &store,
+        &head_commit.tree,
+        &new_tree_hash,
+        publication,
+    )?;
 
     super::reflog::record_head_move(
         &repo_root,

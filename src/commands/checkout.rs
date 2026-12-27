@@ -20,6 +20,7 @@ pub fn execute_with_paths(
     let repo_root = find_repo_root()?;
     let _guard = super::transaction::lock_writes(&repo_root)?;
     super::merge::require_inactive(&repo_root)?;
+    super::rebase::require_inactive(&repo_root)?;
     super::transaction::require_inactive(&repo_root, "checking out another revision")?;
 
     // Single-file (or path list) restore: `lit checkout [<rev>] -- <path>...`
@@ -52,6 +53,7 @@ pub fn execute_with_paths(
 
     if create_new {
         super::remote::validate_ref(&target)?;
+        super::reflog::validate_head_reflog(&repo_root, Some(&target))?;
         // Non-clobbering: reject if the branch already exists.
         write_ref_cas_locked(
             &repo_root,
@@ -60,9 +62,18 @@ pub fn execute_with_paths(
             &old_hash,
         )?;
         update_head(&repo_root, &target)?;
-        super::reflog::record_head_move(
+        // New branch starts from ZERO_HASH -> old_hash; HEAD moves old_hash -> old_hash.
+        super::reflog::append_reflog(
             &repo_root,
-            Some(&target),
+            &target,
+            super::reflog::ZERO_HASH,
+            &old_hash,
+            "checkout",
+            &format!("created branch '{target}'"),
+        )?;
+        super::reflog::append_reflog(
+            &repo_root,
+            "HEAD",
             &old_hash,
             &old_hash,
             "checkout",
@@ -94,15 +105,17 @@ pub fn execute_with_paths(
                 is_detached: false,
             });
         }
+        super::reflog::validate_reflog(&repo_root, "HEAD")?;
         switch_commit(
             &repo_root,
             &old_hash,
             &commit_hash,
             HeadTarget::Branch(&target),
         )?;
-        super::reflog::record_head_move(
+        // Record only HEAD movement — switching to branch B does not move branch B's ref.
+        super::reflog::append_reflog(
             &repo_root,
-            Some(&target),
+            "HEAD",
             &old_hash,
             &commit_hash,
             "checkout",
@@ -117,6 +130,7 @@ pub fn execute_with_paths(
 
     // Otherwise resolve as commit / tag / remote ref / HEAD~N / abbreviated hash.
     let resolved = resolve_commit(&repo_root, &target)?;
+    super::reflog::validate_reflog(&repo_root, "HEAD")?;
     switch_commit(
         &repo_root,
         &old_hash,

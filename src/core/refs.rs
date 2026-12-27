@@ -228,7 +228,7 @@ pub fn read_head_state(repo_path: &Path) -> Result<HeadState, String> {
                 let target = decode_ref_bytes(repo_path, &bytes)
                     .map_err(|e| format!("Failed to read branch '{branch}': {e}"))?;
                 let target = target.trim();
-                if target.is_empty() || !target.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if !crate::core::ObjectHash::is_full_hex(target) {
                     return Err(format!("Malformed branch target in '{branch}'"));
                 }
                 Ok(HeadState::Attached {
@@ -245,11 +245,11 @@ pub fn read_head_state(repo_path: &Path) -> Result<HeadState, String> {
         let stripped = ref_name.strip_prefix("refs/").unwrap_or(ref_name);
         validate_ref_name(stripped)?;
         let target = read_ref(repo_path, stripped)?;
-        if target.is_empty() || !target.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !crate::core::ObjectHash::is_full_hex(&target) {
             return Err(format!("Malformed ref target in '{stripped}'"));
         }
         Ok(HeadState::Detached { target })
-    } else if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    } else if !crate::core::ObjectHash::is_full_hex(trimmed) {
         Err("Malformed HEAD target".to_string())
     } else {
         Ok(HeadState::Detached {

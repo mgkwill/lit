@@ -51,17 +51,7 @@ pub(super) fn switch_commit(
     let next = super::status::head_entries(root, Some(new))?;
     let index = Index::load(root)?;
     let legacy_clone = index.entries.is_empty() && !previous.is_empty();
-    if !legacy_clone
-        && (index.entries.len() != previous.len()
-            || index.entries.iter().any(|(path, entry)| {
-                previous
-                    .get(path)
-                    .is_none_or(|old| old.mode != entry.mode || old.hash.as_str() != entry.hash)
-            }))
-    {
-        // Only reject staged changes on paths that differ between old and new?
-        // Wait: to keep checkout strictly safe, refuse switching with staged changes
-        // that conflict with the target checkout.
+    if !legacy_clone {
         let mut conflicting = Vec::new();
         let all_paths: BTreeSet<_> = previous
             .keys()
@@ -72,9 +62,11 @@ pub(super) fn switch_commit(
             let p = previous.get(path);
             let n = next.get(path);
             let idx = index.entries.get(path);
-            let old_eq_new = p
-                .zip(n)
-                .is_some_and(|(a, b)| a.hash == b.hash && a.mode == b.mode);
+            let old_eq_new = match (p, n) {
+                (Some(a), Some(b)) => a.hash == b.hash && a.mode == b.mode,
+                (None, None) => true,
+                _ => false,
+            };
             let idx_eq_old = match (idx, p) {
                 (Some(i), Some(o)) => i.hash == o.hash.as_str() && i.mode == o.mode,
                 (None, None) => true,
@@ -98,23 +90,28 @@ pub(super) fn switch_commit(
     let store = ObjectStore::new(root);
     let mut new_index = Index::new();
     for (path, entry) in &next {
+        // Preserve staged deletions on paths unchanged between old and new commits.
+        let p = previous.get(path);
+        let unchanged = p.is_some_and(|a| a.hash == entry.hash && a.mode == entry.mode);
+        if !legacy_clone && unchanged && !index.entries.contains_key(path) {
+            continue;
+        }
         new_index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
     }
-    // Preserve non-conflicting staged changes on unchanged paths.
+    // Preserve non-conflicting staged modifications and newly staged additions.
     for (path, entry) in &index.entries {
         let p = previous.get(path);
         let n = next.get(path);
-        let old_eq_new = p
-            .zip(n)
-            .is_some_and(|(a, b)| a.hash == b.hash && a.mode == b.mode);
-        let idx_eq_old = p.is_some_and(|o| entry.hash == o.hash.as_str() && entry.mode == o.mode);
+        let old_eq_new = match (p, n) {
+            (Some(a), Some(b)) => a.hash == b.hash && a.mode == b.mode,
+            (None, None) => true,
+            _ => false,
+        };
+        let idx_eq_old = match p {
+            Some(o) => entry.hash == o.hash.as_str() && entry.mode == o.mode,
+            None => false,
+        };
         if old_eq_new && !idx_eq_old {
-            new_index.add(path.clone(), entry.hash.clone(), entry.mode.clone());
-        }
-    }
-    // Preserve newly staged additions whose path does not exist in old or new.
-    for (path, entry) in &index.entries {
-        if !previous.contains_key(path) && !next.contains_key(path) {
             new_index.add(path.clone(), entry.hash.clone(), entry.mode.clone());
         }
     }
@@ -249,8 +246,242 @@ pub(super) fn remove_empty_parents(root: &Path, file_path: &Path) {
     }
 }
 
+/// Optional atomic ref/HEAD update performed at the end of `transition_tree`.
+pub(super) enum RefPublication<'a> {
+    Branch { name: &'a str, hash: &'a str },
+    Detached { hash: &'a str },
+    HeadToBranch { name: &'a str },
+    None,
+}
+
+/// Safely transition working tree and index between two tree objects, preserving
+/// gitlinks (`160000`) and non-conflicting staged/working edits on unchanged paths,
+/// rejecting dirty/untracked collisions on differing paths, and rolling back on error.
+pub(super) fn transition_tree(
+    root: &Path,
+    store: &ObjectStore,
+    old_tree: &crate::core::ObjectHash,
+    new_tree: &crate::core::ObjectHash,
+    publication: RefPublication<'_>,
+) -> Result<(), LitError> {
+    let Object::Tree(old_t) = store.read(old_tree)? else {
+        return Err("Source object is not a tree".into());
+    };
+    let Object::Tree(new_t) = store.read(new_tree)? else {
+        return Err("Target object is not a tree".into());
+    };
+    let previous: std::collections::BTreeMap<String, crate::core::TreeEntry> =
+        crate::core::trees::collect_tree_entries_with_gitlinks(&old_t, store, "")?
+            .into_iter()
+            .collect();
+    let next: std::collections::BTreeMap<String, crate::core::TreeEntry> =
+        crate::core::trees::collect_tree_entries_with_gitlinks(&new_t, store, "")?
+            .into_iter()
+            .collect();
+
+    let index = Index::load(root)?;
+    let legacy_empty = index.entries.is_empty() && !previous.is_empty();
+    let mut conflicting = Vec::new();
+    if !legacy_empty {
+        let all_paths: BTreeSet<_> = previous
+            .keys()
+            .chain(next.keys())
+            .chain(index.entries.keys())
+            .collect();
+        for path in all_paths {
+            let p = previous.get(path);
+            let n = next.get(path);
+            let idx = index.entries.get(path);
+            let old_eq_new = match (p, n) {
+                (Some(a), Some(b)) => a.hash == b.hash && a.mode == b.mode,
+                (None, None) => true,
+                _ => false,
+            };
+            let idx_eq_old = match (idx, p) {
+                (Some(i), Some(o)) => i.hash == o.hash.as_str() && i.mode == o.mode,
+                (None, None) => true,
+                _ => false,
+            };
+            if !idx_eq_old && !old_eq_new {
+                conflicting.push(path.clone());
+            }
+        }
+        if !conflicting.is_empty() {
+            return Err(format!(
+                "Refusing to overwrite staged changes in: {}",
+                conflicting.join(", ")
+            )
+            .into());
+        }
+    }
+
+    let metadata = root.join(".lit");
+    let staging = tempfile::tempdir_in(&metadata).map_err(io_error)?;
+    let mut new_index = Index::new();
+    for (path, entry) in &next {
+        let p = previous.get(path);
+        let unchanged = p.is_some_and(|a| a.hash == entry.hash && a.mode == entry.mode);
+        if !legacy_empty && unchanged && !index.entries.contains_key(path) {
+            continue;
+        }
+        new_index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
+    }
+    for (path, entry) in &index.entries {
+        let p = previous.get(path);
+        let n = next.get(path);
+        let old_eq_new = match (p, n) {
+            (Some(a), Some(b)) => a.hash == b.hash && a.mode == b.mode,
+            (None, None) => true,
+            _ => false,
+        };
+        let idx_eq_old = match p {
+            Some(o) => entry.hash == o.hash.as_str() && entry.mode == o.mode,
+            None => false,
+        };
+        if old_eq_new && !idx_eq_old {
+            new_index.add(path.clone(), entry.hash.clone(), entry.mode.clone());
+        }
+    }
+
+    let paths: BTreeSet<_> = previous.keys().chain(next.keys()).collect();
+    let mut changes = Vec::new();
+    for (number, path) in paths.into_iter().enumerate() {
+        let old_entry = previous.get(path);
+        let new_entry = next.get(path);
+        if old_entry
+            .zip(new_entry)
+            .is_some_and(|(a, b)| a.hash == b.hash && a.mode == b.mode)
+        {
+            continue;
+        }
+        let is_old_gitlink =
+            old_entry.is_some_and(|e| e.object_type == "gitlink" || e.mode == "160000");
+        let is_new_gitlink =
+            new_entry.is_some_and(|e| e.object_type == "gitlink" || e.mode == "160000");
+        if is_old_gitlink && (new_entry.is_none() || is_new_gitlink) {
+            continue;
+        }
+        if is_new_gitlink && old_entry.is_none() {
+            continue;
+        }
+        let target = safe_path(root, path)?;
+        if let Some(old_e) = old_entry.filter(|_| !is_old_gitlink) {
+            let bytes = working_bytes(&target, &old_e.mode)
+                .map_err(|_| format!("Refusing to overwrite local changes to '{path}'"))?;
+            if Object::Blob(Blob::new(bytes)).hash() != old_e.hash {
+                return Err(format!("Refusing to overwrite local changes to '{path}'").into());
+            }
+        } else if target.symlink_metadata().is_ok() {
+            return Err(format!("Refusing to overwrite untracked file '{path}'").into());
+        }
+        let incoming = if let Some(new_e) = new_entry.filter(|_| !is_new_gitlink) {
+            let Object::Blob(blob) = store.read(&new_e.hash)? else {
+                return Err(format!("Expected a blob for {path}").into());
+            };
+            let prepared = staging.path().join(format!("new-{number}"));
+            materialize(&prepared, &new_e.mode, &blob.content)?;
+            Some(prepared)
+        } else {
+            None
+        };
+        let backup = old_entry
+            .filter(|_| !is_old_gitlink)
+            .map(|_| staging.path().join(format!("old-{number}")));
+        changes.push((target, incoming, backup));
+    }
+
+    let index_path = metadata.join("index");
+    let old_index = fs::read(&index_path).ok();
+    let encoded_index = new_index.encode(root, None)?;
+
+    let ref_write: Option<(PathBuf, Vec<u8>)> = match publication {
+        RefPublication::Branch { name, hash } => {
+            super::remote::validate_ref(name)?;
+            let p = metadata.join("refs/heads").join(name);
+            let b = crate::core::refs::encode_ref_file(root, &p, &format!("{hash}\n"))?;
+            Some((p, b))
+        }
+        RefPublication::Detached { hash } => {
+            let p = metadata.join("HEAD");
+            let b = crate::core::refs::encode_ref_file(root, &p, &format!("{hash}\n"))?;
+            Some((p, b))
+        }
+        RefPublication::HeadToBranch { name } => {
+            super::remote::validate_ref(name)?;
+            let p = metadata.join("HEAD");
+            let b =
+                crate::core::refs::encode_ref_file(root, &p, &format!("ref: refs/heads/{name}\n"))?;
+            Some((p, b))
+        }
+        RefPublication::None => None,
+    };
+
+    let mut applied = Vec::new();
+    let mut created_dirs = Vec::new();
+    let mut removed_parents = Vec::new();
+    let result = (|| {
+        for (target, incoming, backup) in &changes {
+            let parent = target.parent().ok_or("Worktree path has no parent")?;
+            let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
+            for dir in missing.into_iter().rev() {
+                fs::create_dir(dir).map_err(io_error)?;
+                created_dirs.push(dir.to_owned());
+            }
+            if let Some(backup) = backup {
+                fs::rename(target, backup).map_err(io_error)?;
+                if incoming.is_none() {
+                    removed_parents.push(target.clone());
+                }
+            }
+            applied.push((target, backup, false));
+            if let Some(incoming) = incoming {
+                fs::hard_link(incoming, target).map_err(io_error)?;
+                applied.last_mut().expect("recorded worktree update").2 = true;
+            }
+        }
+        replace(&index_path, &encoded_index)?;
+        if let Some((path, bytes)) = ref_write {
+            fs::create_dir_all(path.parent().ok_or("Ref has no parent")?).map_err(io_error)?;
+            replace(&path, &bytes)?;
+        }
+        Ok::<_, LitError>(())
+    })();
+    if let Err(error) = result {
+        let mut restored = match &old_index {
+            Some(bytes) => replace(&index_path, bytes).is_ok(),
+            None => true,
+        };
+        for (target, backup, installed) in applied.into_iter().rev() {
+            if installed {
+                restored &= fs::remove_file(target).is_ok();
+            }
+            if let Some(backup) = backup {
+                restored &= fs::rename(backup, target).is_ok();
+            }
+        }
+        for dir in created_dirs.into_iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        if !restored {
+            let recovery = staging.keep();
+            return Err(format!(
+                "{error}; worktree backups retained at {}",
+                recovery.display()
+            )
+            .into());
+        }
+        return Err(error);
+    }
+
+    for removed in removed_parents {
+        remove_empty_parents(root, &removed);
+    }
+    Ok(())
+}
+
 /// Force-reconcile working tree and index to `target_tree`, removing any paths in
 /// `old_tracked` that are absent from `target_tree` (cleaning up empty parent dirs).
+/// Preserves `160000` gitlink entries in the index without touching the filesystem.
 pub(super) fn force_install_tree(
     root: &Path,
     store: &ObjectStore,
@@ -261,7 +492,7 @@ pub(super) fn force_install_tree(
         return Err("Target object is not a tree".into());
     };
     let next: std::collections::BTreeMap<String, crate::core::TreeEntry> =
-        crate::core::diff::collect_tree_entries(&tree, store, "")?
+        crate::core::trees::collect_tree_entries_with_gitlinks(&tree, store, "")?
             .into_iter()
             .collect();
 
@@ -270,6 +501,10 @@ pub(super) fn force_install_tree(
     let mut new_index = Index::new();
 
     for (number, (path, entry)) in next.iter().enumerate() {
+        new_index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
+        if entry.object_type == "gitlink" || entry.mode == "160000" {
+            continue;
+        }
         let target = safe_path(root, path)?;
         if target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return Err(format!("Cannot replace directory '{path}' with file").into());
@@ -280,7 +515,6 @@ pub(super) fn force_install_tree(
         let prepared = staging.path().join(number.to_string());
         materialize(&prepared, &entry.mode, &blob.content)?;
         prepared_files.push((target, prepared));
-        new_index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
     }
 
     // Remove tracked files that vanished in the target tree.

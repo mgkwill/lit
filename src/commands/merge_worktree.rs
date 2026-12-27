@@ -242,7 +242,13 @@ impl MergeWorktree {
         if self.changes.values().any(|change| change.pending) {
             self.apply(root, store, false)?;
             for change in self.changes.values_mut() {
-                change.pending = false;
+                if change.pending {
+                    change.pending = false;
+                    // Once resolved and written, clear `marked_entry` unless still marked unresolved.
+                    if !change.marked {
+                        change.marked_entry = None;
+                    }
+                }
             }
             self.save(&root.join(".lit/merge"))?;
         }
@@ -275,7 +281,7 @@ impl MergeWorktree {
         let mut writes = Vec::new();
         let mut index_changed = false;
         for (number, (path, change)) in self.changes.iter().enumerate() {
-            if (!abort && !change.pending) || change.before == change.after {
+            if !abort && !change.pending {
                 continue;
             }
             let target = checked_path(root, path)?;
@@ -284,6 +290,13 @@ impl MergeWorktree {
             let marked_matches = change.marked_entry.is_some()
                 && matches_file(&target, change.marked_entry.as_ref())?;
             let staged = index.entries.get(path);
+            let marked_state = marked_matches
+                || (change.marked_entry.is_some() && staged == change.marked_entry.as_ref());
+            // Do NOT skip when `before == after` if the file currently holds conflict markers
+            // (e.g. `merge --markers` followed by `resolve --strategy ours`)!
+            if change.before == change.after && !marked_state {
+                continue;
+            }
             let staged_ok = staged == change.before.as_ref()
                 || staged == change.after.as_ref()
                 || (change.marked_entry.is_some() && staged == change.marked_entry.as_ref());

@@ -162,8 +162,29 @@ fn get_file_at_commit(
             _ => return Ok(None),
         };
         let is_last = idx + 1 == parts.len();
-        let Some(entry) = tree.entries.iter().find(|e| e.name == *part) else {
-            return Ok(None);
+        let entry = match tree.entries.iter().find(|e| e.name == *part) {
+            Some(e) => e,
+            None if !is_last => {
+                // Fallback for pre-Wave legacy 2-level slash-joined subtree leaf names.
+                let joined = parts[idx..].join("/");
+                let Some(legacy) = tree
+                    .entries
+                    .iter()
+                    .find(|e| e.name == joined && e.object_type == "blob")
+                else {
+                    return Ok(None);
+                };
+                let Object::Blob(blob) = store.read(&legacy.hash)? else {
+                    return Ok(None);
+                };
+                if blob.content.contains(&0) {
+                    return Err(format!("Cannot blame binary file '{file_path}'").into());
+                }
+                let text = String::from_utf8(blob.content)
+                    .map_err(|_| format!("Cannot blame non-UTF-8 file '{file_path}'"))?;
+                return Ok(Some(text));
+            }
+            None => return Ok(None),
         };
         if is_last {
             if entry.object_type != "blob" {

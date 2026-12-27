@@ -105,6 +105,33 @@ pub fn build_tree_from_index(
     build_flat_tree(store, &typed).map_err(LitError::object)
 }
 
+/// Recursively collect all leaf tree entries including `160000` gitlinks.
+pub fn collect_tree_entries_with_gitlinks(
+    tree: &Tree,
+    store: &ObjectStore,
+    prefix: &str,
+) -> Result<Vec<(String, TreeEntry)>, String> {
+    let mut files = Vec::new();
+    for entry in &tree.entries {
+        let path = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{prefix}/{}", entry.name)
+        };
+        match entry.object_type.as_str() {
+            "blob" | "gitlink" => files.push((path, entry.clone())),
+            "tree" => {
+                let Object::Tree(subtree) = store.read(&entry.hash)? else {
+                    return Err(format!("Expected tree at {path}"));
+                };
+                files.extend(collect_tree_entries_with_gitlinks(&subtree, store, &path)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(files)
+}
+
 fn validate_component(component: &str, full_path: &str) -> Result<(), String> {
     if component.is_empty() || component == "." || component == ".." || component.contains('\0') {
         return Err(format!("Invalid tree path component in '{full_path}'"));

@@ -1,5 +1,5 @@
 use super::merge::{entries as tree_entries, get_commit_tree, read_tree, write_conflict_markers};
-use super::worktree::{force_install_tree, safe_path};
+use super::worktree::{force_install_tree, safe_path, transition_tree, RefPublication};
 use crate::core::merge::{
     find_merge_base, has_conflict_markers, merge_trees, FileMergeStatus, MergeStrategy,
 };
@@ -44,6 +44,15 @@ struct RebaseProgress {
     paused_message: Option<String>,
     #[serde(default)]
     paused_author: Option<String>,
+}
+
+pub(super) fn require_inactive(root: &Path) -> Result<(), LitError> {
+    if root.join(".lit").join("rebase").exists() {
+        return Err(
+            "A rebase is in progress. Run 'lit rebase --continue' or 'lit rebase --abort'.".into(),
+        );
+    }
+    Ok(())
 }
 
 pub fn execute(
@@ -144,6 +153,14 @@ fn rebase_noninteractive(
         replayed: 0,
         ..Default::default()
     };
+    super::reflog::validate_head_reflog(
+        repo_root,
+        if detached {
+            None
+        } else {
+            Some(current_branch.as_str())
+        },
+    )?;
 
     save_rebase_state(
         repo_root,
@@ -266,6 +283,17 @@ fn rebase_continue(repo_root: &Path) -> Result<RebaseResponse, LitError> {
         },
         Err(e) => return Err(format!("Failed to read rebase progress: {}", e).into()),
     };
+
+    // Guard against intervening branch switches or commits made after pausing.
+    verify_rebase_head(repo_root, &branch, &orig_head, progress.detached)?;
+    super::reflog::validate_head_reflog(
+        repo_root,
+        if progress.detached {
+            None
+        } else {
+            Some(branch.as_str())
+        },
+    )?;
 
     // If paused on a conflict, validate markers are cleared and finalize the paused commit.
     if !progress.conflict_files.is_empty() {
@@ -408,8 +436,18 @@ fn run_rebase_loop(
                         store,
                         &planned.into_iter().collect::<Vec<_>>(),
                     )?;
-                    let old_tracked = current_tracked_paths(repo_root, store)?;
-                    force_install_tree(repo_root, store, &old_tracked, &planned_tree_hash)?;
+                    let orig_tree_hash =
+                        match store.read(&ObjectHash::from_hex(orig_head.to_string()))? {
+                            Object::Commit(c) => c.tree,
+                            _ => return Err("Original HEAD is not a commit".into()),
+                        };
+                    transition_tree(
+                        repo_root,
+                        store,
+                        &orig_tree_hash,
+                        &planned_tree_hash,
+                        RefPublication::None,
+                    )?;
 
                     let conflicts: Vec<String> = merge_result
                         .file_results
@@ -447,17 +485,40 @@ fn run_rebase_loop(
         }
     }
 
-    // Rebase complete: update working tree/index and publish branch or detached HEAD.
+    // Rebase complete: update working tree/index and publish branch or detached HEAD safely.
     let final_hash = ObjectHash::from_hex(progress.current_parent.clone());
     let final_tree = match store.read(&final_hash)? {
         Object::Commit(c) => c.tree,
         _ => return Err("Rebased HEAD is not a commit".into()),
     };
-    let old_tracked = current_tracked_paths(repo_root, store)?;
-    force_install_tree(repo_root, store, &old_tracked, &final_tree)?;
+    let orig_tree = match store.read(&ObjectHash::from_hex(orig_head.to_string()))? {
+        Object::Commit(c) => c.tree,
+        _ => return Err("Original HEAD is not a commit".into()),
+    };
+
+    if progress.conflict_files.is_empty() && progress.paused_action.is_none() {
+        let publication = if progress.detached {
+            RefPublication::Detached {
+                hash: final_hash.as_str(),
+            }
+        } else {
+            RefPublication::Branch {
+                name: branch,
+                hash: final_hash.as_str(),
+            }
+        };
+        transition_tree(repo_root, store, &orig_tree, &final_tree, publication)?;
+    } else {
+        let old_tracked = current_tracked_paths(repo_root, store)?;
+        force_install_tree(repo_root, store, &old_tracked, &final_tree)?;
+        if progress.detached {
+            set_head_detached(repo_root, final_hash.as_str())?;
+        } else {
+            write_ref(repo_root, &format!("heads/{branch}"), final_hash.as_str())?;
+        }
+    }
 
     if progress.detached {
-        set_head_detached(repo_root, final_hash.as_str())?;
         super::reflog::record_head_move(
             repo_root,
             None,
@@ -467,7 +528,6 @@ fn run_rebase_loop(
             &format!("rebase finished on {}", final_hash.short()),
         )?;
     } else {
-        write_ref(repo_root, &format!("heads/{branch}"), final_hash.as_str())?;
         super::reflog::record_head_move(
             repo_root,
             Some(branch),
@@ -568,6 +628,9 @@ fn rebase_abort(repo_root: &Path) -> Result<RebaseResponse, LitError> {
             .and_then(|s| serde_json::from_str::<RebaseProgress>(&s).ok())
             .is_some_and(|p| p.detached);
 
+    // Verify HEAD still belongs to this rebase before touching worktree or refs.
+    verify_rebase_head(repo_root, &branch, &orig_head, detached)?;
+
     let orig_obj = ObjectHash::from_hex(orig_head.clone());
     let orig_tree = match store.read(&orig_obj)? {
         Object::Commit(c) => c.tree,
@@ -649,6 +712,29 @@ fn collect_commits_since(
         }
     }
     Ok(commits)
+}
+
+fn verify_rebase_head(
+    repo_root: &Path,
+    expected_branch: &str,
+    expected_orig_head: &str,
+    expected_detached: bool,
+) -> Result<(), LitError> {
+    match read_head_state(repo_root)? {
+        HeadState::Attached { branch, target }
+            if !expected_detached && branch == expected_branch && target == expected_orig_head =>
+        {
+            Ok(())
+        }
+        HeadState::Detached { target } if expected_detached && target == expected_orig_head => {
+            Ok(())
+        }
+        _ => Err(format!(
+            "HEAD changed since rebase started (expected {expected_branch} at {}). Restore the original checkout before continuing or aborting.",
+            &expected_orig_head[..16.min(expected_orig_head.len())]
+        )
+        .into()),
+    }
 }
 
 fn current_tracked_paths(

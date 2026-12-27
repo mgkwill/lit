@@ -74,6 +74,7 @@ pub fn execute_with_options(
     let repo_root = find_repo_root()?;
     let _guard = super::transaction::lock_writes(&repo_root)?;
     require_inactive(&repo_root)?;
+    super::rebase::require_inactive(&repo_root)?;
     let target_hash = read_ref(&repo_root, &format!("heads/{branch}"))
         .or_else(|_| read_ref(&repo_root, &format!("remotes/{branch}")))?;
     execute_target_with_options(&repo_root, branch, target_hash, strategy, options)
@@ -166,6 +167,7 @@ pub(super) fn execute_target_with_options(
     // Check for fast-forward: if HEAD is an ancestor of target
     let can_ff = is_ancestor(&store, &head_hash, &target_hash)?;
     if can_ff && !options.no_ff {
+        super::reflog::validate_head_reflog(repo_root, active_branch.as_deref())?;
         super::worktree::install_merge(repo_root, head_hash.as_str(), target_hash.as_str())?;
         super::reflog::record_head_move(
             repo_root,
@@ -299,6 +301,7 @@ pub(super) fn execute_target_with_options(
     let commit_obj = Object::Commit(commit);
     let commit_hash = store.write(&commit_obj)?;
 
+    super::reflog::validate_head_reflog(repo_root, active_branch.as_deref())?;
     super::worktree::install_merge(repo_root, head_hash.as_str(), commit_hash.as_str())?;
     super::reflog::record_head_move(
         repo_root,

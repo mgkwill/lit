@@ -27,10 +27,14 @@ pub(super) fn execute_locked(
     metadata: Option<serde_json::Value>,
 ) -> Result<SnapshotResponse, crate::errors::LitError> {
     super::merge::require_inactive(repo_root)?;
+    super::rebase::require_inactive(repo_root)?;
     let store = ObjectStore::new(repo_root);
     let mut index = Index::load(repo_root)?;
 
     let head_state = read_head_state(repo_root)?;
+    if matches!(head_state, HeadState::Detached { .. }) {
+        super::transaction::require_inactive(repo_root, "snapshotting on a detached HEAD")?;
+    }
 
     // Stage all non-ignored files (like `lit add .`)
     let files_added = add_all_files(repo_root, &store, &mut index)?;
@@ -71,6 +75,13 @@ pub(super) fn execute_locked(
             None,
         ),
     };
+    for parent in &parents {
+        match store.read(parent)? {
+            Object::Commit(_) => {}
+            _ => return Err(format!("HEAD parent '{}' is not a commit object", parent).into()),
+        }
+    }
+    super::reflog::validate_head_reflog(repo_root, branch_opt)?;
     let parent_str = parents.first().map(|p| p.to_string());
 
     // Create commit object with optional metadata

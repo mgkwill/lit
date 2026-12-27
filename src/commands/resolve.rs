@@ -366,10 +366,19 @@ fn resolve_manual(
         );
     }
 
+    let index_path = root.join(".lit/index");
+    let old_index_bytes = fs::read(&index_path).ok();
     let index_bytes = index.encode(root, None)?;
     worktree.verify(root, store)?;
-    worktree.save(&root.join(".lit/merge"))?;
-    super::worktree::replace(&root.join(".lit/index"), &index_bytes)?;
+    // Update the index BEFORE saving `marked = false` so a crash or I/O failure can never
+    // leave `worktree.json` claiming manual resolution succeeded while stale markers remain staged.
+    super::worktree::replace(&index_path, &index_bytes)?;
+    if let Err(err) = worktree.save(&root.join(".lit/merge")) {
+        if let Some(prev) = old_index_bytes {
+            let _ = super::worktree::replace(&index_path, &prev);
+        }
+        return Err(err);
+    }
 
     Ok(ResolveResponse {
         resolved_files: resolved.into_iter().map(|conflict| conflict.path).collect(),
@@ -486,7 +495,18 @@ fn finalize_merge(
         }
     };
     if read_head(root)? != result.as_str() {
+        super::reflog::validate_head_reflog(root, active_branch.as_deref())?;
         super::merge::publish_head(root, &result)?;
+        super::reflog::record_head_move(
+            root,
+            active_branch.as_deref(),
+            old_head.as_str(),
+            result.as_str(),
+            "merge",
+            &message,
+        )?;
+    } else if super::reflog::latest_new_hash(root, "HEAD")?.as_deref() != Some(result.as_str()) {
+        // Retry path: HEAD was published before a previous attempt failed/crashed prior to reflog.
         super::reflog::record_head_move(
             root,
             active_branch.as_deref(),

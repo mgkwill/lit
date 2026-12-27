@@ -49,6 +49,51 @@ fn reflog_path(repo_root: &Path, ref_name: &str) -> PathBuf {
         .join(encode_ref_filename(ref_name))
 }
 
+/// Validate that an existing reflog file (if present) is readable and valid JSON
+/// BEFORE mutating any branch ref or HEAD.
+pub(crate) fn validate_reflog(
+    repo_root: &Path,
+    ref_name: &str,
+) -> Result<(), crate::errors::LitError> {
+    if ref_name.is_empty() {
+        return Err("Reflog ref name cannot be empty".into());
+    }
+    let path = reflog_path(repo_root, ref_name);
+    if !path.exists() {
+        return Ok(());
+    }
+    let data = fs::read_to_string(&path).map_err(|e| format!("Failed to read reflog: {}", e))?;
+    let _: ReflogFile = serde_json::from_str(&data)
+        .map_err(|e| format!("Malformed reflog for '{}': {}", ref_name, e))?;
+    Ok(())
+}
+
+/// Pre-validate both the active branch reflog (if attached) and `HEAD` reflog.
+pub(crate) fn validate_head_reflog(
+    repo_root: &Path,
+    branch: Option<&str>,
+) -> Result<(), crate::errors::LitError> {
+    if let Some(branch_name) = branch {
+        validate_reflog(repo_root, branch_name)?;
+    }
+    validate_reflog(repo_root, "HEAD")
+}
+
+/// Return the latest recorded `new_hash` for `ref_name`, if any.
+pub(crate) fn latest_new_hash(
+    repo_root: &Path,
+    ref_name: &str,
+) -> Result<Option<String>, crate::errors::LitError> {
+    let path = reflog_path(repo_root, ref_name);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let data = fs::read_to_string(&path).map_err(|e| format!("Failed to read reflog: {}", e))?;
+    let reflog: ReflogFile = serde_json::from_str(&data)
+        .map_err(|e| format!("Malformed reflog for '{}': {}", ref_name, e))?;
+    Ok(reflog.entries.last().map(|r| r.new_hash.clone()))
+}
+
 /// Append a reflog entry (called from other commands).
 ///
 /// Never silently discards malformed reflog data; returns an explicit error instead.
@@ -120,15 +165,32 @@ pub fn execute(
     };
 
     let path = reflog_path(&repo_root, &target_ref);
+    let legacy_path = if !path.exists() && target_ref.contains('/') {
+        let legacy_name = target_ref.replace('/', "_");
+        let has_literal_ref = repo_root
+            .join(".lit/refs/heads")
+            .join(&legacy_name)
+            .exists()
+            || repo_root.join(".lit/refs/tags").join(&legacy_name).exists();
+        let candidate = repo_root.join(".lit").join("reflog").join(&legacy_name);
+        if !has_literal_ref && candidate.exists() {
+            candidate
+        } else {
+            path
+        }
+    } else {
+        path
+    };
 
-    if !path.exists() {
+    if !legacy_path.exists() {
         return Ok(ReflogResponse {
             ref_name: target_ref,
             entries: Vec::new(),
         });
     }
 
-    let data = fs::read_to_string(&path).map_err(|e| format!("Failed to read reflog: {}", e))?;
+    let data =
+        fs::read_to_string(&legacy_path).map_err(|e| format!("Failed to read reflog: {}", e))?;
     let reflog: ReflogFile = serde_json::from_str(&data)
         .map_err(|e| format!("Failed to parse reflog for '{}': {}", target_ref, e))?;
 

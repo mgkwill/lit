@@ -1,15 +1,12 @@
-use super::merge::get_commit_tree;
-use super::worktree::force_install_tree;
+use super::worktree::{transition_tree, RefPublication};
 use crate::core::refs::HeadState;
 use crate::core::revparse::resolve_commit;
-use crate::core::{
-    find_repo_root, read_head_state, set_head_detached, update_head, Object, ObjectHash,
-};
+use crate::core::{find_repo_root, read_head_state, update_head, Object, ObjectHash};
 use crate::errors::LitError;
 use crate::response::BisectResponse;
-use crate::storage::{Index, ObjectStore};
+use crate::storage::ObjectStore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -196,11 +193,18 @@ fn bisect_reset(repo_root: &Path) -> Result<BisectResponse, LitError> {
                 Object::Commit(c) => c.tree,
                 _ => return Err("Original HEAD is not a commit".into()),
             };
-            let old_tracked = current_tracked(repo_root, &store);
-            force_install_tree(repo_root, &store, &old_tracked, &orig_tree)?;
-            match &state.orig_branch {
-                Some(branch) => update_head(repo_root, branch)?,
-                None => set_head_detached(repo_root, orig_commit)?,
+            let current_tree = current_head_tree(repo_root, &store)?;
+            let publication = match &state.orig_branch {
+                Some(branch) => RefPublication::HeadToBranch { name: branch },
+                None => RefPublication::Detached { hash: orig_commit },
+            };
+            if let Some(cur_t) = current_tree {
+                transition_tree(repo_root, &store, &cur_t, &orig_tree, publication)?;
+            } else {
+                match &state.orig_branch {
+                    Some(branch) => update_head(repo_root, branch)?,
+                    None => crate::core::set_head_detached(repo_root, orig_commit)?,
+                }
             }
         } else if let Some(branch) = &state.orig_branch {
             update_head(repo_root, branch)?;
@@ -228,25 +232,30 @@ fn checkout_detached(
         Object::Commit(c) => c.tree,
         _ => return Err("Bisect target is not a commit".into()),
     };
-    let old_tracked = current_tracked(repo_root, store);
-    force_install_tree(repo_root, store, &old_tracked, &tree_hash)?;
-    set_head_detached(repo_root, commit_hex)?;
-    Ok(())
+    let current_tree = current_head_tree(repo_root, store)?
+        .ok_or("Cannot bisect without a valid current HEAD commit")?;
+    transition_tree(
+        repo_root,
+        store,
+        &current_tree,
+        &tree_hash,
+        RefPublication::Detached { hash: commit_hex },
+    )
 }
 
-fn current_tracked(repo_root: &Path, store: &ObjectStore) -> BTreeSet<String> {
-    let mut paths = BTreeSet::new();
-    if let Ok(index) = Index::load(repo_root) {
-        paths.extend(index.entries.into_keys());
-    }
-    if let Ok(head) = crate::core::read_head(repo_root) {
-        if let Ok(tree) = get_commit_tree(store, &ObjectHash::from_hex(head)) {
-            if let Ok(entries) = crate::core::diff::collect_tree_entries(&tree, store, "") {
-                paths.extend(entries.into_iter().map(|(p, _)| p));
+fn current_head_tree(
+    repo_root: &Path,
+    store: &ObjectStore,
+) -> Result<Option<ObjectHash>, LitError> {
+    match read_head_state(repo_root)? {
+        HeadState::Attached { target, .. } | HeadState::Detached { target } => {
+            match store.read(&ObjectHash::from_hex(target))? {
+                Object::Commit(c) => Ok(Some(c.tree)),
+                _ => Err("Current HEAD is not a commit".into()),
             }
         }
+        HeadState::Unborn { .. } => Ok(None),
     }
-    paths
 }
 
 fn collect_ancestors(store: &ObjectStore, roots: &[String]) -> HashSet<String> {

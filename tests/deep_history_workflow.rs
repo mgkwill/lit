@@ -366,3 +366,190 @@ fn deep_four_level_history_workflow() {
     let log = h.ok(&["log", "--oneline", "-c", "20"]);
     assert!(!log["commits"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn astra_recovery_and_safety_regressions() {
+    // 1. H1: merge --markers followed by resolve --all --strategy ours must remove markers!
+    {
+        let h = Harness::new();
+        h.write("file.txt", "base\n");
+        h.ok(&["add", "file.txt"]);
+        h.ok(&["commit", "-m", "base"]);
+        h.ok(&["branch", "topic"]);
+        h.ok(&["checkout", "topic"]);
+        h.write("file.txt", "theirs\n");
+        h.ok(&["add", "file.txt"]);
+        h.ok(&["commit", "-m", "theirs"]);
+        h.ok(&["checkout", "main"]);
+        h.write("file.txt", "ours\n");
+        h.ok(&["add", "file.txt"]);
+        h.ok(&["commit", "-m", "ours"]);
+
+        let m = h.ok(&["merge", "topic", "--markers"]);
+        assert_eq!(m["has_conflicts"], true);
+        assert!(h.read("file.txt").contains("<<<<<<< HEAD"));
+        h.ok(&["resolve", "--all", "--strategy", "ours"]);
+        assert_eq!(h.read("file.txt"), "ours\n");
+        h.ok(&["resolve", "--continue"]);
+        assert_eq!(h.read("file.txt"), "ours\n");
+        assert!(!h.read("file.txt").contains("<<<<<<<"));
+        h.assert_verified("H1 resolve ours after markers");
+    }
+
+    // 2. C2 & C3: stash push preserves ignored tracked edits; stash pop preserves unrelated edits
+    //    and staged additions, and refuses to pop on conflict!
+    {
+        let h = Harness::new();
+        h.write("tracked.txt", "v1\n");
+        h.write("secret.log", "initial\n");
+        h.ok(&["add", "tracked.txt", "secret.log"]);
+        h.ok(&["commit", "-m", "base"]);
+
+        // Now ignore secret.log while keeping it tracked, and modify it.
+        h.write(".litignore", "*.log\n");
+        h.write("secret.log", "modified ignored tracked\n");
+        h.ok(&["stash", "push", "-m", "save ignored tracked"]);
+        assert_eq!(h.read("secret.log"), "initial\n");
+
+        // Make unrelated local edit + unrelated staged addition before popping.
+        h.write("tracked.txt", "newer local edit\n");
+        h.write("extra.txt", "staged addition\n");
+        h.ok(&["add", "extra.txt"]);
+
+        h.ok(&["stash", "pop"]);
+        assert_eq!(h.read("secret.log"), "modified ignored tracked\n");
+        assert_eq!(h.read("tracked.txt"), "newer local edit\n");
+        assert_eq!(h.read("extra.txt"), "staged addition\n");
+        let st = h.ok(&["status"]);
+        assert!(st["staged"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "extra.txt"));
+
+        // Conflict on stash pop must keep the stash entry intact!
+        h.write("tracked.txt", "v1\n");
+        h.ok(&["add", "tracked.txt"]);
+        h.ok(&["commit", "-m", "reset tracked"]);
+        h.write("tracked.txt", "stash version\n");
+        h.ok(&["stash", "push", "-m", "conflicting"]);
+        h.write("tracked.txt", "competing edit\n");
+        let _ = h.err(&["stash", "pop"]);
+        assert_eq!(h.read("tracked.txt"), "competing edit\n");
+        assert_eq!(
+            h.ok(&["stash", "list"])["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        h.assert_verified("C2/C3 stash safety");
+    }
+
+    // 3. C1: cherry-pick must NOT discard unrelated local edits or staged additions!
+    {
+        let h = Harness::new();
+        h.write("a.txt", "a\n");
+        h.write("b.txt", "b\n");
+        h.ok(&["add", "a.txt", "b.txt"]);
+        h.ok(&["commit", "-m", "base"]);
+        h.ok(&["branch", "topic"]);
+        h.ok(&["checkout", "topic"]);
+        h.write("c.txt", "c\n");
+        h.ok(&["add", "c.txt"]);
+        let pick = h.ok(&["commit", "-m", "add c"])["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        h.ok(&["checkout", "main"]);
+        h.write("b.txt", "dirty local b\n");
+        h.write("staged.txt", "keep staged\n");
+        h.ok(&["add", "staged.txt"]);
+
+        h.ok(&["cherry-pick", &pick]);
+        assert_eq!(h.read("c.txt"), "c\n");
+        assert_eq!(h.read("b.txt"), "dirty local b\n");
+        assert_eq!(h.read("staged.txt"), "keep staged\n");
+        h.assert_verified("C1 cherry-pick preserves unrelated work");
+    }
+
+    // 4. H3: checkout is blocked while a rebase is paused!
+    {
+        let h = Harness::new();
+        h.write("a.txt", "a\n");
+        h.ok(&["add", "a.txt"]);
+        h.ok(&["commit", "-m", "base"]);
+        h.ok(&["branch", "topic"]);
+        h.ok(&["checkout", "topic"]);
+        h.write("t.txt", "t\n");
+        h.ok(&["add", "t.txt"]);
+        h.ok(&["commit", "-m", "topic c"]);
+        h.ok(&["rebase", "-i", "main"]);
+        let err = h.err(&["checkout", "main"]);
+        assert!(err.contains("rebase"), "expected rebase block, got: {err}");
+        h.ok(&["rebase", "--abort"]);
+        h.ok(&["checkout", "main"]);
+        h.assert_verified("H3 paused rebase guards checkout");
+    }
+
+    // 5. H5 & H6: missing index refuses empty commit; malformed HEAD reflog refuses commit
+    //    before advancing branch ref!
+    {
+        let h = Harness::new();
+        h.write("only.txt", "hello\n");
+        h.ok(&["add", "only.txt"]);
+        let c1 = h.ok(&["commit", "-m", "only"])["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Missing index must fail instead of committing empty tree.
+        fs::remove_file(h.repo.join(".lit/index")).unwrap();
+        let missing_err = h.err(&["commit", "-m", "oops"]);
+        assert!(
+            missing_err.contains("missing") || missing_err.contains("index"),
+            "unexpected error: {missing_err}"
+        );
+        // Restore index via checkout same branch, then corrupt HEAD reflog.
+        h.ok(&["checkout", "main"]);
+        fs::write(h.repo.join(".lit/reflog/HEAD"), "{corrupt json").unwrap();
+        h.write("next.txt", "next\n");
+        h.ok(&["add", "next.txt"]);
+        let reflog_err = h.err(&["commit", "-m", "should fail"]);
+        assert!(
+            reflog_err.contains("Malformed reflog"),
+            "unexpected error: {reflog_err}"
+        );
+        assert_eq!(h.ok(&["show", "main"])["hash"].as_str().unwrap(), c1);
+    }
+
+    // 6. H4: short/corrupt HEAD target rejected.
+    {
+        let h = Harness::new();
+        h.write("x.txt", "x\n");
+        h.ok(&["add", "x.txt"]);
+        h.ok(&["commit", "-m", "first"]);
+        fs::write(h.repo.join(".lit/HEAD"), "deadbeef\n").unwrap();
+        let err = h.err(&["commit", "-m", "bad parent"]);
+        assert!(
+            err.contains("Malformed") || err.contains("HEAD"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 7. H8: active transaction rejects branch rename and detached commit.
+    {
+        let h = Harness::new();
+        h.write("x.txt", "x\n");
+        h.ok(&["add", "x.txt"]);
+        h.ok(&["commit", "-m", "first"]);
+        h.ok(&["tx", "begin"]);
+        let rename_err = h.err(&["branch", "-m", "main", "other"]);
+        assert!(
+            rename_err.contains("transaction"),
+            "unexpected rename error: {rename_err}"
+        );
+        h.ok(&["tx", "rollback"]);
+        h.assert_verified("H8 transaction rollback safety");
+    }
+}

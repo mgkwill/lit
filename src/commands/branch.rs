@@ -28,6 +28,7 @@ pub fn execute_with_options(
     };
 
     if rename {
+        super::transaction::require_inactive(&repo_root, "renaming a branch")?;
         let (old_branch, target_branch) = match (name, new_name) {
             (Some(old_b), Some(new_b)) => (old_b, new_b),
             (Some(new_b), None) => (get_current_branch(&repo_root)?, new_b),
@@ -39,6 +40,11 @@ pub fn execute_with_options(
             return Err("Old and new branch names are identical".into());
         }
         let old_hash = read_ref(&repo_root, &format!("heads/{old_branch}"))?;
+        let was_current = get_current_branch(&repo_root).ok().as_deref() == Some(&old_branch);
+        super::reflog::validate_reflog(&repo_root, &target_branch)?;
+        if was_current {
+            super::reflog::validate_reflog(&repo_root, "HEAD")?;
+        }
         // Refuse to overwrite an existing branch.
         write_ref_cas_locked(
             &repo_root,
@@ -46,7 +52,6 @@ pub fn execute_with_options(
             ExpectedRef::Absent,
             &old_hash,
         )?;
-        let was_current = get_current_branch(&repo_root).ok().as_deref() == Some(&old_branch);
         if was_current {
             update_head(&repo_root, &target_branch)?;
         }
@@ -98,6 +103,7 @@ pub fn execute_with_options(
                 .into());
             }
         };
+        super::reflog::validate_reflog(&repo_root, &branch_name)?;
         write_ref_cas_locked(
             &repo_root,
             &format!("heads/{branch_name}"),

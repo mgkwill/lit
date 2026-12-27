@@ -15,6 +15,7 @@ pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, 
     let repo_root = find_repo_root()?;
     let _guard = super::transaction::lock_writes(&repo_root)?;
     super::merge::require_inactive(&repo_root)?;
+    super::rebase::require_inactive(&repo_root)?;
     let store = ObjectStore::new(&repo_root);
 
     let commit_hash = ObjectHash::from_hex(execute_resolve(&repo_root, &target)?);
@@ -40,6 +41,8 @@ pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, 
         "mixed"
     };
 
+    super::reflog::validate_head_reflog(&repo_root, active_branch)?;
+
     // Collect tracked paths BEFORE resetting index/HEAD so --hard removes newly added files.
     let mut old_tracked = BTreeSet::new();
     if mode == "hard" {
@@ -47,7 +50,9 @@ pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, 
             old_tracked.extend(index.entries.into_keys());
         }
         if let Ok(old_tree) = get_commit_tree(&store, &ObjectHash::from_hex(old_head.clone())) {
-            if let Ok(entries) = crate::core::diff::collect_tree_entries(&old_tree, &store, "") {
+            if let Ok(entries) =
+                crate::core::trees::collect_tree_entries_with_gitlinks(&old_tree, &store, "")
+            {
                 old_tracked.extend(entries.into_iter().map(|(p, _)| p));
             }
         }
@@ -95,7 +100,7 @@ fn reset_index_to_tree(
         _ => return Err("Not a tree".into()),
     };
 
-    let entries = crate::core::diff::collect_tree_entries(&tree, store, "")?;
+    let entries = crate::core::trees::collect_tree_entries_with_gitlinks(&tree, store, "")?;
     let mut index = Index::new();
     for (path, entry) in entries {
         index.add(path, entry.hash.to_string(), entry.mode);

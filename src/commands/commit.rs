@@ -33,6 +33,7 @@ pub(super) fn execute_locked(
     author: Option<String>,
 ) -> Result<CommitResponse, crate::errors::LitError> {
     super::merge::require_inactive(repo_root)?;
+    super::rebase::require_inactive(repo_root)?;
     let store = ObjectStore::new(repo_root);
     let index = Index::load(repo_root)?;
 
@@ -40,10 +41,22 @@ pub(super) fn execute_locked(
     // masquerade as an initial commit or overwrite `main` when detached.
     let head_state = read_head_state(repo_root)?;
 
-    // Reject empty staging on an unborn repository, while allowing empty-tree commits
-    // once a branch has history (e.g., after deleting the last tracked file).
-    if index.entries.is_empty() && matches!(head_state, HeadState::Unborn { .. }) {
-        return Err("Nothing to commit (staging area is empty)".into());
+    // Detached commits mutate HEAD directly, which would break rollback of an active transaction.
+    if matches!(head_state, HeadState::Detached { .. }) {
+        super::transaction::require_inactive(repo_root, "committing on a detached HEAD")?;
+    }
+
+    // Reject empty staging on an unborn repository or when `.lit/index` is missing;
+    // allow committing an empty tree only when the user explicitly staged deleting the last file.
+    if index.entries.is_empty() {
+        if matches!(head_state, HeadState::Unborn { .. }) {
+            return Err("Nothing to commit (staging area is empty)".into());
+        }
+        if !repo_root.join(".lit").join("index").exists() {
+            return Err(
+                "Staging index (.lit/index) is missing; refusing to commit an empty tree".into(),
+            );
+        }
     }
 
     // Get author
@@ -77,6 +90,17 @@ pub(super) fn execute_locked(
             None,
         ),
     };
+
+    // Verify parent commit actually exists and is a commit object before writing anything.
+    for parent in &parents {
+        match store.read(parent)? {
+            Object::Commit(_) => {}
+            _ => return Err(format!("HEAD parent '{}' is not a commit object", parent).into()),
+        }
+    }
+
+    // Pre-validate reflog files BEFORE advancing any branch ref or HEAD.
+    super::reflog::validate_head_reflog(repo_root, branch_opt)?;
 
     let parent_str = parents.first().map(|p| p.to_string());
 
