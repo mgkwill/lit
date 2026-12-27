@@ -30,6 +30,289 @@ pub(super) fn install_merge(root: &Path, old: &str, new: &str) -> Result<(), Lit
     install_checkout(root, Some(old), new, Some(&reference), true)
 }
 
+/// HEAD update performed atomically at the end of a branch/commit switch.
+pub(super) enum HeadTarget<'a> {
+    Branch(&'a str),
+    Detached,
+}
+
+/// Safely switch working tree, index, and HEAD from commit `old` to commit `new`.
+///
+/// Rejects staged changes or dirty/untracked files that would be overwritten, removes
+/// vanished tracked files (and empty parent directories), preserves modes/symlinks,
+/// and rolls back on failure.
+pub(super) fn switch_commit(
+    root: &Path,
+    old: &str,
+    new: &str,
+    head_target: HeadTarget<'_>,
+) -> Result<(), LitError> {
+    let previous = super::status::head_entries(root, Some(old))?;
+    let next = super::status::head_entries(root, Some(new))?;
+    let index = Index::load(root)?;
+    let legacy_clone = index.entries.is_empty() && !previous.is_empty();
+    if !legacy_clone
+        && (index.entries.len() != previous.len()
+            || index.entries.iter().any(|(path, entry)| {
+                previous
+                    .get(path)
+                    .is_none_or(|old| old.mode != entry.mode || old.hash.as_str() != entry.hash)
+            }))
+    {
+        // Only reject staged changes on paths that differ between old and new?
+        // Wait: to keep checkout strictly safe, refuse switching with staged changes
+        // that conflict with the target checkout.
+        let mut conflicting = Vec::new();
+        let all_paths: BTreeSet<_> = previous
+            .keys()
+            .chain(next.keys())
+            .chain(index.entries.keys())
+            .collect();
+        for path in all_paths {
+            let p = previous.get(path);
+            let n = next.get(path);
+            let idx = index.entries.get(path);
+            let old_eq_new = p
+                .zip(n)
+                .is_some_and(|(a, b)| a.hash == b.hash && a.mode == b.mode);
+            let idx_eq_old = match (idx, p) {
+                (Some(i), Some(o)) => i.hash == o.hash.as_str() && i.mode == o.mode,
+                (None, None) => true,
+                _ => false,
+            };
+            if !idx_eq_old && !old_eq_new {
+                conflicting.push(path.clone());
+            }
+        }
+        if !conflicting.is_empty() {
+            return Err(format!(
+                "Cannot switch branch with staged changes in: {}",
+                conflicting.join(", ")
+            )
+            .into());
+        }
+    }
+
+    let metadata = root.join(".lit");
+    let staging = tempfile::tempdir_in(&metadata).map_err(io_error)?;
+    let store = ObjectStore::new(root);
+    let mut new_index = Index::new();
+    for (path, entry) in &next {
+        new_index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
+    }
+    // Preserve non-conflicting staged changes on unchanged paths.
+    for (path, entry) in &index.entries {
+        let p = previous.get(path);
+        let n = next.get(path);
+        let old_eq_new = p
+            .zip(n)
+            .is_some_and(|(a, b)| a.hash == b.hash && a.mode == b.mode);
+        let idx_eq_old = p.is_some_and(|o| entry.hash == o.hash.as_str() && entry.mode == o.mode);
+        if old_eq_new && !idx_eq_old {
+            new_index.add(path.clone(), entry.hash.clone(), entry.mode.clone());
+        }
+    }
+    // Preserve newly staged additions whose path does not exist in old or new.
+    for (path, entry) in &index.entries {
+        if !previous.contains_key(path) && !next.contains_key(path) {
+            new_index.add(path.clone(), entry.hash.clone(), entry.mode.clone());
+        }
+    }
+
+    let paths: BTreeSet<_> = previous.keys().chain(next.keys()).collect();
+    let mut changes = Vec::new();
+    for (number, path) in paths.into_iter().enumerate() {
+        let old_entry = previous.get(path);
+        let new_entry = next.get(path);
+        if old_entry
+            .zip(new_entry)
+            .is_some_and(|(a, b)| a.hash == b.hash && a.mode == b.mode)
+        {
+            continue;
+        }
+        let target = safe_path(root, path)?;
+        if let Some(old_e) = old_entry {
+            let bytes = working_bytes(&target, &old_e.mode).map_err(|_| {
+                format!("Cannot checkout: local changes to '{path}' would be overwritten")
+            })?;
+            if Object::Blob(Blob::new(bytes)).hash() != old_e.hash {
+                return Err(format!(
+                    "Cannot checkout: local changes to '{path}' would be overwritten"
+                )
+                .into());
+            }
+        } else if target.symlink_metadata().is_ok() {
+            return Err(
+                format!("Cannot checkout: untracked file '{path}' would be overwritten").into(),
+            );
+        }
+        let incoming = if let Some(new_e) = new_entry {
+            let Object::Blob(blob) = store.read(&new_e.hash)? else {
+                return Err(format!("Expected a blob for {path}").into());
+            };
+            let prepared = staging.path().join(format!("new-{number}"));
+            materialize(&prepared, &new_e.mode, &blob.content)?;
+            Some(prepared)
+        } else {
+            None
+        };
+        let backup = old_entry.map(|_| staging.path().join(format!("old-{number}")));
+        changes.push((target, incoming, backup));
+    }
+
+    let index_path = metadata.join("index");
+    let old_index = fs::read(&index_path).map_err(io_error)?;
+    let head_path = metadata.join("HEAD");
+    let head_text = match head_target {
+        HeadTarget::Branch(branch) => {
+            super::remote::validate_ref(branch)?;
+            format!("ref: refs/heads/{branch}\n")
+        }
+        HeadTarget::Detached => format!("{new}\n"),
+    };
+    let head_bytes = crate::core::refs::encode_ref_file(root, &head_path, &head_text)?;
+
+    let mut applied = Vec::new();
+    let mut created_dirs = Vec::new();
+    let mut removed_parents = Vec::new();
+    let result = (|| {
+        for (target, incoming, backup) in &changes {
+            let parent = target.parent().ok_or("Worktree path has no parent")?;
+            let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
+            for dir in missing.into_iter().rev() {
+                fs::create_dir(dir).map_err(io_error)?;
+                created_dirs.push(dir.to_owned());
+            }
+            if let Some(backup) = backup {
+                fs::rename(target, backup).map_err(io_error)?;
+                if incoming.is_none() {
+                    removed_parents.push(target.clone());
+                }
+            }
+            applied.push((target, backup, false));
+            if let Some(incoming) = incoming {
+                fs::hard_link(incoming, target).map_err(io_error)?;
+                applied.last_mut().expect("recorded worktree update").2 = true;
+            }
+        }
+        replace(&index_path, &new_index.encode(root, None)?)?;
+        replace(&head_path, &head_bytes)?;
+        Ok::<_, LitError>(())
+    })();
+    if let Err(error) = result {
+        let mut restored = replace(&index_path, &old_index).is_ok();
+        for (target, backup, installed) in applied.into_iter().rev() {
+            if installed {
+                restored &= fs::remove_file(target).is_ok();
+            }
+            if let Some(backup) = backup {
+                restored &= fs::rename(backup, target).is_ok();
+            }
+        }
+        for dir in created_dirs.into_iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        if !restored {
+            let recovery = staging.keep();
+            return Err(format!(
+                "{error}; worktree backups retained at {}",
+                recovery.display()
+            )
+            .into());
+        }
+        return Err(error);
+    }
+
+    for removed in removed_parents {
+        remove_empty_parents(root, &removed);
+    }
+    Ok(())
+}
+
+/// Remove empty parent directories of `file_path` strictly below `root`.
+pub(super) fn remove_empty_parents(root: &Path, file_path: &Path) {
+    let mut current = file_path.parent();
+    while let Some(dir) = current {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        if dir.file_name().is_some_and(|n| {
+            let s = n.to_string_lossy();
+            s.eq_ignore_ascii_case(".lit") || s.eq_ignore_ascii_case(".git")
+        }) {
+            break;
+        }
+        match fs::remove_dir(dir) {
+            Ok(()) => current = dir.parent(),
+            Err(_) => break,
+        }
+    }
+}
+
+/// Force-reconcile working tree and index to `target_tree`, removing any paths in
+/// `old_tracked` that are absent from `target_tree` (cleaning up empty parent dirs).
+pub(super) fn force_install_tree(
+    root: &Path,
+    store: &ObjectStore,
+    old_tracked: &BTreeSet<String>,
+    target_tree: &crate::core::ObjectHash,
+) -> Result<(), LitError> {
+    let Object::Tree(tree) = store.read(target_tree)? else {
+        return Err("Target object is not a tree".into());
+    };
+    let next: std::collections::BTreeMap<String, crate::core::TreeEntry> =
+        crate::core::diff::collect_tree_entries(&tree, store, "")?
+            .into_iter()
+            .collect();
+
+    let staging = tempfile::tempdir_in(root.join(".lit")).map_err(io_error)?;
+    let mut prepared_files = Vec::with_capacity(next.len());
+    let mut new_index = Index::new();
+
+    for (number, (path, entry)) in next.iter().enumerate() {
+        let target = safe_path(root, path)?;
+        if target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(format!("Cannot replace directory '{path}' with file").into());
+        }
+        let Object::Blob(blob) = store.read(&entry.hash)? else {
+            return Err(format!("Expected a blob for {path}").into());
+        };
+        let prepared = staging.path().join(number.to_string());
+        materialize(&prepared, &entry.mode, &blob.content)?;
+        prepared_files.push((target, prepared));
+        new_index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
+    }
+
+    // Remove tracked files that vanished in the target tree.
+    let mut removed_paths = Vec::new();
+    for path in old_tracked {
+        if !next.contains_key(path) {
+            let target = safe_path(root, path)?;
+            match target.symlink_metadata() {
+                Ok(meta) if meta.is_file() || meta.is_symlink() => {
+                    fs::remove_file(&target).map_err(io_error)?;
+                    removed_paths.push(target);
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+    }
+    for removed in removed_paths {
+        remove_empty_parents(root, &removed);
+    }
+
+    for (target, prepared) in prepared_files {
+        let parent = target.parent().ok_or("Worktree path has no parent")?;
+        fs::create_dir_all(parent).map_err(io_error)?;
+        fs::rename(prepared, target).map_err(io_error)?;
+    }
+
+    new_index.save(root)?;
+    Ok(())
+}
+
 fn install_checkout(
     root: &Path,
     old: Option<&str>,

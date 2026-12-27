@@ -2,6 +2,7 @@ use crate::core::{find_repo_root, get_current_branch};
 use crate::response::{ReflogEntry, ReflogResponse};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReflogRecord {
@@ -17,28 +18,62 @@ struct ReflogFile {
     entries: Vec<ReflogRecord>,
 }
 
-/// Append a reflog entry (called from other commands)
+/// Zero OID recorded as `old_hash` for initial ref creation.
+pub(crate) const ZERO_HASH: &str = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+/// Collision-free filename encoding for reflog files.
+///
+/// Percent-encodes every byte outside `[A-Za-z0-9-.]`, so `a/b` (`a%2Fb`) and `a_b` (`a%5Fb`)
+/// never collide and traversal sequences like `..` cannot escape `.lit/reflog/`.
+fn encode_ref_filename(ref_name: &str) -> String {
+    let mut out = String::with_capacity(ref_name.len());
+    for byte in ref_name.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.' {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    if out.is_empty() || out == "." || out == ".." {
+        out.replace('.', "%2E")
+    } else {
+        out
+    }
+}
+
+fn reflog_path(repo_root: &Path, ref_name: &str) -> PathBuf {
+    repo_root
+        .join(".lit")
+        .join("reflog")
+        .join(encode_ref_filename(ref_name))
+}
+
+/// Append a reflog entry (called from other commands).
+///
+/// Never silently discards malformed reflog data; returns an explicit error instead.
 pub fn append_reflog(
-    repo_root: &std::path::Path,
+    repo_root: &Path,
     ref_name: &str,
     old_hash: &str,
     new_hash: &str,
     action: &str,
     message: &str,
 ) -> Result<(), crate::errors::LitError> {
+    if ref_name.is_empty() {
+        return Err("Reflog ref name cannot be empty".into());
+    }
     let reflog_dir = repo_root.join(".lit").join("reflog");
     fs::create_dir_all(&reflog_dir)
         .map_err(|e| format!("Failed to create reflog directory: {}", e))?;
 
-    let safe_name = ref_name.replace('/', "_");
-    let path = reflog_dir.join(&safe_name);
+    let path = reflog_path(repo_root, ref_name);
 
     let mut reflog = if path.exists() {
         let data =
             fs::read_to_string(&path).map_err(|e| format!("Failed to read reflog: {}", e))?;
-        serde_json::from_str(&data).unwrap_or(ReflogFile {
-            entries: Vec::new(),
-        })
+        serde_json::from_str(&data)
+            .map_err(|e| format!("Malformed reflog for '{}': {}", ref_name, e))?
     } else {
         ReflogFile {
             entries: Vec::new(),
@@ -53,9 +88,24 @@ pub fn append_reflog(
         timestamp: chrono::Utc::now().timestamp(),
     });
 
-    let data = serde_json::to_string_pretty(&reflog)
+    let data = serde_json::to_vec_pretty(&reflog)
         .map_err(|e| format!("Failed to serialize reflog: {}", e))?;
-    fs::write(&path, data).map_err(|e| format!("Failed to write reflog: {}", e).into())
+    super::worktree::replace(&path, &data)
+}
+
+/// Record a HEAD movement in both the active branch reflog (when attached) and `HEAD`.
+pub(crate) fn record_head_move(
+    repo_root: &Path,
+    branch: Option<&str>,
+    old_hash: &str,
+    new_hash: &str,
+    action: &str,
+    message: &str,
+) -> Result<(), crate::errors::LitError> {
+    if let Some(branch_name) = branch {
+        append_reflog(repo_root, branch_name, old_hash, new_hash, action, message)?;
+    }
+    append_reflog(repo_root, "HEAD", old_hash, new_hash, action, message)
 }
 
 pub fn execute(
@@ -66,15 +116,10 @@ pub fn execute(
 
     let target_ref = match ref_name {
         Some(r) => r,
-        None => {
-            // Default to HEAD / current branch
-            get_current_branch(&repo_root).unwrap_or_else(|_| "HEAD".to_string())
-        }
+        None => get_current_branch(&repo_root).unwrap_or_else(|_| "HEAD".to_string()),
     };
 
-    let reflog_dir = repo_root.join(".lit").join("reflog");
-    let safe_name = target_ref.replace('/', "_");
-    let path = reflog_dir.join(&safe_name);
+    let path = reflog_path(&repo_root, &target_ref);
 
     if !path.exists() {
         return Ok(ReflogResponse {
@@ -84,8 +129,8 @@ pub fn execute(
     }
 
     let data = fs::read_to_string(&path).map_err(|e| format!("Failed to read reflog: {}", e))?;
-    let reflog: ReflogFile =
-        serde_json::from_str(&data).map_err(|e| format!("Failed to parse reflog: {}", e))?;
+    let reflog: ReflogFile = serde_json::from_str(&data)
+        .map_err(|e| format!("Failed to parse reflog for '{}': {}", target_ref, e))?;
 
     let entries: Vec<ReflogEntry> = reflog
         .entries
@@ -107,4 +152,36 @@ pub fn execute(
         ref_name: target_ref,
         entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn encodes_ref_names_without_collisions() {
+        let a = encode_ref_filename("feature/foo");
+        let b = encode_ref_filename("feature_foo");
+        let c = encode_ref_filename("feature%2Ffoo");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        assert!(!a.contains('/'));
+        assert!(!b.contains('/'));
+        assert_ne!(encode_ref_filename(".."), "..");
+    }
+
+    #[test]
+    fn rejects_malformed_reflog_without_wiping() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join(".lit/reflog");
+        fs::create_dir_all(&dir).unwrap();
+        let path = reflog_path(temp.path(), "main");
+        fs::write(&path, "{not valid json").unwrap();
+
+        let err = append_reflog(temp.path(), "main", "a", "b", "commit", "msg");
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{not valid json");
+    }
 }

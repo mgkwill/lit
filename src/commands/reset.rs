@@ -1,28 +1,35 @@
+use super::merge::get_commit_tree;
+use super::worktree::force_install_tree;
+use crate::core::refs::HeadState;
+use crate::core::revparse::resolve_commit;
 use crate::core::{
-    find_repo_root, get_current_branch, read_head, set_head_detached, write_ref, Object, ObjectHash,
+    find_repo_root, read_head_state, set_head_detached, write_ref, Object, ObjectHash,
 };
+use crate::errors::LitError;
 use crate::response::ResetResponse;
 use crate::storage::{Index, ObjectStore};
-use std::fs;
+use std::collections::BTreeSet;
+use std::path::Path;
 
-pub fn execute(
-    target: String,
-    soft: bool,
-    hard: bool,
-) -> Result<ResetResponse, crate::errors::LitError> {
+pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, LitError> {
     let repo_root = find_repo_root()?;
     let _guard = super::transaction::lock_writes(&repo_root)?;
     super::merge::require_inactive(&repo_root)?;
     let store = ObjectStore::new(&repo_root);
 
-    // Resolve target to a commit hash
-    let commit_hash = execute_resolve(&repo_root, &target)?;
-
-    // Verify it's a commit
-    let hash_obj = ObjectHash::from_hex(commit_hash.clone());
-    let commit = match store.read(&hash_obj)? {
+    let commit_hash = ObjectHash::from_hex(execute_resolve(&repo_root, &target)?);
+    let commit = match store.read(&commit_hash)? {
         Object::Commit(c) => c,
         _ => return Err(format!("'{}' is not a commit", target).into()),
+    };
+
+    let head_state = read_head_state(&repo_root)?;
+    let (active_branch, old_head) = match &head_state {
+        HeadState::Attached { branch, target } => (Some(branch.as_str()), target.clone()),
+        HeadState::Detached { target } => (None, target.clone()),
+        HeadState::Unborn { branch } => {
+            return Err(format!("Branch '{branch}' does not have any commits yet").into());
+        }
     };
 
     let mode = if soft {
@@ -33,139 +40,65 @@ pub fn execute(
         "mixed"
     };
 
-    // Soft: move HEAD only
-    move_head(&repo_root, &commit_hash)?;
-
-    if mode != "soft" {
-        // Mixed + Hard: reset index to match commit's tree
-        reset_index_to_tree(&repo_root, &store, &commit.tree)?;
-    }
-
+    // Collect tracked paths BEFORE resetting index/HEAD so --hard removes newly added files.
+    let mut old_tracked = BTreeSet::new();
     if mode == "hard" {
-        // Hard: also reset working tree
-        reset_working_tree(&repo_root, &store, &commit.tree)?;
+        if let Ok(index) = Index::load(&repo_root) {
+            old_tracked.extend(index.entries.into_keys());
+        }
+        if let Ok(old_tree) = get_commit_tree(&store, &ObjectHash::from_hex(old_head.clone())) {
+            if let Ok(entries) = crate::core::diff::collect_tree_entries(&old_tree, &store, "") {
+                old_tracked.extend(entries.into_iter().map(|(p, _)| p));
+            }
+        }
     }
+
+    // Move HEAD (and active branch ref if attached).
+    match active_branch {
+        Some(branch) => write_ref(&repo_root, &format!("heads/{branch}"), commit_hash.as_str())?,
+        None => set_head_detached(&repo_root, commit_hash.as_str())?,
+    }
+
+    if mode == "mixed" {
+        reset_index_to_tree(&repo_root, &store, &commit.tree)?;
+    } else if mode == "hard" {
+        force_install_tree(&repo_root, &store, &old_tracked, &commit.tree)?;
+    }
+
+    super::reflog::record_head_move(
+        &repo_root,
+        active_branch,
+        &old_head,
+        commit_hash.as_str(),
+        "reset",
+        &format!("reset --{mode}: moving to {}", commit_hash.short()),
+    )?;
 
     Ok(ResetResponse {
-        target: commit_hash[..16.min(commit_hash.len())].to_string(),
+        target: commit_hash.short(),
         mode: mode.to_string(),
-        message: format!(
-            "HEAD is now at {} {}",
-            &commit_hash[..16.min(commit_hash.len())],
-            commit.message
-        ),
+        message: format!("HEAD is now at {} {}", commit_hash.short(), commit.message),
     })
 }
 
-pub fn execute_resolve(
-    repo_root: &std::path::Path,
-    target: &str,
-) -> Result<String, crate::errors::LitError> {
-    // Try HEAD~N syntax
-    if target.starts_with("HEAD~") || target.starts_with("HEAD^") {
-        let count: usize = target[5..].parse().unwrap_or(1);
-        let mut current = read_head(repo_root)?;
-        let store = ObjectStore::new(repo_root);
-
-        for _ in 0..count {
-            let hash = ObjectHash::from_hex(current);
-            let commit = match store.read(&hash)? {
-                Object::Commit(c) => c,
-                _ => return Err("Not a commit in history".into()),
-            };
-            current = commit
-                .parents
-                .first()
-                .ok_or("No parent commit")?
-                .to_string();
-        }
-        return Ok(current);
-    }
-
-    // Try HEAD
-    if target == "HEAD" {
-        return Ok(read_head(repo_root)?);
-    }
-
-    // Try as branch ref
-    if let Ok(hash) = crate::core::read_ref(repo_root, &format!("heads/{}", target)) {
-        return Ok(hash);
-    }
-
-    // Try as tag ref
-    if let Ok(hash) = crate::core::read_ref(repo_root, &format!("tags/{}", target)) {
-        return Ok(hash);
-    }
-
-    // Treat as raw hash
-    if target.len() >= 16 && target.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(target.to_string());
-    }
-
-    Err(format!("Cannot resolve '{}' to a commit", target).into())
-}
-
-fn move_head(
-    repo_root: &std::path::Path,
-    commit_hash: &str,
-) -> Result<(), crate::errors::LitError> {
-    match get_current_branch(repo_root) {
-        Ok(branch) => Ok(write_ref(
-            repo_root,
-            &format!("heads/{}", branch),
-            commit_hash,
-        )?),
-        Err(_) => Ok(set_head_detached(repo_root, commit_hash)?),
-    }
+pub fn execute_resolve(repo_root: &Path, target: &str) -> Result<String, LitError> {
+    Ok(resolve_commit(repo_root, target)?.to_string())
 }
 
 fn reset_index_to_tree(
-    repo_root: &std::path::Path,
+    repo_root: &Path,
     store: &ObjectStore,
     tree_hash: &ObjectHash,
-) -> Result<(), crate::errors::LitError> {
+) -> Result<(), LitError> {
     let tree = match store.read(tree_hash)? {
         Object::Tree(t) => t,
         _ => return Err("Not a tree".into()),
     };
 
+    let entries = crate::core::diff::collect_tree_entries(&tree, store, "")?;
     let mut index = Index::new();
-    for entry in &tree.entries {
-        index.add(
-            entry.name.clone(),
-            entry.hash.to_string(),
-            entry.mode.clone(),
-        );
+    for (path, entry) in entries {
+        index.add(path, entry.hash.to_string(), entry.mode);
     }
     index.save(repo_root).map_err(Into::into)
-}
-
-fn reset_working_tree(
-    repo_root: &std::path::Path,
-    store: &ObjectStore,
-    tree_hash: &ObjectHash,
-) -> Result<(), crate::errors::LitError> {
-    let tree = match store.read(tree_hash)? {
-        Object::Tree(t) => t,
-        _ => return Err("Not a tree".into()),
-    };
-
-    // Remove tracked files that aren't in the tree
-    // (simple approach: write all files from tree)
-    for entry in &tree.entries {
-        if entry.object_type == "blob" {
-            let blob = match store.read(&entry.hash)? {
-                Object::Blob(b) => b,
-                _ => continue,
-            };
-            let full_path = repo_root.join(&entry.name);
-            if let Some(parent) = full_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create directory: {}", e))?;
-            }
-            fs::write(&full_path, &blob.content)
-                .map_err(|e| format!("Failed to write file: {}", e))?;
-        }
-    }
-    Ok(())
 }

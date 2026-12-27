@@ -1,177 +1,133 @@
+use super::merge::{entries as tree_entries, get_commit_tree, read_tree};
+use super::worktree::force_install_tree;
+use crate::core::merge::{merge_trees, FileMergeStatus, MergeStrategy};
+use crate::core::refs::HeadState;
+use crate::core::revparse::resolve_commit;
 use crate::core::{
-    find_repo_root, get_current_branch, read_head, write_ref, Commit, Object, ObjectHash, Tree,
+    find_repo_root, read_head_state, set_head_detached, write_ref, Commit, Object, ObjectHash,
 };
+use crate::errors::LitError;
 use crate::response::CherryPickResponse;
-use crate::storage::ObjectStore;
+use crate::storage::{Index, ObjectStore};
+use std::collections::BTreeSet;
 
-pub fn execute(target: String) -> Result<CherryPickResponse, crate::errors::LitError> {
+pub fn execute(target: String) -> Result<CherryPickResponse, LitError> {
     let repo_root = find_repo_root()?;
     let _guard = super::transaction::lock_writes(&repo_root)?;
     super::merge::require_inactive(&repo_root)?;
     let store = ObjectStore::new(&repo_root);
 
-    // Resolve target to commit
-    let commit_hash = resolve_rev(&repo_root, &target)?;
-    let hash_obj = ObjectHash::from_hex(commit_hash.clone());
-
-    let commit = match store.read(&hash_obj)? {
+    let commit_hash = resolve_commit(&repo_root, &target)?;
+    let commit = match store.read(&commit_hash)? {
         Object::Commit(c) => c,
         _ => return Err(format!("'{}' is not a commit", target).into()),
     };
 
-    // Get parent tree of the commit being cherry-picked
     let parent_hash = commit
         .parents
         .first()
         .ok_or("Cannot cherry-pick a root commit")?;
-    let parent_commit = match store.read(parent_hash)? {
-        Object::Commit(c) => c,
-        _ => return Err("Parent is not a commit".into()),
+    let parent_tree = get_commit_tree(&store, parent_hash)?;
+
+    let head_state = read_head_state(&repo_root)?;
+    let (active_branch, head_hash) = match &head_state {
+        HeadState::Attached { branch, target } => {
+            (Some(branch.as_str()), ObjectHash::from_hex(target.clone()))
+        }
+        HeadState::Detached { target } => (None, ObjectHash::from_hex(target.clone())),
+        HeadState::Unborn { branch } => {
+            return Err(format!("Branch '{branch}' does not have any commits yet").into());
+        }
     };
 
-    // Get current HEAD
-    let head_hash_str = read_head(&repo_root)?;
-    let head_hash = ObjectHash::from_hex(head_hash_str.clone());
-    let head_commit = match store.read(&head_hash)? {
-        Object::Commit(c) => c,
-        _ => return Err("HEAD is not a commit".into()),
-    };
+    let head_tree = get_commit_tree(&store, &head_hash)?;
+    let commit_tree = read_tree(&store, &commit.tree)?;
 
-    // Apply the diff (parent → commit) onto HEAD
-    let parent_files = load_tree_files(&store, &parent_commit.tree)?;
-    let commit_files = load_tree_files(&store, &commit.tree)?;
-    let head_files = load_tree_files(&store, &head_commit.tree)?;
+    let merge_result = merge_trees(
+        &store,
+        Some(&parent_tree),
+        &head_tree,
+        &commit_tree,
+        MergeStrategy::Recursive,
+    )?;
 
-    let mut new_tree = Tree::new();
-    let mut changed_files = Vec::new();
-
-    // Start with HEAD tree
-    for (path, (hash, mode)) in &head_files {
-        let in_parent = parent_files.get(path);
-        let in_commit = commit_files.get(path);
-
-        match (in_parent, in_commit) {
-            // File modified by the cherry-picked commit
-            (Some(pv), Some(cv)) if pv.0 != cv.0 => {
-                changed_files.push(path.clone());
-                new_tree.add_entry(
-                    cv.1.clone(),
-                    path.clone(),
-                    ObjectHash::from_hex(cv.0.clone()),
-                    "blob".to_string(),
-                );
-            }
-            // File deleted by the cherry-picked commit
-            (Some(_), None) => {
-                changed_files.push(path.clone());
-                continue; // Don't include in new tree
-            }
-            // File not changed by cherry-picked commit → keep HEAD version
-            _ => {
-                new_tree.add_entry(
-                    mode.clone(),
-                    path.clone(),
-                    ObjectHash::from_hex(hash.clone()),
-                    "blob".to_string(),
-                );
-            }
-        }
+    if merge_result.has_conflicts {
+        let conflicts: Vec<String> = merge_result
+            .file_results
+            .iter()
+            .filter(|r| r.status == FileMergeStatus::Conflict)
+            .map(|r| r.path.clone())
+            .collect();
+        return Err(format!(
+            "Cherry-pick of {} conflicted in: {}",
+            commit_hash.short(),
+            conflicts.join(", ")
+        )
+        .into());
     }
 
-    // Files added by the cherry-picked commit
-    for (path, (hash, mode)) in &commit_files {
-        if !parent_files.contains_key(path) && !head_files.contains_key(path) {
-            changed_files.push(path.clone());
-            new_tree.add_entry(
-                mode.clone(),
-                path.clone(),
-                ObjectHash::from_hex(hash.clone()),
-                "blob".to_string(),
-            );
-        }
-    }
+    let new_tree_hash = merge_result
+        .tree
+        .ok_or("Cherry-pick merge failed to produce a tree")?;
 
-    let tree_hash = store.write(&Object::Tree(new_tree))?;
+    let old_entries = tree_entries(&store, &head_tree)?;
+    let new_entries = tree_entries(&store, &read_tree(&store, &new_tree_hash)?)?;
+    let mut old_tracked: BTreeSet<String> = old_entries.keys().cloned().collect();
+    if let Ok(index) = Index::load(&repo_root) {
+        old_tracked.extend(index.entries.into_keys());
+    }
+    let changed_files = count_changed_paths(&old_entries, &new_entries);
 
     let author = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "Unknown".to_string());
 
     let new_commit = Commit::new(
-        tree_hash,
-        vec![ObjectHash::from_hex(head_hash_str)],
+        new_tree_hash.clone(),
+        vec![head_hash.clone()],
         author,
         commit.message.clone(),
     );
-
     let new_hash = store.write(&Object::Commit(new_commit))?;
 
-    let branch = get_current_branch(&repo_root).unwrap_or_else(|_| "main".to_string());
-    write_ref(&repo_root, &format!("heads/{}", branch), new_hash.as_str())?;
+    force_install_tree(&repo_root, &store, &old_tracked, &new_tree_hash)?;
+
+    match active_branch {
+        Some(branch) => write_ref(&repo_root, &format!("heads/{branch}"), new_hash.as_str())?,
+        None => set_head_detached(&repo_root, new_hash.as_str())?,
+    }
+
+    super::reflog::record_head_move(
+        &repo_root,
+        active_branch,
+        head_hash.as_str(),
+        new_hash.as_str(),
+        "cherry-pick",
+        &commit.message,
+    )?;
 
     Ok(CherryPickResponse {
-        source_commit: commit_hash[..16.min(commit_hash.len())].to_string(),
+        source_commit: commit_hash.short(),
         new_commit: new_hash.short(),
-        files_changed: changed_files.len(),
+        files_changed: changed_files,
         message: format!(
             "Cherry-picked {} as {}",
-            &commit_hash[..16.min(commit_hash.len())],
+            commit_hash.short(),
             new_hash.short()
         ),
     })
 }
 
-fn load_tree_files(
-    store: &ObjectStore,
-    tree_hash: &ObjectHash,
-) -> Result<std::collections::HashMap<String, (String, String)>, String> {
-    let tree = match store.read(tree_hash)? {
-        Object::Tree(t) => t,
-        _ => return Err("Not a tree".into()),
-    };
-    let mut files = std::collections::HashMap::new();
-    for entry in &tree.entries {
-        files.insert(
-            entry.name.clone(),
-            (entry.hash.to_string(), entry.mode.clone()),
-        );
-    }
-    Ok(files)
-}
-
-fn resolve_rev(
-    repo_root: &std::path::Path,
-    target: &str,
-) -> Result<String, crate::errors::LitError> {
-    if target.starts_with("HEAD~") || target.starts_with("HEAD^") {
-        let count: usize = target[5..].parse().unwrap_or(1);
-        let mut current = read_head(repo_root)?;
-        let store = ObjectStore::new(repo_root);
-        for _ in 0..count {
-            let hash = ObjectHash::from_hex(current);
-            let commit = match store.read(&hash)? {
-                Object::Commit(c) => c,
-                _ => return Err("Not a commit in history".into()),
-            };
-            current = commit
-                .parents
-                .first()
-                .ok_or("No parent commit")?
-                .to_string();
-        }
-        return Ok(current);
-    }
-    if target == "HEAD" {
-        return Ok(read_head(repo_root)?);
-    }
-    if let Ok(hash) = crate::core::read_ref(repo_root, &format!("heads/{}", target)) {
-        return Ok(hash);
-    }
-    if let Ok(hash) = crate::core::read_ref(repo_root, &format!("tags/{}", target)) {
-        return Ok(hash);
-    }
-    if target.len() >= 16 && target.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(target.to_string());
-    }
-    Err(format!("Cannot resolve '{}' to a commit", target).into())
+fn count_changed_paths(
+    old: &std::collections::HashMap<String, crate::core::TreeEntry>,
+    new: &std::collections::HashMap<String, crate::core::TreeEntry>,
+) -> usize {
+    let all: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    all.into_iter()
+        .filter(|path| match (old.get(*path), new.get(*path)) {
+            (Some(a), Some(b)) => a.hash != b.hash || a.mode != b.mode,
+            (None, None) => false,
+            _ => true,
+        })
+        .count()
 }

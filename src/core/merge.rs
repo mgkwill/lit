@@ -506,6 +506,139 @@ pub(crate) fn build_flat_tree(
     crate::core::trees::build_flat_tree(store, entries)
 }
 
+/// Returns `true` if `bytes` is valid UTF-8 text without NUL bytes.
+pub fn is_valid_utf8_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
+/// Returns `true` if `text` contains standard conflict marker lines (`<<<<<<<`, `=======`, `>>>>>>>`).
+pub fn has_conflict_markers(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        line == "<<<<<<<"
+            || line.starts_with("<<<<<<< ")
+            || line == "======="
+            || line == ">>>>>>>"
+            || line.starts_with(">>>>>>> ")
+    })
+}
+
+/// Render a 3-way merge of UTF-8 text with `<<<<<<<` / `=======` / `>>>>>>>` conflict markers.
+pub fn render_file_conflict_markers(
+    base_text: &str,
+    ours_text: &str,
+    theirs_text: &str,
+    ours_label: &str,
+    theirs_label: &str,
+) -> String {
+    let base: Vec<&str> = base_text.split_inclusive('\n').collect();
+    let ours: Vec<&str> = ours_text.split_inclusive('\n').collect();
+    let theirs: Vec<&str> = theirs_text.split_inclusive('\n').collect();
+
+    let left = edits(&base, &ours);
+    let right = edits(&base, &theirs);
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    let mut out = String::new();
+    let mut offset = 0;
+
+    let push_section = |out: &mut String, lines: &[String]| {
+        for line in lines {
+            out.push_str(line);
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    };
+
+    while let (Some(ours_edit), Some(theirs_edit)) = (left.peek(), right.peek()) {
+        let ours_first = (ours_edit.start, ours_edit.end) <= (theirs_edit.start, theirs_edit.end);
+        let (first, other) = if ours_first {
+            (&mut left, &mut right)
+        } else {
+            (&mut right, &mut left)
+        };
+        let edit = first.next().expect("peeked edit");
+        let next = other.peek().expect("peeked edit");
+        if &edit == next {
+            other.next();
+        } else if next.start < edit.end
+            || (edit.start == edit.end && next.start == next.end && edit.start == next.start)
+        {
+            let next = other.next().expect("peeked overlapping edit");
+            let start = edit.start;
+            let mut end = edit.end.max(next.end);
+            let mut first_group = vec![edit];
+            let mut other_group = vec![next];
+            loop {
+                if first.peek().is_some_and(|e| e.start < end) {
+                    let e = first.next().expect("peeked overlapping edit");
+                    end = end.max(e.end);
+                    first_group.push(e);
+                } else if other.peek().is_some_and(|e| e.start < end) {
+                    let e = other.next().expect("peeked overlapping edit");
+                    end = end.max(e.end);
+                    other_group.push(e);
+                } else {
+                    break;
+                }
+            }
+            for line in &base[offset..start] {
+                out.push_str(line);
+            }
+            let (ours_group, theirs_group) = if ours_first {
+                (first_group, other_group)
+            } else {
+                (other_group, first_group)
+            };
+            let ours_lines = render_region_raw(&base, start, end, ours_group);
+            let theirs_lines = render_region_raw(&base, start, end, theirs_group);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("<<<<<<< {ours_label}\n"));
+            push_section(&mut out, &ours_lines);
+            out.push_str("=======\n");
+            push_section(&mut out, &theirs_lines);
+            out.push_str(&format!(">>>>>>> {theirs_label}\n"));
+            offset = end;
+            continue;
+        }
+        for line in &base[offset..edit.start] {
+            out.push_str(line);
+        }
+        for line in edit.lines {
+            out.push_str(&line);
+        }
+        offset = edit.end;
+    }
+    for edit in left.chain(right) {
+        for line in &base[offset..edit.start] {
+            out.push_str(line);
+        }
+        for line in edit.lines {
+            out.push_str(&line);
+        }
+        offset = edit.end;
+    }
+    for line in &base[offset..] {
+        out.push_str(line);
+    }
+    out
+}
+
+fn render_region_raw(base: &[&str], start: usize, end: usize, edits: Vec<Edit>) -> Vec<String> {
+    let mut region = Vec::new();
+    let mut offset = start;
+    for edit in edits {
+        region.extend(base[offset..edit.start].iter().map(|line| line.to_string()));
+        region.extend(edit.lines);
+        offset = edit.end;
+    }
+    region.extend(base[offset..end].iter().map(|line| line.to_string()));
+    region
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

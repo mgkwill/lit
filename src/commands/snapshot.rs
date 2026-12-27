@@ -1,10 +1,11 @@
+use crate::core::ignore::IgnoreMatcher;
+use crate::core::refs::{write_ref_cas_locked, ExpectedRef, HeadState};
+use crate::core::trees::build_tree_from_index;
 use crate::core::{
-    find_repo_root, get_current_branch, read_head, write_ref, Blob, Commit, Object, ObjectHash,
-    Tree,
+    find_repo_root, read_head_state, set_head_detached, Blob, Commit, Object, ObjectHash,
 };
 use crate::response::SnapshotResponse;
 use crate::storage::{Index, ObjectStore};
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -20,7 +21,7 @@ pub fn execute(
 }
 
 pub(super) fn execute_locked(
-    repo_root: &std::path::Path,
+    repo_root: &Path,
     message: String,
     author: Option<String>,
     metadata: Option<serde_json::Value>,
@@ -29,11 +30,13 @@ pub(super) fn execute_locked(
     let store = ObjectStore::new(repo_root);
     let mut index = Index::load(repo_root)?;
 
-    // Stage all files (like `lit add .`)
+    let head_state = read_head_state(repo_root)?;
+
+    // Stage all non-ignored files (like `lit add .`)
     let files_added = add_all_files(repo_root, &store, &mut index)?;
     index.save(repo_root)?;
 
-    if index.entries.is_empty() {
+    if index.entries.is_empty() && matches!(head_state, HeadState::Unborn { .. }) {
         return Err("Nothing to snapshot (no files in working directory)".into());
     }
 
@@ -46,13 +49,27 @@ pub(super) fn execute_locked(
             .unwrap_or_else(|_| "Unknown".to_string())
     };
 
-    // Build tree from index
-    let tree_hash = build_tree_from_index(&index, &store)?;
+    // Build canonical recursive tree from index
+    let tree_hash = build_tree_from_index(
+        &store,
+        index
+            .sorted_entries()
+            .into_iter()
+            .map(|e| (e.path.clone(), e.hash.clone(), e.mode.clone())),
+    )?;
 
-    // Get parent commit(s)
-    let parents = match read_head(repo_root) {
-        Ok(parent_hash) => vec![ObjectHash::from_hex(parent_hash)],
-        Err(_) => vec![],
+    let (parents, old_hash, branch_opt) = match &head_state {
+        HeadState::Unborn { branch } => (vec![], super::reflog::ZERO_HASH, Some(branch.as_str())),
+        HeadState::Attached { branch, target } => (
+            vec![ObjectHash::from_hex(target.clone())],
+            target.as_str(),
+            Some(branch.as_str()),
+        ),
+        HeadState::Detached { target } => (
+            vec![ObjectHash::from_hex(target.clone())],
+            target.as_str(),
+            None,
+        ),
     };
     let parent_str = parents.first().map(|p| p.to_string());
 
@@ -69,12 +86,35 @@ pub(super) fn execute_locked(
     let commit_object = Object::Commit(commit);
     let commit_hash = store.write(&commit_object)?;
 
-    // Update the current branch reference
-    let branch = get_current_branch(repo_root).unwrap_or_else(|_| "main".to_string());
-    write_ref(
+    match &head_state {
+        HeadState::Unborn { branch } => {
+            write_ref_cas_locked(
+                repo_root,
+                &format!("heads/{branch}"),
+                ExpectedRef::Absent,
+                commit_hash.as_str(),
+            )?;
+        }
+        HeadState::Attached { branch, target } => {
+            write_ref_cas_locked(
+                repo_root,
+                &format!("heads/{branch}"),
+                ExpectedRef::Exact(target.clone()),
+                commit_hash.as_str(),
+            )?;
+        }
+        HeadState::Detached { .. } => {
+            set_head_detached(repo_root, commit_hash.as_str())?;
+        }
+    }
+
+    super::reflog::record_head_move(
         repo_root,
-        &format!("heads/{}", branch),
+        branch_opt,
+        old_hash,
         commit_hash.as_str(),
+        "snapshot",
+        &message,
     )?;
 
     Ok(SnapshotResponse {
@@ -94,10 +134,23 @@ fn add_all_files(
     store: &ObjectStore,
     index: &mut Index,
 ) -> Result<usize, crate::errors::LitError> {
+    let ignore = IgnoreMatcher::load(repo_root).with_default_content_dirs();
     let mut count = 0usize;
     for entry in WalkDir::new(repo_root).into_iter().filter_entry(|e| {
-        let name = e.file_name().to_string_lossy();
-        !name.starts_with('.') && name != "target" && name != "node_modules"
+        if e.depth() == 0 {
+            return true;
+        }
+        let rel = e
+            .path()
+            .strip_prefix(repo_root)
+            .unwrap_or(e.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if e.file_type().is_dir() {
+            !ignore.should_prune_dir(&rel)
+        } else {
+            true
+        }
     }) {
         let entry = entry.map_err(|e| format!("Failed to read directory: {}", e))?;
         if entry.file_type().is_file() {
@@ -105,15 +158,18 @@ fn add_all_files(
             if path.starts_with(repo_root.join(".lit")) {
                 continue;
             }
-            let content =
-                fs::read(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-            let blob = Blob::new(content);
-            let hash = store.write(&Object::Blob(blob))?;
             let rel_path = path
                 .strip_prefix(repo_root)
                 .map_err(|e| format!("Path error: {}", e))?
                 .to_string_lossy()
                 .replace('\\', "/");
+            if ignore.is_ignored(&rel_path, false) {
+                continue;
+            }
+            let content =
+                fs::read(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+            let blob = Blob::new(content);
+            let hash = store.write(&Object::Blob(blob))?;
             let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
             let mode = crate::commands::status::regular_file_mode(&metadata);
             index.add(rel_path, hash.to_string(), mode.to_string());
@@ -121,67 +177,4 @@ fn add_all_files(
         }
     }
     Ok(count)
-}
-
-fn build_tree_from_index(
-    index: &Index,
-    store: &ObjectStore,
-) -> Result<ObjectHash, crate::errors::LitError> {
-    let mut tree_map: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
-
-    for entry in index.sorted_entries() {
-        let parts: Vec<&str> = entry.path.split('/').collect();
-        if parts.len() == 1 {
-            tree_map.entry("".to_string()).or_default().push((
-                parts[0].to_string(),
-                entry.hash.clone(),
-                entry.mode.clone(),
-            ));
-        } else {
-            let dir = parts[0].to_string();
-            tree_map.entry(dir).or_default().push((
-                parts[1..].join("/"),
-                entry.hash.clone(),
-                entry.mode.clone(),
-            ));
-        }
-    }
-
-    let mut root_tree = Tree::new();
-
-    if let Some(root_files) = tree_map.get("") {
-        for (name, hash, mode) in root_files {
-            root_tree.add_entry(
-                mode.clone(),
-                name.clone(),
-                ObjectHash::from_hex(hash.clone()),
-                "blob".to_string(),
-            );
-        }
-    }
-
-    for dir in tree_map.keys() {
-        if !dir.is_empty() {
-            let mut subtree = Tree::new();
-            if let Some(files) = tree_map.get(dir) {
-                for (name, hash, mode) in files {
-                    subtree.add_entry(
-                        mode.clone(),
-                        name.clone(),
-                        ObjectHash::from_hex(hash.clone()),
-                        "blob".to_string(),
-                    );
-                }
-            }
-            let subtree_hash = store.write(&Object::Tree(subtree))?;
-            root_tree.add_entry(
-                "040000".to_string(),
-                dir.clone(),
-                subtree_hash,
-                "tree".to_string(),
-            );
-        }
-    }
-
-    store.write(&Object::Tree(root_tree)).map_err(Into::into)
 }

@@ -799,8 +799,8 @@ fn mixed_merge(f: &Fixture) -> String {
     index.save(&f.repo).unwrap();
     f.run(&["commit", "-m", "topic"], "");
     f.run(&["checkout", "main"], "");
-    // Checkout leaves files that are absent on the destination branch.
-    fs::remove_dir_all(f.repo.join("new")).unwrap();
+    // Checkout automatically removes files absent on the destination branch.
+    assert!(!f.repo.join("new").exists());
     fs::write(f.repo.join("a"), "main\n").unwrap();
     fs::write(f.repo.join("lines"), "ONE\ntwo\nthree\nfour\n").unwrap();
     f.run(&["add", "a", "lines"], "");

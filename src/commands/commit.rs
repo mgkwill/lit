@@ -1,7 +1,8 @@
-use crate::core::{get_current_branch, read_head, write_ref, Commit, Object, ObjectHash, Tree};
+use crate::core::refs::{write_ref_cas_locked, ExpectedRef, HeadState};
+use crate::core::trees::build_tree_from_index;
+use crate::core::{read_head_state, set_head_detached, Commit, Object, ObjectHash};
 use crate::response::CommitResponse;
 use crate::storage::{Index, ObjectStore};
-use std::collections::HashMap;
 
 pub fn execute(
     message: String,
@@ -35,7 +36,13 @@ pub(super) fn execute_locked(
     let store = ObjectStore::new(repo_root);
     let index = Index::load(repo_root)?;
 
-    if index.entries.is_empty() {
+    // Read HEAD as a typed state so I/O, corruption, and decryption errors never
+    // masquerade as an initial commit or overwrite `main` when detached.
+    let head_state = read_head_state(repo_root)?;
+
+    // Reject empty staging on an unborn repository, while allowing empty-tree commits
+    // once a branch has history (e.g., after deleting the last tracked file).
+    if index.entries.is_empty() && matches!(head_state, HeadState::Unborn { .. }) {
         return Err("Nothing to commit (staging area is empty)".into());
     }
 
@@ -48,13 +55,27 @@ pub(super) fn execute_locked(
             .unwrap_or_else(|_| "Unknown".to_string())
     };
 
-    // Build tree from index
-    let tree_hash = build_tree_from_index(&index, &store)?;
+    // Build canonical recursive tree from index
+    let tree_hash = build_tree_from_index(
+        &store,
+        index
+            .sorted_entries()
+            .into_iter()
+            .map(|e| (e.path.clone(), e.hash.clone(), e.mode.clone())),
+    )?;
 
-    // Get parent commit(s)
-    let parents = match read_head(repo_root) {
-        Ok(parent_hash) => vec![ObjectHash::from_hex(parent_hash)],
-        Err(_) => vec![], // First commit
+    let (parents, old_hash, branch_opt) = match &head_state {
+        HeadState::Unborn { branch } => (vec![], super::reflog::ZERO_HASH, Some(branch.as_str())),
+        HeadState::Attached { branch, target } => (
+            vec![ObjectHash::from_hex(target.clone())],
+            target.as_str(),
+            Some(branch.as_str()),
+        ),
+        HeadState::Detached { target } => (
+            vec![ObjectHash::from_hex(target.clone())],
+            target.as_str(),
+            None,
+        ),
     };
 
     let parent_str = parents.first().map(|p| p.to_string());
@@ -70,13 +91,36 @@ pub(super) fn execute_locked(
     let commit_object = Object::Commit(commit);
     let commit_hash = store.write(&commit_object)?;
 
-    // Update the current branch reference
-    let branch = get_current_branch(repo_root).unwrap_or_else(|_| "main".to_string());
+    // Atomically update the active branch ref (with CAS) or detached HEAD.
+    match &head_state {
+        HeadState::Unborn { branch } => {
+            write_ref_cas_locked(
+                repo_root,
+                &format!("heads/{branch}"),
+                ExpectedRef::Absent,
+                commit_hash.as_str(),
+            )?;
+        }
+        HeadState::Attached { branch, target } => {
+            write_ref_cas_locked(
+                repo_root,
+                &format!("heads/{branch}"),
+                ExpectedRef::Exact(target.clone()),
+                commit_hash.as_str(),
+            )?;
+        }
+        HeadState::Detached { .. } => {
+            set_head_detached(repo_root, commit_hash.as_str())?;
+        }
+    }
 
-    write_ref(
+    super::reflog::record_head_move(
         repo_root,
-        &format!("heads/{}", branch),
+        branch_opt,
+        old_hash,
         commit_hash.as_str(),
+        "commit",
+        &message,
     )?;
 
     Ok(CommitResponse {
@@ -88,80 +132,4 @@ pub(super) fn execute_locked(
         message,
         timestamp,
     })
-}
-
-fn build_tree_from_index(
-    index: &Index,
-    store: &ObjectStore,
-) -> Result<ObjectHash, crate::errors::LitError> {
-    // Group files by directory
-    let mut tree_map: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
-
-    for entry in index.sorted_entries() {
-        let parts: Vec<&str> = entry.path.split('/').collect();
-
-        if parts.len() == 1 {
-            // Root level file
-            tree_map.entry("".to_string()).or_default().push((
-                parts[0].to_string(),
-                entry.hash.clone(),
-                entry.mode.clone(),
-            ));
-        } else {
-            // Nested file
-            let dir = parts[0].to_string();
-            tree_map.entry(dir).or_default().push((
-                parts[1..].join("/"),
-                entry.hash.clone(),
-                entry.mode.clone(),
-            ));
-        }
-    }
-
-    // Build root tree
-    let mut root_tree = Tree::new();
-
-    if let Some(root_files) = tree_map.get("") {
-        for (name, hash, mode) in root_files {
-            root_tree.add_entry(
-                mode.clone(),
-                name.clone(),
-                ObjectHash::from_hex(hash.clone()),
-                "blob".to_string(),
-            );
-        }
-    }
-
-    // Add subdirectories
-    for dir in tree_map.keys() {
-        if !dir.is_empty() {
-            // Create subtree (simplified - doesn't handle deep nesting)
-            let mut subtree = Tree::new();
-
-            if let Some(files) = tree_map.get(dir) {
-                for (name, hash, mode) in files {
-                    subtree.add_entry(
-                        mode.clone(),
-                        name.clone(),
-                        ObjectHash::from_hex(hash.clone()),
-                        "blob".to_string(),
-                    );
-                }
-            }
-
-            let subtree_object = Object::Tree(subtree);
-            let subtree_hash = store.write(&subtree_object)?;
-
-            root_tree.add_entry(
-                "040000".to_string(),
-                dir.clone(),
-                subtree_hash,
-                "tree".to_string(),
-            );
-        }
-    }
-
-    // Write root tree
-    let tree_object = Object::Tree(root_tree);
-    store.write(&tree_object).map_err(Into::into)
 }
