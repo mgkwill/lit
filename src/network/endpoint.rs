@@ -575,7 +575,11 @@ impl TypedEndpoint {
                     // and strip any embedded userinfo from the authority so credentials
                     // are never emitted into audit logs or errors.
                     let (without_qf, _) = strip_query_and_fragment(after_scheme);
-                    let (host, raw_path) = if without_qf.starts_with('/') {
+                    let is_windows_drive = without_qf.len() >= 3
+                        && without_qf.as_bytes()[0].is_ascii_alphabetic()
+                        && without_qf.as_bytes()[1] == b':'
+                        && matches!(without_qf.as_bytes()[2], b'/' | b'\\');
+                    let (host, raw_path) = if without_qf.starts_with('/') || is_windows_drive {
                         (None, without_qf)
                     } else if let Some(slash) = without_qf.find('/') {
                         let authority = &without_qf[..slash];
