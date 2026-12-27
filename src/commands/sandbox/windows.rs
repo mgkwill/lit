@@ -439,7 +439,7 @@ pub(super) fn execute_with_job_object(
             io::Error::last_os_error()
         )));
     }
-    let mut startup = StartupInfoExW {
+    let startup = StartupInfoExW {
         startup_info: startup_base,
         lp_attribute_list: attr_ptr,
     };
