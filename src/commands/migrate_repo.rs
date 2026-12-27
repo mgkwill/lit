@@ -165,7 +165,16 @@ fn rollback(original: &Path, migrated: &Path, archive: &Path) -> Result<Response
     }
     let receipt = repository_format::read(&migrated)?
         .ok_or_else(|| LitError::repository("Migrated repository has no migration receipt"))?;
-    if fingerprint(&original)? != receipt {
+    let current = fingerprint(&original)?;
+    // Preserve compatibility with pre-Wave-3B v1 receipts that hashed a
+    // pre-existing regular `.lit/index.cache` file.
+    let matches_legacy = current != receipt
+        && original
+            .join(".lit/index.cache")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        && fingerprint_with_cache(&original, true)? == receipt;
+    if current != receipt && !matches_legacy {
         return Err(LitError::repository(
             "Original repository differs from the migration snapshot",
         ));
@@ -255,10 +264,14 @@ fn path_digest(path: &Path) -> String {
 }
 
 fn fingerprint(source: &Path) -> Result<Receipt, LitError> {
+    fingerprint_with_cache(source, false)
+}
+
+fn fingerprint_with_cache(source: &Path, include_index_cache: bool) -> Result<Receipt, LitError> {
     Ok(Receipt {
         version: repository_format::VERSION,
         original_path_sha256: path_digest(source),
-        source_sha256: snapshot(source, None)?,
+        source_sha256: snapshot_inner(source, None, include_index_cache)?,
     })
 }
 
@@ -521,6 +534,14 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 fn snapshot(root: &Path, destination: Option<&Path>) -> Result<String, LitError> {
+    snapshot_inner(root, destination, false)
+}
+
+fn snapshot_inner(
+    root: &Path,
+    destination: Option<&Path>,
+    include_index_cache: bool,
+) -> Result<String, LitError> {
     let mut hasher = Sha256::new();
     hasher.update(b"lit-repository-snapshot-v1\0");
     let mut dirs = Vec::new();
@@ -536,7 +557,7 @@ fn snapshot(root: &Path, destination: Option<&Path>) -> Result<String, LitError>
         // read-only `status`/`diff` on the source repo does not invalidate the
         // rollback receipt. Symlinks, directories, or special files at this
         // path are still hashed/rejected.
-        if kind.is_file() && name == Path::new(".lit/index.cache") {
+        if !include_index_cache && kind.is_file() && name == Path::new(".lit/index.cache") {
             continue;
         }
         let mode = path.symlink_metadata()?.permissions().mode() & 0o777;
@@ -625,5 +646,12 @@ mod tests {
         fs::remove_file(lit_dir.join("index.cache")).unwrap();
         symlink(root.path().join("hello.txt"), lit_dir.join("index.cache")).unwrap();
         assert!(snapshot(root.path(), None).is_err());
+
+        // Legacy receipt compatibility: snapshot_inner(..., true) differs from base
+        // when a regular `.lit/index.cache` is present, allowing pre-Wave-3B receipts.
+        fs::remove_file(lit_dir.join("index.cache")).unwrap();
+        fs::write(lit_dir.join("index.cache"), b"legacy-cache").unwrap();
+        assert_ne!(snapshot_inner(root.path(), None, true).unwrap(), base);
+        assert_eq!(snapshot_inner(root.path(), None, false).unwrap(), base);
     }
 }

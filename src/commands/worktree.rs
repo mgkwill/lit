@@ -911,6 +911,7 @@ pub(super) fn publish_new_directory(source: &Path, target: &Path) -> Result<(), 
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(super) fn publish_new_directory(source: &Path, target: &Path) -> Result<(), LitError> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;

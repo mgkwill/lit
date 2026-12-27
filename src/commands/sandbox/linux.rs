@@ -38,6 +38,10 @@ const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
 // ABI v3 (Linux 6.2+)
 const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 
+/// Require Landlock ABI >= 3 so `REFER` and `TRUNCATE` are enforced alongside
+/// the base v1 filesystem access rights.
+const MIN_LANDLOCK_ABI: i64 = 3;
+
 const RO_SYSTEM_PATHS: &[&str] = &[
     "/usr/bin",
     "/usr/lib",
@@ -67,6 +71,12 @@ struct SockFprog {
     filter: *const [u8; 8],
 }
 
+enum BwrapAttempt {
+    Ran(super::CommandOutcome),
+    UnavailableBeforeLaunch(String),
+    Ambiguous(LitError),
+}
+
 pub(super) fn execute_strict(
     root: &Path,
     cmd: &[String],
@@ -79,7 +89,7 @@ pub(super) fn execute_strict(
 
     let bwrap_error = match find_trusted_bwrap() {
         Some(launcher) => match execute_bwrap(launcher, root, cmd, env, options) {
-            Ok(outcome) => {
+            BwrapAttempt::Ran(outcome) => {
                 let mut enforced = vec![
                     "environment-scrub".into(),
                     "filesystem-isolation".into(),
@@ -92,7 +102,11 @@ pub(super) fn execute_strict(
                     controls_unenforced: Vec::new(),
                 });
             }
-            Err(err) => err.to_string(),
+            BwrapAttempt::Ambiguous(err) => {
+                // Never retry the payload on another backend if bwrap may have launched it.
+                return Err(err);
+            }
+            BwrapAttempt::UnavailableBeforeLaunch(msg) => msg,
         },
         None => {
             "Linux strict mode requires a trusted, non-setuid Bubblewrap (bwrap) in /usr/bin or /bin"
@@ -100,9 +114,8 @@ pub(super) fn execute_strict(
         }
     };
 
-    // Fallback for container environments (e.g., Docker/K8s CI) where bwrap or
-    // unprivileged user namespaces are unavailable. Bubblewrap never emitted
-    // STRICT_READY when returning Err above, so the payload has not run yet.
+    // Fallback strictly for container environments where bwrap is missing or
+    // unambiguously refused namespace setup before printing STRICT_READY.
     match execute_landlock_fallback(root, cmd, env, options) {
         Ok((outcome, abi)) => {
             let mut enforced = vec![
@@ -134,10 +147,10 @@ fn append_limit_controls(options: &super::RunOptions, enforced: &mut Vec<String>
         enforced.push("timeout".into());
     }
     if options.max_memory_mb.is_some() {
-        enforced.push("memory-limit".into());
+        enforced.push("memory-limit-per-process-rlimit-as".into());
     }
     if options.max_pids.is_some() {
-        enforced.push("pid-limit".into());
+        enforced.push("pid-limit-per-uid-rlimit-nproc".into());
     }
 }
 
@@ -155,15 +168,25 @@ fn execute_bwrap(
     cmd: &[String],
     env: &HashMap<String, String>,
     options: &super::RunOptions,
-) -> Result<super::CommandOutcome, LitError> {
-    let max_memory_bytes = options.max_memory_bytes()?;
+) -> BwrapAttempt {
+    let max_memory_bytes = match options.max_memory_bytes() {
+        Ok(bytes) => bytes,
+        Err(e) => return BwrapAttempt::Ambiguous(e),
+    };
     let max_pids = options.max_pids;
 
-    let mut filter = tempfile::tempfile().map_err(setup_error)?;
+    let mut filter = match tempfile::tempfile() {
+        Ok(f) => f,
+        Err(e) => return BwrapAttempt::UnavailableBeforeLaunch(setup_error(e).to_string()),
+    };
     for instruction in network_filter() {
-        filter.write_all(&instruction).map_err(setup_error)?;
+        if let Err(e) = filter.write_all(&instruction) {
+            return BwrapAttempt::UnavailableBeforeLaunch(setup_error(e).to_string());
+        }
     }
-    filter.rewind().map_err(setup_error)?;
+    if let Err(e) = filter.rewind() {
+        return BwrapAttempt::UnavailableBeforeLaunch(setup_error(e).to_string());
+    }
     let fd = filter.as_raw_fd();
 
     let mut command = Command::new(launcher);
@@ -221,16 +244,44 @@ fn execute_bwrap(
             {
                 return Err(io::Error::last_os_error());
             }
-            apply_linux_rlimits(max_memory_bytes, max_pids)?;
+            super::apply_unix_rlimits(max_memory_bytes, max_pids)?;
             Ok(())
         });
     }
-    let outcome =
-        super::run_command_with_timeout(&mut command, options.timeout_secs).map_err(setup_error)?;
+    let outcome = match super::run_command_with_timeout(&mut command, options.timeout_secs, true) {
+        Ok(outcome) => outcome,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return BwrapAttempt::UnavailableBeforeLaunch(setup_error(e).to_string());
+        }
+        Err(e) => return BwrapAttempt::Ambiguous(setup_error(e)),
+    };
     if outcome.timed_out {
-        return Ok(outcome);
+        return BwrapAttempt::Ran(super::strip_strict_ready_if_present(outcome));
     }
-    super::strict_output_outcome(outcome, "Linux Bubblewrap")
+    match super::strict_output_outcome(outcome, "Linux Bubblewrap") {
+        Ok(verified) => BwrapAttempt::Ran(verified),
+        Err(err) => {
+            let msg = err.to_string();
+            let lower = msg.to_ascii_lowercase();
+            // Only fall back when bwrap clearly failed at namespace/setup time
+            // (before executing the payload), never on ambiguous runtime errors.
+            if lower.contains("namespace")
+                || lower.contains("unshare")
+                || lower.contains("operation not permitted")
+                || lower.contains("permission denied")
+                || lower.contains("no permissions")
+            {
+                BwrapAttempt::UnavailableBeforeLaunch(msg)
+            } else {
+                BwrapAttempt::Ambiguous(err)
+            }
+        }
+    }
 }
 
 fn execute_landlock_fallback(
@@ -242,7 +293,7 @@ fn execute_landlock_fallback(
     let max_memory_bytes = options.max_memory_bytes()?;
     let max_pids = options.max_pids;
 
-    // 1. Probe Landlock ABI version before touching anything.
+    // 1. Require Landlock ABI >= 3 so REFER and TRUNCATE are fully enforced.
     let abi = probe_landlock_abi()?;
     let ruleset_fd = build_landlock_ruleset(root, abi)?;
     let ruleset_raw_fd = ruleset_fd.as_raw_fd();
@@ -306,16 +357,16 @@ fn execute_landlock_fallback(
             }
 
             // Apply resource limits last so setup syscalls are unaffected.
-            apply_linux_rlimits(max_memory_bytes, max_pids)?;
+            super::apply_unix_rlimits(max_memory_bytes, max_pids)?;
             Ok(())
         });
     }
 
-    let outcome = super::run_command_with_timeout(&mut command, options.timeout_secs)
+    let outcome = super::run_command_with_timeout(&mut command, options.timeout_secs, true)
         .map_err(|e| unavailable(&format!("Cannot start Linux Landlock sandbox: {e}")))?;
     drop(ruleset_fd);
     if outcome.timed_out {
-        return Ok((outcome, abi));
+        return Ok((super::strip_strict_ready_if_present(outcome), abi));
     }
     let verified = super::strict_output_outcome(outcome, "Linux Landlock+seccomp")?;
     Ok((verified, abi))
@@ -335,16 +386,21 @@ fn probe_landlock_abi() -> Result<i64, LitError> {
     if abi < 1 {
         let err = io::Error::last_os_error();
         return Err(unavailable(&format!(
-            "Landlock ABI >= 1 not supported by kernel: {err}"
+            "Landlock ABI >= {MIN_LANDLOCK_ABI} not supported by kernel: {err}"
+        )));
+    }
+    if (abi as i64) < MIN_LANDLOCK_ABI {
+        return Err(unavailable(&format!(
+            "Landlock ABI {abi} lacks REFER/TRUNCATE enforcement (requires ABI >= {MIN_LANDLOCK_ABI})"
         )));
     }
     Ok(abi as i64)
 }
 
-fn build_landlock_ruleset(root: &Path, abi: i64) -> Result<OwnedFd, LitError> {
+fn build_landlock_ruleset(root: &Path, _abi: i64) -> Result<OwnedFd, LitError> {
     use std::os::fd::FromRawFd;
 
-    let mut handled_fs = LANDLOCK_ACCESS_FS_EXECUTE
+    let handled_fs = LANDLOCK_ACCESS_FS_EXECUTE
         | LANDLOCK_ACCESS_FS_WRITE_FILE
         | LANDLOCK_ACCESS_FS_READ_FILE
         | LANDLOCK_ACCESS_FS_READ_DIR
@@ -356,13 +412,9 @@ fn build_landlock_ruleset(root: &Path, abi: i64) -> Result<OwnedFd, LitError> {
         | LANDLOCK_ACCESS_FS_MAKE_SOCK
         | LANDLOCK_ACCESS_FS_MAKE_FIFO
         | LANDLOCK_ACCESS_FS_MAKE_BLOCK
-        | LANDLOCK_ACCESS_FS_MAKE_SYM;
-    if abi >= 2 {
-        handled_fs |= LANDLOCK_ACCESS_FS_REFER;
-    }
-    if abi >= 3 {
-        handled_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
-    }
+        | LANDLOCK_ACCESS_FS_MAKE_SYM
+        | LANDLOCK_ACCESS_FS_REFER
+        | LANDLOCK_ACCESS_FS_TRUNCATE;
 
     let attr = LandlockRulesetAttr {
         handled_access_fs: handled_fs,
@@ -386,7 +438,7 @@ fn build_landlock_ruleset(root: &Path, abi: i64) -> Result<OwnedFd, LitError> {
     let ruleset_fd = unsafe { OwnedFd::from_raw_fd(raw_fd as i32) };
 
     // Sandbox workspace root: full normal file/dir/symlink access, no device/socket/fifo creation.
-    let mut workspace_access = LANDLOCK_ACCESS_FS_EXECUTE
+    let workspace_access = LANDLOCK_ACCESS_FS_EXECUTE
         | LANDLOCK_ACCESS_FS_WRITE_FILE
         | LANDLOCK_ACCESS_FS_READ_FILE
         | LANDLOCK_ACCESS_FS_READ_DIR
@@ -394,13 +446,9 @@ fn build_landlock_ruleset(root: &Path, abi: i64) -> Result<OwnedFd, LitError> {
         | LANDLOCK_ACCESS_FS_REMOVE_FILE
         | LANDLOCK_ACCESS_FS_MAKE_DIR
         | LANDLOCK_ACCESS_FS_MAKE_REG
-        | LANDLOCK_ACCESS_FS_MAKE_SYM;
-    if abi >= 2 {
-        workspace_access |= LANDLOCK_ACCESS_FS_REFER;
-    }
-    if abi >= 3 {
-        workspace_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
-    }
+        | LANDLOCK_ACCESS_FS_MAKE_SYM
+        | LANDLOCK_ACCESS_FS_REFER
+        | LANDLOCK_ACCESS_FS_TRUNCATE;
     add_path_beneath(ruleset_fd.as_raw_fd(), root, workspace_access, false)?;
 
     // Minimal read-only system executables and shared libraries.
@@ -428,10 +476,8 @@ fn build_landlock_ruleset(root: &Path, abi: i64) -> Result<OwnedFd, LitError> {
     }
 
     // Minimal character devices needed by standard runtimes.
-    let mut dev_null_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
-    if abi >= 3 {
-        dev_null_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
-    }
+    let dev_null_access =
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
     if Path::new("/dev/null").exists() {
         add_path_beneath(
             ruleset_fd.as_raw_fd(),
@@ -496,30 +542,6 @@ fn add_path_beneath(
             "landlock_add_rule failed for {}: {saved_err}",
             path.display()
         )));
-    }
-    Ok(())
-}
-
-fn apply_linux_rlimits(max_memory_bytes: Option<u64>, max_pids: Option<u64>) -> io::Result<()> {
-    if let Some(bytes) = max_memory_bytes {
-        let limit = libc::rlimit {
-            rlim_cur: bytes as libc::rlim_t,
-            rlim_max: bytes as libc::rlim_t,
-        };
-        // SAFETY: `limit` is initialized and `setrlimit` is async-signal-safe.
-        if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    if let Some(pids) = max_pids {
-        let limit = libc::rlimit {
-            rlim_cur: pids as libc::rlim_t,
-            rlim_max: pids as libc::rlim_t,
-        };
-        // SAFETY: `limit` is initialized and `setrlimit` is async-signal-safe.
-        if unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
     }
     Ok(())
 }

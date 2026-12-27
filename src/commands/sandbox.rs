@@ -2,9 +2,9 @@ use crate::errors::{ErrorCode, LitError};
 use crate::response::SandboxResponse;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -45,14 +45,21 @@ const STRICT_READY: &[u8] = b"__lit_sandbox_ready__\n";
 const STRICT_BOOTSTRAP: &str = r#"case "$1" in -*) exit 125;; esac; printf '%s
 ' '__lit_sandbox_ready__' || exit 125; exec "$@""#;
 
-/// Metadata file placed inside every sandbox root.
+/// Marker metadata file placed inside every sandbox root (untrusted for diff/apply).
 const SANDBOX_META: &str = ".sandbox.toml";
 
-/// Directories skipped when copying a source tree into a sandbox.
+/// Directories skipped when descending into source/sandbox trees (depth > 0 only).
 const SKIP_DIRS: &[&str] = &[".lit", ".git", ".hg", "node_modules", "target"];
 
 /// Timeout exit code (matches GNU `timeout`).
 const TIMEOUT_EXIT_CODE: i32 = 124;
+
+/// Maximum captured bytes per output stream (prevents supervising OOM).
+const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const TRUNCATION_NOTICE: &[u8] = b"\n[output truncated at 16 MiB]\n";
+
+/// Maximum symlink indirection hops when validating chained symlinks.
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Options controlling sandbox execution isolation and resource caps.
 #[derive(Debug, Default, Clone, Copy)]
@@ -65,11 +72,22 @@ pub struct RunOptions {
 
 impl RunOptions {
     fn validate(&self) -> Result<(), LitError> {
-        if self.timeout_secs == Some(0) {
-            return Err(LitError::with_code(
-                ErrorCode::InvalidInput,
-                "timeout must be at least 1 second",
-            ));
+        if let Some(secs) = self.timeout_secs {
+            if secs == 0 {
+                return Err(LitError::with_code(
+                    ErrorCode::InvalidInput,
+                    "timeout must be at least 1 second",
+                ));
+            }
+            if Instant::now()
+                .checked_add(Duration::from_secs(secs))
+                .is_none()
+            {
+                return Err(LitError::with_code(
+                    ErrorCode::InvalidInput,
+                    "timeout exceeds representable deadline",
+                ));
+            }
         }
         if self.max_memory_mb == Some(0) {
             return Err(LitError::with_code(
@@ -119,6 +137,19 @@ struct SandboxMetadata {
     name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TreeEntry {
+    File {
+        sha256: String,
+        size: u64,
+        exec: bool,
+    },
+    Symlink {
+        target: String,
+    },
+}
+
 /// SECURITY: Validate sandbox name to prevent path traversal.
 /// Only allows alphanumeric characters, hyphens, underscores, and dots.
 /// Rejects empty names, names starting with a dot, and any path separators.
@@ -150,25 +181,114 @@ fn sandbox_base(repo_root: &Path) -> PathBuf {
     repo_root.join(".lit").join("sandboxes")
 }
 
+/// Authoritative metadata directory stored OUTSIDE the writable sandbox tree.
+fn sandbox_meta_dir(repo_root: &Path) -> PathBuf {
+    repo_root.join(".lit").join("sandbox-meta")
+}
+
+fn sandbox_auth_meta_path(repo_root: &Path, name: &str) -> PathBuf {
+    sandbox_meta_dir(repo_root).join(format!("{name}.toml"))
+}
+
+fn sandbox_manifest_path(repo_root: &Path, name: &str) -> PathBuf {
+    sandbox_meta_dir(repo_root).join(format!("{name}.manifest.json"))
+}
+
 /// Resolve the sandbox root for a given name.
 fn sandbox_dir(repo_root: &Path, name: &str) -> PathBuf {
     sandbox_base(repo_root).join(name)
 }
 
-fn read_sandbox_meta(sb_dir: &Path) -> Result<SandboxMetadata, LitError> {
-    let meta_path = sb_dir.join(SANDBOX_META);
-    let content = fs::read_to_string(&meta_path)
-        .map_err(|e| LitError::io(format!("failed to read sandbox metadata: {e}")))?;
-    toml::from_str(&content)
-        .map_err(|e| LitError::config(format!("failed to parse sandbox metadata: {e}")))
-}
-
-fn write_sandbox_meta(sb_dir: &Path, meta: &SandboxMetadata) -> Result<(), LitError> {
+fn serialize_sandbox_meta(meta: &SandboxMetadata) -> Result<String, LitError> {
     let body = toml::to_string_pretty(meta)
         .map_err(|e| LitError::io(format!("failed to serialize sandbox metadata: {e}")))?;
-    let serialized = format!("# Lit sandbox metadata\n{body}");
-    fs::write(sb_dir.join(SANDBOX_META), serialized)
-        .map_err(|e| LitError::io(format!("failed to write sandbox metadata: {e}")))
+    Ok(format!("# Lit sandbox metadata\n{body}"))
+}
+
+fn write_exclusive_regular(path: &Path, bytes: &[u8]) -> Result<(), LitError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| LitError::io(format!("failed to write {}: {e}", path.display())))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| LitError::io(format!("failed to sync {}: {e}", path.display())))
+}
+
+fn read_regular_file(path: &Path) -> Result<String, LitError> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(LitError::with_code(
+                ErrorCode::InvalidInput,
+                format!("expected regular file at '{}'", path.display()),
+            ));
+        }
+        Err(e) => {
+            return Err(LitError::io(format!(
+                "failed to inspect '{}': {e}",
+                path.display()
+            )));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| LitError::io(format!("failed to open '{}': {e}", path.display())))?;
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|e| LitError::io(format!("failed to read '{}': {e}", path.display())))?;
+    Ok(content)
+}
+
+fn read_authoritative_meta(
+    repo_root: &Path,
+    name: &str,
+) -> Result<(SandboxMetadata, BTreeMap<PathBuf, TreeEntry>), LitError> {
+    let repo = repo_root
+        .canonicalize()
+        .map_err(|e| LitError::io(format!("cannot resolve repository path: {e}")))?;
+    let meta_dir = sandbox_meta_dir(&repo);
+    for dir in [repo.join(".lit"), meta_dir.clone()] {
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            _ => {
+                return Err(LitError::with_code(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "authoritative sandbox metadata directory '{}' is missing or invalid",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let meta_raw = read_regular_file(&sandbox_auth_meta_path(&repo, name))?;
+    let meta: SandboxMetadata = toml::from_str(&meta_raw)
+        .map_err(|e| LitError::config(format!("failed to parse sandbox metadata: {e}")))?;
+    if meta.name != name {
+        return Err(LitError::with_code(
+            ErrorCode::InvalidInput,
+            "sandbox metadata name does not match requested sandbox",
+        ));
+    }
+    let manifest_raw = read_regular_file(&sandbox_manifest_path(&repo, name))?;
+    let manifest: BTreeMap<PathBuf, TreeEntry> = serde_json::from_str(&manifest_raw)
+        .map_err(|e| LitError::config(format!("failed to parse sandbox baseline manifest: {e}")))?;
+    Ok((meta, manifest))
 }
 
 // ── public entry points ────────────────────────────────────────────
@@ -191,6 +311,18 @@ pub fn execute_init(name: Option<String>) -> Result<SandboxResponse, LitError> {
         name.unwrap_or_else(|| format!("sandbox-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
     validate_sandbox_name(&name)?;
 
+    // Reject source trees containing `.sandbox.toml` symlink/file collisions up front.
+    let reserved = source.join(SANDBOX_META);
+    if reserved.symlink_metadata().is_ok() {
+        return Err(LitError::with_code(
+            ErrorCode::InvalidInput,
+            format!(
+                "source directory contains reserved sandbox metadata name '{SANDBOX_META}'; \
+                 remove or rename it before creating a sandbox"
+            ),
+        ));
+    }
+
     let sb_dir = sandbox_dir(&repo_root, &name);
     if sb_dir.exists() {
         return Err(LitError::general(format!(
@@ -199,23 +331,76 @@ pub fn execute_init(name: Option<String>) -> Result<SandboxResponse, LitError> {
             sb_dir.display()
         )));
     }
+    let meta_dir = sandbox_meta_dir(&repo_root);
+    let auth_meta = sandbox_auth_meta_path(&repo_root, &name);
+    let auth_manifest = sandbox_manifest_path(&repo_root, &name);
+    if auth_meta.symlink_metadata().is_ok() || auth_manifest.symlink_metadata().is_ok() {
+        return Err(LitError::general(format!(
+            "metadata for sandbox '{}' already exists",
+            name
+        )));
+    }
+
     fs::create_dir_all(&sb_dir)
         .map_err(|e| LitError::io(format!("failed to create sandbox dir: {e}")))?;
-
-    // Copy the source tree (skip .lit/ and sandbox dir itself), preserving symlinks.
-    if let Err(err) = copy_tree(&source, &sb_dir, &repo_root) {
+    if let Err(err) = fs::create_dir_all(&meta_dir) {
         let _ = fs::remove_dir_all(&sb_dir);
+        return Err(LitError::io(format!(
+            "failed to create sandbox metadata dir: {err}"
+        )));
+    }
+
+    let cleanup = |sb: &Path, am: &Path, mf: &Path| {
+        let _ = fs::remove_dir_all(sb);
+        let _ = fs::remove_file(am);
+        let _ = fs::remove_file(mf);
+    };
+
+    // Copy the source tree (skip .lit/, hidden VCS dirs, and reserved metadata filename),
+    // preserving symlinks and returning WalkDir errors explicitly.
+    if let Err(err) = copy_tree(&source, &sb_dir, &repo_root) {
+        cleanup(&sb_dir, &auth_meta, &auth_manifest);
         return Err(err);
     }
 
-    // Write escaped TOML sandbox metadata.
+    // Build initial baseline manifest from the copied sandbox so diff/apply are 3-way.
+    let (manifest, _) = match collect_sandbox_snapshot(&sb_dir, &repo_root) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            cleanup(&sb_dir, &auth_meta, &auth_manifest);
+            return Err(err);
+        }
+    };
+
     let meta = SandboxMetadata {
         created: chrono::Utc::now().to_rfc3339(),
         source: source.display().to_string(),
         name: name.clone(),
     };
-    if let Err(err) = write_sandbox_meta(&sb_dir, &meta) {
-        let _ = fs::remove_dir_all(&sb_dir);
+    let meta_bytes = match serialize_sandbox_meta(&meta) {
+        Ok(s) => s,
+        Err(err) => {
+            cleanup(&sb_dir, &auth_meta, &auth_manifest);
+            return Err(err);
+        }
+    };
+    let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
+        Ok(b) => b,
+        Err(err) => {
+            cleanup(&sb_dir, &auth_meta, &auth_manifest);
+            return Err(LitError::io(format!(
+                "failed to serialize sandbox manifest: {err}"
+            )));
+        }
+    };
+
+    // Write marker inside sandbox and authoritative metadata + manifest OUTSIDE
+    // the writable sandbox directory, both with O_EXCL + O_NOFOLLOW.
+    if let Err(err) = write_exclusive_regular(&sb_dir.join(SANDBOX_META), meta_bytes.as_bytes())
+        .and_then(|()| write_exclusive_regular(&auth_meta, meta_bytes.as_bytes()))
+        .and_then(|()| write_exclusive_regular(&auth_manifest, &manifest_bytes))
+    {
+        cleanup(&sb_dir, &auth_meta, &auth_manifest);
         return Err(err);
     }
 
@@ -329,15 +514,11 @@ fn run_unconfined(
     env: &HashMap<String, String>,
     options: &RunOptions,
 ) -> Result<(CommandOutcome, Vec<String>, Vec<String>), LitError> {
-    let mut command = Command::new(&cmd[0]);
-    command
-        .args(&cmd[1..])
-        .current_dir(sb_dir)
-        .env_clear()
-        .envs(env);
-
     let mut enforced = vec!["environment-scrub".into()];
+    #[cfg(not(windows))]
     let mut unenforced = vec!["filesystem-isolation".into(), "network-isolation".into()];
+    #[cfg(windows)]
+    let unenforced = vec!["filesystem-isolation".into(), "network-isolation".into()];
 
     #[cfg(windows)]
     {
@@ -350,27 +531,41 @@ fn run_unconfined(
                 enforced.push("timeout".into());
             }
             if options.max_memory_mb.is_some() {
-                enforced.push("memory-limit".into());
+                enforced.push("memory-limit-job".into());
             }
             if options.max_pids.is_some() {
-                enforced.push("pid-limit".into());
+                enforced.push("pid-limit-job".into());
             }
-            let outcome = windows::execute_with_job_object(&mut command, options)?;
+            let outcome = windows::execute_with_job_object(sb_dir, cmd, env, options)?;
             return Ok((outcome, enforced, unenforced));
         }
-        let outcome = run_command_with_timeout(&mut command, None)
+        let mut command = Command::new(&cmd[0]);
+        command
+            .args(&cmd[1..])
+            .current_dir(sb_dir)
+            .env_clear()
+            .envs(env);
+        let outcome = run_command_with_timeout(&mut command, None, false)
             .map_err(|e| LitError::io(format!("failed to spawn command: {e}")))?;
         return Ok((outcome, enforced, unenforced));
     }
 
     #[cfg(not(windows))]
     {
+        let mut command = Command::new(&cmd[0]);
+        command
+            .args(&cmd[1..])
+            .current_dir(sb_dir)
+            .env_clear()
+            .envs(env);
+        let mut use_pgrp = false;
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
 
             if options.timeout_secs.is_some() {
                 command.process_group(0);
+                use_pgrp = true;
                 enforced.push("timeout".into());
             }
 
@@ -381,7 +576,7 @@ fn run_unconfined(
             };
             if options.max_memory_mb.is_some() {
                 if cfg!(target_os = "linux") {
-                    enforced.push("memory-limit".into());
+                    enforced.push("memory-limit-per-process-rlimit-as".into());
                 } else {
                     unenforced.push("memory-limit (RLIMIT_AS unsupported on macOS)".into());
                 }
@@ -389,7 +584,7 @@ fn run_unconfined(
 
             let max_pids = options.max_pids;
             if max_pids.is_some() {
-                enforced.push("pid-limit".into());
+                enforced.push("pid-limit-per-uid-rlimit-nproc".into());
             }
 
             if max_memory_bytes.is_some() || max_pids.is_some() {
@@ -400,14 +595,17 @@ fn run_unconfined(
             }
         }
 
-        let outcome = run_command_with_timeout(&mut command, options.timeout_secs)
+        let outcome = run_command_with_timeout(&mut command, options.timeout_secs, use_pgrp)
             .map_err(|e| LitError::io(format!("failed to spawn command: {e}")))?;
         Ok((outcome, enforced, unenforced))
     }
 }
 
 #[cfg(unix)]
-fn apply_unix_rlimits(max_memory_bytes: Option<u64>, max_pids: Option<u64>) -> io::Result<()> {
+pub(super) fn apply_unix_rlimits(
+    max_memory_bytes: Option<u64>,
+    max_pids: Option<u64>,
+) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(bytes) = max_memory_bytes {
         let limit = libc::rlimit {
@@ -435,38 +633,68 @@ fn apply_unix_rlimits(max_memory_bytes: Option<u64>, max_pids: Option<u64>) -> i
     Ok(())
 }
 
+pub(super) fn read_bounded_stream<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let limit = MAX_OUTPUT_BYTES + 1;
+    let mut limited = reader.by_ref().take(limit as u64);
+    let _ = limited.read_to_end(&mut buf);
+    if buf.len() > MAX_OUTPUT_BYTES {
+        buf.truncate(MAX_OUTPUT_BYTES);
+        truncated = true;
+    }
+    // Continue draining to avoid SIGPIPE/blocking on noisy children when capped.
+    if truncated {
+        let mut sink = [0u8; 8192];
+        while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+        buf.extend_from_slice(TRUNCATION_NOTICE);
+    }
+    buf
+}
+
 pub(super) fn run_command_with_timeout(
     command: &mut Command,
     timeout_secs: Option<u64>,
+    kill_pgid_on_exit: bool,
 ) -> io::Result<CommandOutcome> {
+    let deadline = match timeout_secs {
+        Some(s) => Some(
+            Instant::now()
+                .checked_add(Duration::from_secs(s))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "timeout exceeds representable deadline",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
     let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
     let (stdout_tx, stdout_rx) = mpsc::channel();
-    if let Some(mut stdout) = child.stdout.take() {
+    if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            let _ = stdout_tx.send(buf);
+            let _ = stdout_tx.send(read_bounded_stream(stdout));
         });
     } else {
         let _ = stdout_tx.send(Vec::new());
     }
 
     let (stderr_tx, stderr_rx) = mpsc::channel();
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(stderr) = child.stderr.take() {
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            let _ = stderr_tx.send(buf);
+            let _ = stderr_tx.send(read_bounded_stream(stderr));
         });
     } else {
         let _ = stderr_tx.send(Vec::new());
     }
 
-    let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
     let mut timed_out = false;
     let status = loop {
         match child.try_wait()? {
@@ -482,12 +710,13 @@ pub(super) fn run_command_with_timeout(
         }
     };
 
-    // Bound pipe reader wait so a detached grandchild holding an FD cannot hang Lit.
-    let wait_budget = if timed_out {
-        Duration::from_millis(500)
-    } else {
-        Duration::from_secs(5)
-    };
+    // Reap any descendants remaining in the dedicated process group even when
+    // the direct child exited normally.
+    if kill_pgid_on_exit && !timed_out {
+        kill_process_group_only(child.id());
+    }
+
+    let wait_budget = Duration::from_millis(500);
     let stdout = stdout_rx.recv_timeout(wait_budget).unwrap_or_default();
     let stderr = stderr_rx.recv_timeout(wait_budget).unwrap_or_default();
 
@@ -503,33 +732,40 @@ pub(super) fn run_command_with_timeout(
     })
 }
 
-fn kill_process_tree(child: &mut std::process::Child) {
+fn kill_process_group_only(pid: u32) {
     #[cfg(unix)]
-    {
-        let pid = child.id();
-        if pid > 0 && pid <= i32::MAX as u32 {
-            // SAFETY: Killing our dedicated process group (-pgid) terminates all
-            // descendants that stayed in the group.
-            unsafe {
-                let _ = libc::kill(-(pid as i32), libc::SIGKILL);
-            }
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: Killing our dedicated process group (-pgid) terminates all
+        // descendants that remained in the group.
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    kill_process_group_only(child.id());
     let _ = child.kill();
 }
 
-/// Show added/modified/deleted files and symlinks in a sandbox compared to its source repo.
+/// Show 3-way added/modified/deleted/conflicting/forbidden files and symlinks
+/// in a sandbox compared to its authoritative baseline manifest and source repo.
 pub fn execute_diff(name: String) -> Result<SandboxResponse, LitError> {
     let repo_root = crate::core::find_repo_root()?;
     validate_sandbox_name(&name)?;
     let sb_dir = real_sandbox_dir(&repo_root, &name)?;
-    let meta = read_sandbox_meta(&sb_dir)?;
+    let (meta, baseline) = read_authoritative_meta(&repo_root, &name)?;
     let source_dir = resolve_sandbox_source(&repo_root, &meta.source)?;
 
-    let plan = compute_diff(&sb_dir, &source_dir, &repo_root)?;
+    let plan = compute_three_way_diff(&sb_dir, &source_dir, &repo_root, &baseline)?;
     let mut lines = Vec::new();
     for path in &plan.forbidden_entries {
         lines.push(format!("! {}", path.display()));
+    }
+    for path in &plan.conflicts {
+        lines.push(format!("C {}", path.display()));
     }
     for path in &plan.added {
         lines.push(format!("A {}", path.display()));
@@ -550,6 +786,9 @@ pub fn execute_diff(name: String) -> Result<SandboxResponse, LitError> {
             plan.modified.len(),
             plan.deleted.len()
         );
+        if !plan.conflicts.is_empty() {
+            summary.push_str(&format!(", {} conflict", plan.conflicts.len()));
+        }
         if !plan.forbidden_entries.is_empty() {
             summary.push_str(&format!(", {} forbidden", plan.forbidden_entries.len()));
         }
@@ -568,17 +807,18 @@ pub fn execute_diff(name: String) -> Result<SandboxResponse, LitError> {
     })
 }
 
-/// Safely promote verified sandbox changes back into the source repository directory.
-/// Refuses path traversal, `.lit`/`.git` entries, symlink escapes, hardlinks, and
-/// non-clobbering collisions before mutating any destination file.
+/// Safely promote verified sandbox changes back into the source repository directory
+/// using the authoritative 3-way baseline. Refuses path traversal, `.lit`/`.git`
+/// destinations or entries, indirect symlink escapes, hardlinks, conflicts, and
+/// non-clobbering collisions, and rolls back on mid-apply failure.
 pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
     let repo_root = crate::core::find_repo_root()?;
     validate_sandbox_name(&name)?;
     let sb_dir = real_sandbox_dir(&repo_root, &name)?;
-    let meta = read_sandbox_meta(&sb_dir)?;
+    let (meta, baseline) = read_authoritative_meta(&repo_root, &name)?;
     let source_dir = resolve_sandbox_source(&repo_root, &meta.source)?;
 
-    let plan = compute_diff(&sb_dir, &source_dir, &repo_root)?;
+    let plan = compute_three_way_diff(&sb_dir, &source_dir, &repo_root, &baseline)?;
     if !plan.forbidden_entries.is_empty() {
         let list = plan
             .forbidden_entries
@@ -589,6 +829,18 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
         return Err(LitError::with_code(
             ErrorCode::InvalidInput,
             format!("refusing to apply sandbox with forbidden VCS paths: {list}"),
+        ));
+    }
+    if !plan.conflicts.is_empty() {
+        let list = plan
+            .conflicts
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(LitError::with_code(
+            ErrorCode::RefConflict,
+            format!("refusing to apply sandbox because source changed concurrently in: {list}"),
         ));
     }
 
@@ -606,7 +858,7 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
     for rel in &plan.added {
         let sb_path = sb_dir.join(rel);
         let dst_path = source_dir.join(rel);
-        validate_sandbox_source_entry(&sb_path, rel, &source_dir)?;
+        validate_sandbox_source_entry(&sb_path, rel, &sb_dir, &source_dir)?;
         match dst_path.symlink_metadata() {
             Ok(_) => {
                 return Err(LitError::with_code(
@@ -630,7 +882,7 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
     for rel in &plan.modified {
         let sb_path = sb_dir.join(rel);
         let dst_path = source_dir.join(rel);
-        validate_sandbox_source_entry(&sb_path, rel, &source_dir)?;
+        validate_sandbox_source_entry(&sb_path, rel, &sb_dir, &source_dir)?;
         match dst_path.symlink_metadata() {
             Ok(meta) if meta.is_dir() => {
                 return Err(LitError::with_code(
@@ -684,46 +936,142 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
         }
     }
 
-    // Apply verified changes.
+    // Apply verified changes with a rollback backup journal inside .lit/.
+    let backup_dir = tempfile::tempdir_in(repo_root.join(".lit"))
+        .map_err(|e| LitError::io(format!("failed to create apply backup dir: {e}")))?;
+    let mut journal: Vec<ApplyJournalEntry> = Vec::new();
     let mut applied_lines = Vec::new();
-    for rel in &plan.added {
-        let sb_path = sb_dir.join(rel);
-        let dst_path = source_dir.join(rel);
-        create_real_parents(&source_dir, rel)?;
-        apply_entry_create_new(&sb_path, &dst_path)?;
-        applied_lines.push(format!("A {}", rel.display()));
-    }
-    for rel in &plan.modified {
-        let sb_path = sb_dir.join(rel);
-        let dst_path = source_dir.join(rel);
-        create_real_parents(&source_dir, rel)?;
-        apply_entry_replace(&sb_path, &dst_path)?;
-        applied_lines.push(format!("M {}", rel.display()));
-    }
-    for rel in &plan.deleted {
-        let dst_path = source_dir.join(rel);
-        match dst_path.symlink_metadata() {
-            Ok(meta) if meta.is_file() || meta.is_symlink() => {
-                fs::remove_file(&dst_path).map_err(|e| {
-                    LitError::io(format!("failed to remove {}: {e}", dst_path.display()))
-                })?;
+
+    let apply_result = (|| -> Result<(), LitError> {
+        for (idx, rel) in plan.added.iter().enumerate() {
+            let sb_path = sb_dir.join(rel);
+            let dst_path = source_dir.join(rel);
+            let expected = plan
+                .sb_entries
+                .get(rel)
+                .ok_or_else(|| LitError::io("missing planned added entry"))?;
+            let created_dirs = create_real_parents(&source_dir, rel)?;
+            apply_entry_create_new(&sb_path, &dst_path, expected)?;
+            journal.push(ApplyJournalEntry::Added {
+                dst: dst_path,
+                created_dirs,
+                _seq: idx,
+            });
+            applied_lines.push(format!("A {}", rel.display()));
+        }
+        for (idx, rel) in plan.modified.iter().enumerate() {
+            let sb_path = sb_dir.join(rel);
+            let dst_path = source_dir.join(rel);
+            let expected_sb = plan
+                .sb_entries
+                .get(rel)
+                .ok_or_else(|| LitError::io("missing planned modified entry"))?;
+            let expected_base = baseline
+                .get(rel)
+                .ok_or_else(|| LitError::io("missing baseline entry for modification"))?;
+            let created_dirs = create_real_parents(&source_dir, rel)?;
+            // Re-verify destination still matches baseline before displacing.
+            verify_entry_matches(
+                &dst_path,
+                expected_base,
+                rel,
+                "destination changed concurrently",
+            )?;
+            let backup_path = backup_dir.path().join(format!("mod-{idx}"));
+            let had_backup = if dst_path.symlink_metadata().is_ok() {
+                fs::rename(&dst_path, &backup_path)
+                    .map_err(|e| LitError::io(format!("backup {}: {e}", dst_path.display())))?;
+                true
+            } else {
+                false
+            };
+            if let Err(err) = apply_entry_create_new(&sb_path, &dst_path, expected_sb) {
+                if had_backup {
+                    let _ = fs::rename(&backup_path, &dst_path);
+                }
+                return Err(err);
+            }
+            journal.push(ApplyJournalEntry::Replaced {
+                dst: dst_path,
+                backup: had_backup.then_some(backup_path),
+                created_dirs,
+            });
+            applied_lines.push(format!("M {}", rel.display()));
+        }
+        for (idx, rel) in plan.deleted.iter().enumerate() {
+            let dst_path = source_dir.join(rel);
+            let expected_base = baseline
+                .get(rel)
+                .ok_or_else(|| LitError::io("missing baseline entry for deletion"))?;
+            if dst_path.symlink_metadata().is_ok() {
+                verify_entry_matches(
+                    &dst_path,
+                    expected_base,
+                    rel,
+                    "destination changed concurrently",
+                )?;
+                let backup_path = backup_dir.path().join(format!("del-{idx}"));
+                fs::rename(&dst_path, &backup_path)
+                    .map_err(|e| LitError::io(format!("remove {}: {e}", dst_path.display())))?;
+                journal.push(ApplyJournalEntry::Deleted {
+                    dst: dst_path,
+                    backup: backup_path,
+                });
                 applied_lines.push(format!("D {}", rel.display()));
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Ok(_) => {
-                return Err(LitError::with_code(
-                    ErrorCode::InvalidInput,
-                    format!("destination '{}' changed type during apply", rel.display()),
-                ));
-            }
-            Err(e) => {
-                return Err(LitError::io(format!(
-                    "failed to remove {}: {e}",
-                    dst_path.display()
-                )));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = apply_result {
+        for entry in journal.into_iter().rev() {
+            match entry {
+                ApplyJournalEntry::Added {
+                    dst, created_dirs, ..
+                } => {
+                    let _ = fs::remove_file(&dst);
+                    for dir in created_dirs.into_iter().rev() {
+                        let _ = fs::remove_dir(dir);
+                    }
+                }
+                ApplyJournalEntry::Replaced {
+                    dst,
+                    backup,
+                    created_dirs,
+                } => {
+                    let _ = fs::remove_file(&dst);
+                    if let Some(b) = backup {
+                        let _ = fs::rename(&b, &dst);
+                    }
+                    for dir in created_dirs.into_iter().rev() {
+                        let _ = fs::remove_dir(dir);
+                    }
+                }
+                ApplyJournalEntry::Deleted { dst, backup } => {
+                    if dst.symlink_metadata().is_err() {
+                        let _ = fs::rename(&backup, &dst);
+                    }
+                }
             }
         }
+        return Err(err);
     }
+
+    // Advance authoritative baseline to the promoted sandbox snapshot so repeated
+    // diffs show "no changes" without deleting subsequent source edits.
+    let new_manifest_bytes = serde_json::to_vec_pretty(&plan.sb_entries)
+        .map_err(|e| LitError::io(format!("failed to serialize updated manifest: {e}")))?;
+    let canon_repo = repo_root
+        .canonicalize()
+        .map_err(|e| LitError::io(format!("cannot resolve repository path: {e}")))?;
+    let manifest_path = sandbox_manifest_path(&canon_repo, &name);
+    let mut tmp = tempfile::NamedTempFile::new_in(sandbox_meta_dir(&canon_repo))
+        .map_err(|e| LitError::io(format!("failed to stage updated manifest: {e}")))?;
+    tmp.write_all(&new_manifest_bytes)
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|e| LitError::io(format!("failed to write updated manifest: {e}")))?;
+    tmp.persist(&manifest_path)
+        .map_err(|e| LitError::io(format!("failed to persist updated manifest: {}", e.error)))?;
 
     let message = if applied_lines.is_empty() {
         "no changes to apply".into()
@@ -746,6 +1094,23 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
         controls_enforced: Vec::new(),
         controls_unenforced: Vec::new(),
     })
+}
+
+enum ApplyJournalEntry {
+    Added {
+        dst: PathBuf,
+        created_dirs: Vec<PathBuf>,
+        _seq: usize,
+    },
+    Replaced {
+        dst: PathBuf,
+        backup: Option<PathBuf>,
+        created_dirs: Vec<PathBuf>,
+    },
+    Deleted {
+        dst: PathBuf,
+        backup: PathBuf,
+    },
 }
 
 /// List all sandboxes in the current repo.
@@ -800,6 +1165,8 @@ pub fn execute_destroy(name: String) -> Result<SandboxResponse, LitError> {
 
     fs::remove_dir_all(&sb_dir)
         .map_err(|e| LitError::io(format!("failed to remove sandbox: {e}")))?;
+    let _ = fs::remove_file(sandbox_auth_meta_path(&repo_root, &name));
+    let _ = fs::remove_file(sandbox_manifest_path(&repo_root, &name));
 
     Ok(SandboxResponse {
         action: "destroy".into(),
@@ -819,19 +1186,9 @@ struct DiffPlan {
     added: Vec<PathBuf>,
     modified: Vec<PathBuf>,
     deleted: Vec<PathBuf>,
+    conflicts: Vec<PathBuf>,
     forbidden_entries: Vec<PathBuf>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TreeEntry {
-    File {
-        sha256: [u8; 32],
-        size: u64,
-        exec: bool,
-    },
-    Symlink {
-        target: PathBuf,
-    },
+    sb_entries: BTreeMap<PathBuf, TreeEntry>,
 }
 
 fn real_sandbox_dir(repo_root: &Path, name: &str) -> Result<PathBuf, LitError> {
@@ -884,10 +1241,20 @@ fn resolve_sandbox_source(repo_root: &Path, recorded_source: &str) -> Result<Pat
             format!("sandbox source directory is inaccessible: {e}"),
         )
     })?;
-    if !canon_source.starts_with(&canon_repo) {
-        return Err(LitError::with_code(
+    let rel = canon_source.strip_prefix(&canon_repo).map_err(|_| {
+        LitError::with_code(
             ErrorCode::InvalidInput,
             "sandbox source path escapes the repository root",
+        )
+    })?;
+    // Refuse any destination inside protected VCS metadata (`.lit`, `.git`).
+    if rel
+        .components()
+        .any(|c| matches!(c, Component::Normal(n) if is_forbidden_vcs_name(n)))
+    {
+        return Err(LitError::with_code(
+            ErrorCode::InvalidInput,
+            "sandbox source path targets protected VCS metadata",
         ));
     }
     Ok(canon_source)
@@ -898,24 +1265,38 @@ fn is_forbidden_vcs_name(name: &std::ffi::OsStr) -> bool {
     s.eq_ignore_ascii_case(".lit") || s.eq_ignore_ascii_case(".git")
 }
 
-fn compute_diff(sb_dir: &Path, source_dir: &Path, repo_root: &Path) -> Result<DiffPlan, LitError> {
+fn compute_three_way_diff(
+    sb_dir: &Path,
+    source_dir: &Path,
+    repo_root: &Path,
+    baseline: &BTreeMap<PathBuf, TreeEntry>,
+) -> Result<DiffPlan, LitError> {
     let src_entries = collect_tree_snapshot(source_dir, repo_root)?;
     let (sb_entries, forbidden_entries) = collect_sandbox_snapshot(sb_dir, repo_root)?;
 
+    let all_sb_or_base: BTreeSet<&PathBuf> = baseline.keys().chain(sb_entries.keys()).collect();
     let mut added = Vec::new();
     let mut modified = Vec::new();
     let mut deleted = Vec::new();
+    let mut conflicts = Vec::new();
 
-    for (rel, sb_entry) in &sb_entries {
-        match src_entries.get(rel) {
-            None => added.push(rel.clone()),
-            Some(src_entry) if src_entry != sb_entry => modified.push(rel.clone()),
-            Some(_) => {}
+    for rel in all_sb_or_base {
+        let b = baseline.get(rel);
+        let s = sb_entries.get(rel);
+        let r = src_entries.get(rel);
+        if s == b {
+            // Sandbox did not modify this path; preserve independent source state.
+            continue;
         }
-    }
-    for rel in src_entries.keys() {
-        if !sb_entries.contains_key(rel) {
-            deleted.push(rel.clone());
+        if r != b {
+            conflicts.push(rel.clone());
+            continue;
+        }
+        match (b, s) {
+            (None, Some(_)) => added.push(rel.clone()),
+            (Some(_), Some(_)) => modified.push(rel.clone()),
+            (Some(_), None) => deleted.push(rel.clone()),
+            (None, None) => {}
         }
     }
 
@@ -923,7 +1304,9 @@ fn compute_diff(sb_dir: &Path, source_dir: &Path, repo_root: &Path) -> Result<Di
         added,
         modified,
         deleted,
+        conflicts,
         forbidden_entries,
+        sb_entries,
     })
 }
 
@@ -940,6 +1323,10 @@ fn collect_sandbox_snapshot(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // Never skip the walk root itself (e.g. a sandbox named `target`).
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             if e.path() == sandbox_base(repo_root) {
                 return false;
@@ -972,7 +1359,12 @@ fn collect_sandbox_snapshot(
         } else if ft.is_symlink() {
             let target = fs::read_link(entry.path())
                 .map_err(|e| LitError::io(format!("read_link {}: {e}", entry.path().display())))?;
-            entries.insert(rel.to_path_buf(), TreeEntry::Symlink { target });
+            entries.insert(
+                rel.to_path_buf(),
+                TreeEntry::Symlink {
+                    target: target.to_string_lossy().into_owned(),
+                },
+            );
         } else if !ft.is_dir() {
             forbidden.push(rel.to_path_buf());
         }
@@ -993,6 +1385,9 @@ fn collect_tree_snapshot(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             if e.path() == sandbox_base(repo_root) {
                 return false;
@@ -1017,16 +1412,43 @@ fn collect_tree_snapshot(
         } else if ft.is_symlink() {
             let target = fs::read_link(entry.path())
                 .map_err(|e| LitError::io(format!("read_link {}: {e}", entry.path().display())))?;
-            entries.insert(rel.to_path_buf(), TreeEntry::Symlink { target });
+            entries.insert(
+                rel.to_path_buf(),
+                TreeEntry::Symlink {
+                    target: target.to_string_lossy().into_owned(),
+                },
+            );
         }
     }
 
     Ok(entries)
 }
 
+fn open_regular_nofollow(path: &Path) -> Result<fs::File, LitError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| LitError::io(format!("open {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| LitError::io(format!("stat {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(LitError::with_code(
+            ErrorCode::InvalidInput,
+            format!("expected regular file at '{}'", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 fn hash_file(path: &Path) -> Result<TreeEntry, LitError> {
-    let mut file =
-        fs::File::open(path).map_err(|e| LitError::io(format!("open {}: {e}", path.display())))?;
+    let mut file = open_regular_nofollow(path)?;
     let meta = file
         .metadata()
         .map_err(|e| LitError::io(format!("stat {}: {e}", path.display())))?;
@@ -1050,10 +1472,41 @@ fn hash_file(path: &Path) -> Result<TreeEntry, LitError> {
     let exec = false;
 
     Ok(TreeEntry::File {
-        sha256: hasher.finalize().into(),
+        sha256: hex::encode(hasher.finalize()),
         size: meta.len(),
         exec,
     })
+}
+
+fn verify_entry_matches(
+    path: &Path,
+    expected: &TreeEntry,
+    rel: &Path,
+    reason: &str,
+) -> Result<(), LitError> {
+    let actual = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => hash_file(path)?,
+        Ok(meta) if meta.is_symlink() => {
+            let target = fs::read_link(path)
+                .map_err(|e| LitError::io(format!("read_link {}: {e}", path.display())))?;
+            TreeEntry::Symlink {
+                target: target.to_string_lossy().into_owned(),
+            }
+        }
+        _ => {
+            return Err(LitError::with_code(
+                ErrorCode::RefConflict,
+                format!("{reason}: '{}'", rel.display()),
+            ));
+        }
+    };
+    if &actual != expected {
+        return Err(LitError::with_code(
+            ErrorCode::RefConflict,
+            format!("{reason}: '{}'", rel.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_apply_rel_path(rel: &Path) -> Result<(), LitError> {
@@ -1130,7 +1583,8 @@ fn ensure_no_symlink_parents(root: &Path, rel: &Path) -> Result<(), LitError> {
 fn validate_sandbox_source_entry(
     sb_path: &Path,
     rel: &Path,
-    _source_dir: &Path,
+    sb_root: &Path,
+    source_root: &Path,
 ) -> Result<(), LitError> {
     let meta = sb_path
         .symlink_metadata()
@@ -1154,7 +1608,7 @@ fn validate_sandbox_source_entry(
     if meta.is_symlink() {
         let link_target = fs::read_link(sb_path)
             .map_err(|e| LitError::io(format!("read_link {}: {e}", sb_path.display())))?;
-        if symlink_escapes_root(rel.parent(), &link_target) {
+        if symlink_chain_escapes_root(rel.parent(), &link_target, sb_root, source_root) {
             return Err(LitError::with_code(
                 ErrorCode::InvalidInput,
                 format!(
@@ -1171,9 +1625,14 @@ fn validate_sandbox_source_entry(
     ))
 }
 
+#[cfg(test)]
 fn symlink_escapes_root(rel_parent: Option<&Path>, link_target: &Path) -> bool {
+    normalize_within_root(rel_parent, link_target).is_none()
+}
+
+fn normalize_within_root(rel_parent: Option<&Path>, link_target: &Path) -> Option<PathBuf> {
     if link_target.is_absolute() {
-        return true;
+        return None;
     }
     let mut stack: Vec<std::ffi::OsString> = Vec::new();
     if let Some(parent) = rel_parent {
@@ -1187,25 +1646,95 @@ fn symlink_escapes_root(rel_parent: Option<&Path>, link_target: &Path) -> bool {
         match part {
             Component::Normal(name) => {
                 if is_forbidden_vcs_name(name) {
-                    return true;
+                    return None;
                 }
                 stack.push(name.to_os_string());
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                if stack.pop().is_none() {
-                    return true;
-                }
+                stack.pop()?;
             }
-            Component::RootDir | Component::Prefix(_) => return true,
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let mut resolved = PathBuf::new();
+    for part in stack {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+/// Follow indirect/chained symlinks step-by-step across both the sandbox tree
+/// and destination source tree, ensuring no hop or intermediate component
+/// escapes the root or enters `.lit`/`.git`.
+fn symlink_chain_escapes_root(
+    rel_parent: Option<&Path>,
+    initial_target: &Path,
+    sb_root: &Path,
+    source_root: &Path,
+) -> bool {
+    let mut hops = 0usize;
+    let mut pending: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur: Vec<std::ffi::OsString> = Vec::new();
+
+    let Some(first_resolved) = normalize_within_root(rel_parent, initial_target) else {
+        return true;
+    };
+    for c in first_resolved.components() {
+        if let Component::Normal(n) = c {
+            pending.push(n.to_os_string());
+        }
+    }
+    pending.reverse();
+
+    while let Some(part) = pending.pop() {
+        if is_forbidden_vcs_name(&part) {
+            return true;
+        }
+        cur.push(part);
+        let rel_cur: PathBuf = cur.iter().collect();
+
+        // Check if this prefix is a symlink in either the sandbox or the source tree.
+        let link_in_sb = sb_root.join(&rel_cur);
+        let link_in_src = source_root.join(&rel_cur);
+        let next_link = if link_in_sb.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            fs::read_link(&link_in_sb).ok()
+        } else if link_in_src.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            fs::read_link(&link_in_src).ok()
+        } else {
+            None
+        };
+
+        if let Some(target) = next_link {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS || target.is_absolute() {
+                return true;
+            }
+            // Pop the symlink filename itself before resolving its target relative to parent.
+            cur.pop();
+            let parent_rel: PathBuf = cur.iter().collect();
+            let Some(next_rel) = normalize_within_root(Some(&parent_rel), &target) else {
+                return true;
+            };
+            cur.clear();
+            let mut extra: Vec<std::ffi::OsString> = next_rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(n) => Some(n.to_os_string()),
+                    _ => None,
+                })
+                .collect();
+            extra.reverse();
+            pending.extend(extra);
         }
     }
     false
 }
 
-fn create_real_parents(root: &Path, rel: &Path) -> Result<(), LitError> {
+fn create_real_parents(root: &Path, rel: &Path) -> Result<Vec<PathBuf>, LitError> {
+    let mut created = Vec::new();
     let Some(parent_rel) = rel.parent() else {
-        return Ok(());
+        return Ok(created);
     };
     let mut cur = root.to_path_buf();
     for component in parent_rel.components() {
@@ -1230,6 +1759,7 @@ fn create_real_parents(root: &Path, rel: &Path) -> Result<(), LitError> {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 fs::create_dir(&cur)
                     .map_err(|err| LitError::io(format!("mkdir {}: {err}", cur.display())))?;
+                created.push(cur.clone());
             }
             Err(e) => {
                 return Err(LitError::io(format!(
@@ -1239,81 +1769,89 @@ fn create_real_parents(root: &Path, rel: &Path) -> Result<(), LitError> {
             }
         }
     }
-    Ok(())
+    Ok(created)
 }
 
-fn apply_entry_create_new(sb_path: &Path, dst_path: &Path) -> Result<(), LitError> {
-    let meta = sb_path
-        .symlink_metadata()
-        .map_err(|e| LitError::io(format!("stat {}: {e}", sb_path.display())))?;
-    if meta.is_symlink() {
-        let target = fs::read_link(sb_path)
-            .map_err(|e| LitError::io(format!("read_link {}: {e}", sb_path.display())))?;
-        create_symlink(&target, dst_path, sb_path)?;
-        return Ok(());
-    }
-    let mut src = fs::File::open(sb_path)
-        .map_err(|e| LitError::io(format!("open {}: {e}", sb_path.display())))?;
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst_path)
-        .map_err(|e| LitError::io(format!("create {}: {e}", dst_path.display())))?;
-    io::copy(&mut src, &mut dst)
-        .map_err(|e| LitError::io(format!("copy {}: {e}", dst_path.display())))?;
-    dst.set_permissions(meta.permissions())
-        .map_err(|e| LitError::io(format!("chmod {}: {e}", dst_path.display())))?;
-    dst.sync_all()
-        .map_err(|e| LitError::io(format!("sync {}: {e}", dst_path.display())))?;
-    Ok(())
-}
-
-fn apply_entry_replace(sb_path: &Path, dst_path: &Path) -> Result<(), LitError> {
-    let parent = dst_path
-        .parent()
-        .ok_or_else(|| LitError::io("destination path has no parent"))?;
-    let meta = sb_path
-        .symlink_metadata()
-        .map_err(|e| LitError::io(format!("stat {}: {e}", sb_path.display())))?;
-    if meta.is_symlink() {
-        let target = fs::read_link(sb_path)
-            .map_err(|e| LitError::io(format!("read_link {}: {e}", sb_path.display())))?;
-        let tmp_link = parent.join(format!(".lit-sb-link-{}", uuid::Uuid::new_v4()));
-        create_symlink(&target, &tmp_link, sb_path)?;
-        #[cfg(unix)]
-        let res = fs::rename(&tmp_link, dst_path);
-        #[cfg(windows)]
-        let res = {
-            if dst_path.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(dst_path);
+fn apply_entry_create_new(
+    sb_path: &Path,
+    dst_path: &Path,
+    expected: &TreeEntry,
+) -> Result<(), LitError> {
+    match expected {
+        TreeEntry::Symlink { target } => {
+            let actual = fs::read_link(sb_path)
+                .map_err(|e| LitError::io(format!("read_link {}: {e}", sb_path.display())))?;
+            if actual.to_string_lossy() != *target {
+                return Err(LitError::with_code(
+                    ErrorCode::RefConflict,
+                    format!(
+                        "sandbox symlink '{}' changed during apply",
+                        sb_path.display()
+                    ),
+                ));
             }
-            fs::rename(&tmp_link, dst_path)
-        };
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp_link);
-            return Err(LitError::io(format!(
-                "replace symlink {}: {e}",
-                dst_path.display()
-            )));
+            create_symlink(&actual, dst_path, sb_path)
         }
-        return Ok(());
+        TreeEntry::File {
+            sha256,
+            size,
+            exec: _,
+        } => {
+            let mut src = open_regular_nofollow(sb_path)?;
+            let meta = src
+                .metadata()
+                .map_err(|e| LitError::io(format!("stat {}: {e}", sb_path.display())))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(LitError::with_code(
+                        ErrorCode::InvalidInput,
+                        format!("sandbox file '{}' became hard-linked", sb_path.display()),
+                    ));
+                }
+            }
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut dst = opts
+                .open(dst_path)
+                .map_err(|e| LitError::io(format!("create {}: {e}", dst_path.display())))?;
+            let mut hasher = Sha256::new();
+            let mut total = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            let copy_res = (|| -> io::Result<()> {
+                loop {
+                    let n = src.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n as u64;
+                    hasher.update(&buf[..n]);
+                    dst.write_all(&buf[..n])?;
+                }
+                dst.set_permissions(meta.permissions())?;
+                dst.sync_all()
+            })();
+            if let Err(e) = copy_res {
+                let _ = fs::remove_file(dst_path);
+                return Err(LitError::io(format!("copy {}: {e}", dst_path.display())));
+            }
+            let actual_hex = hex::encode(hasher.finalize());
+            if total != *size || actual_hex != *sha256 {
+                let _ = fs::remove_file(dst_path);
+                return Err(LitError::with_code(
+                    ErrorCode::RefConflict,
+                    format!("sandbox file '{}' changed during apply", sb_path.display()),
+                ));
+            }
+            Ok(())
+        }
     }
-
-    let mut src = fs::File::open(sb_path)
-        .map_err(|e| LitError::io(format!("open {}: {e}", sb_path.display())))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| LitError::io(format!("create temp file: {e}")))?;
-    io::copy(&mut src, &mut tmp)
-        .map_err(|e| LitError::io(format!("copy {}: {e}", dst_path.display())))?;
-    tmp.as_file()
-        .set_permissions(meta.permissions())
-        .map_err(|e| LitError::io(format!("chmod {}: {e}", dst_path.display())))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| LitError::io(format!("sync {}: {e}", dst_path.display())))?;
-    tmp.persist(dst_path)
-        .map_err(|e| LitError::io(format!("persist {}: {}", dst_path.display(), e.error)))?;
-    Ok(())
 }
 
 // ── strict mode helpers ────────────────────────────────────────────
@@ -1446,14 +1984,10 @@ fn execute_strict(
         command.process_group(0);
     }
     prepare_macos_pre_exec(&mut command, options.max_pids)?;
-    let outcome = run_command_with_timeout(&mut command, options.timeout_secs)
+    let outcome = run_command_with_timeout(&mut command, options.timeout_secs, true)
         .map_err(|e| LitError::SandboxUnavailable(format!("Cannot start macOS Seatbelt: {e}")))?;
     let verified = if outcome.timed_out {
-        let mut out = outcome;
-        if out.stdout.starts_with(STRICT_READY) {
-            out.stdout.drain(..STRICT_READY.len());
-        }
-        out
+        strip_strict_ready_if_present(outcome)
     } else {
         strict_output_outcome(outcome, "macOS Seatbelt")?
     };
@@ -1467,13 +2001,27 @@ fn execute_strict(
         enforced.push("timeout".into());
     }
     if options.max_pids.is_some() {
-        enforced.push("pid-limit".into());
+        enforced.push("pid-limit-per-uid-rlimit-nproc".into());
     }
     Ok(StrictOutcome {
         output: verified,
         controls_enforced: enforced,
         controls_unenforced: Vec::new(),
     })
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+fn strip_strict_ready_if_present(mut result: CommandOutcome) -> CommandOutcome {
+    if result.stdout.starts_with(STRICT_READY) {
+        result.stdout.drain(..STRICT_READY.len());
+    }
+    result
 }
 
 #[cfg(any(
@@ -1563,8 +2111,9 @@ fn execute_strict(
 
 // ── helpers ────────────────────────────────────────────────────────
 
-/// Copy the working tree from `src` to `dst`, skipping `.lit/` and hidden VCS dirs,
-/// preserving symlinks and returning WalkDir errors explicitly.
+/// Copy the working tree from `src` to `dst`, skipping `.lit/`, hidden VCS dirs,
+/// and reserved metadata filename, preserving symlinks and returning WalkDir
+/// errors explicitly.
 fn copy_tree(src: &Path, dst: &Path, repo_root: &Path) -> Result<(), LitError> {
     let skip_dirs: HashSet<&str> = SKIP_DIRS.iter().copied().collect();
 
@@ -1572,6 +2121,10 @@ fn copy_tree(src: &Path, dst: &Path, repo_root: &Path) -> Result<(), LitError> {
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // Never skip the walk root itself (e.g. a directory named `target`).
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             // skip sandbox base and destination itself
             if e.path() == sandbox_base(repo_root) || e.path() == dst {
@@ -1595,7 +2148,7 @@ fn copy_tree(src: &Path, dst: &Path, repo_root: &Path) -> Result<(), LitError> {
             .strip_prefix(src)
             .map_err(|e| LitError::io(format!("path strip error: {e}")))?;
 
-        if rel.as_os_str().is_empty() {
+        if rel.as_os_str().is_empty() || rel == Path::new(SANDBOX_META) {
             continue;
         }
 
@@ -1732,15 +2285,17 @@ mod tests {
             source: r#"/tmp/repo "quoted" \slash\line\nend"#.into(),
             name: "test-meta_1.0".into(),
         };
-        write_sandbox_meta(dir.path(), &meta).unwrap();
-        let loaded = read_sandbox_meta(dir.path()).unwrap();
+        let encoded = serialize_sandbox_meta(&meta).unwrap();
+        write_exclusive_regular(&dir.path().join(SANDBOX_META), encoded.as_bytes()).unwrap();
+        let loaded: SandboxMetadata =
+            toml::from_str(&read_regular_file(&dir.path().join(SANDBOX_META)).unwrap()).unwrap();
         assert_eq!(loaded.created, meta.created);
         assert_eq!(loaded.source, meta.source);
         assert_eq!(loaded.name, meta.name);
     }
 
     #[test]
-    fn symlink_escape_guard_rejects_escapes_and_vcs_targets() {
+    fn symlink_escape_guard_rejects_escapes_vcs_and_indirect_chains() {
         assert!(symlink_escapes_root(None, Path::new("/etc/passwd")));
         assert!(symlink_escapes_root(None, Path::new("../outside")));
         assert!(symlink_escapes_root(
@@ -1760,12 +2315,57 @@ mod tests {
             Path::new("../inside.txt")
         ));
         assert!(!symlink_escapes_root(None, Path::new("./local.txt")));
+
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let sb = tmp.path().join("sb");
+            let src = tmp.path().join("src");
+            fs::create_dir_all(&sb).unwrap();
+            fs::create_dir_all(&src).unwrap();
+            // Indirect chain: sb/a -> b, src/b -> ../outside
+            std::os::unix::fs::symlink("b", sb.join("a")).unwrap();
+            std::os::unix::fs::symlink("../outside", src.join("b")).unwrap();
+            assert!(symlink_chain_escapes_root(None, Path::new("a"), &sb, &src));
+            // Safe chain: sb/ok -> real, src/real is regular file
+            fs::write(src.join("real"), "data").unwrap();
+            std::os::unix::fs::symlink("real", sb.join("ok")).unwrap();
+            assert!(!symlink_chain_escapes_root(
+                None,
+                Path::new("ok"),
+                &sb,
+                &src
+            ));
+        }
+    }
+
+    #[test]
+    fn resolve_source_rejects_lit_and_git_destinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".lit/objects")).unwrap();
+        fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        fs::create_dir_all(repo.join("sub")).unwrap();
+
+        assert!(resolve_sandbox_source(&repo, repo.join(".lit").to_str().unwrap()).is_err());
+        assert!(
+            resolve_sandbox_source(&repo, repo.join(".lit/objects").to_str().unwrap()).is_err()
+        );
+        assert!(resolve_sandbox_source(&repo, repo.join(".git").to_str().unwrap()).is_err());
+        assert!(resolve_sandbox_source(&repo, repo.join(".git/hooks").to_str().unwrap()).is_err());
+        assert!(resolve_sandbox_source(&repo, repo.join("sub").to_str().unwrap()).is_ok());
     }
 
     #[test]
     fn run_options_reject_zero_and_overflow() {
         assert!(RunOptions {
             timeout_secs: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(RunOptions {
+            timeout_secs: Some(u64::MAX),
             ..Default::default()
         }
         .validate()

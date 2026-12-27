@@ -213,6 +213,8 @@ os.execv(sys.argv[1], sys.argv[1:])
         assert "Linux Bubblewrap did not start" in error["message"], error
         assert "namespace" in error["message"].lower(), error
         assert not (workspace / "launch-marker").exists()
+        assert "Linux Bubblewrap did not start" in error["message"], error
+        assert "namespace" in error["message"].lower(), error
         print("Trusted launcher with namespaces disabled refused before launch")
 
     with outside.open("rb") as outside_file, socket.socket() as server:
@@ -288,15 +290,32 @@ os.execv(sys.argv[1], sys.argv[1:])
     assert "timed out" in hung["message"].lower(), hung
     assert "timeout" in hung["controls_enforced"], hung
     assert "__lit_sandbox_ready__" not in (hung.get("output") or ""), hung
-    if pid_file.exists():
-        gc_pid = int(pid_file.read_text().strip())
-        try:
-            os.kill(gc_pid, 0)
-        except ProcessLookupError:
-            pass
-        else:
-            raise AssertionError(f"Grandchild process {gc_pid} survived --timeout kill")
-    print("Strict --timeout killed hung process group and returned exit code 124")
+    # Verify non-strict timeout actually terminates the host-visible grandchild PID too.
+    ns_pid_file = workspace / "ns_grandchild.pid"
+    ns_hung = success(
+        "sandbox", "run", "probe", "--timeout", "1", "--",
+        "/bin/bash", "-c", f"/bin/sleep 30 & echo $! > {ns_pid_file.name}; wait",
+    )
+    assert ns_hung["exit_code"] == 124, ns_hung
+    assert ns_pid_file.exists(), "timeout grandchild PID file was not written"
+    gc_pid = int(ns_pid_file.read_text().strip())
+    try:
+        os.kill(gc_pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"Grandchild process {gc_pid} survived --timeout kill")
+    print("Strict and default --timeout killed hung process groups and returned exit code 124")
+
+    # 1b. Strict mode does not inherit caller stdin.
+    stdin_check = subprocess.run(
+        [binary, "sandbox", "run", "probe", "--strict", "--", "/bin/cat"],
+        cwd=repo, env=environment, input="SECRET_STDIN_LINE\n",
+        capture_output=True, text=True, timeout=10,
+    )
+    assert stdin_check.returncode == 0, (stdin_check.stdout, stdin_check.stderr)
+    assert "SECRET_STDIN_LINE" not in json.loads(stdin_check.stdout)["output"]
+    print("Strict mode did not inherit caller stdin")
 
     # 2. copy_tree preserves symlinks (and strict mode still refuses symlink escapes).
     sym_repo = fixture / 'repo "quoted" \\dir'
@@ -376,7 +395,9 @@ os.execv(sys.argv[1], sys.argv[1:])
     assert not (sym_repo / "bad-link").exists()
     (sym_ws / "bad-link").unlink()
 
-    # Valid apply promotes added/modified files and safe relative symlinks.
+    # Valid apply promotes added/modified files and safe relative symlinks,
+    # while preserving independent source additions/modifications.
+    (sym_repo / "independent.txt").write_text("keep me\n")
     ok_apply = subprocess.run(
         [binary, "sandbox", "apply", "meta-test"],
         cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
@@ -384,17 +405,81 @@ os.execv(sys.argv[1], sys.argv[1:])
     assert ok_apply.returncode == 0, (ok_apply.stdout, ok_apply.stderr)
     assert (sym_repo / "added.txt").read_text() == "new file\n"
     assert (sym_repo / "target.txt").read_text() == "updated target\n"
+    assert (sym_repo / "independent.txt").read_text() == "keep me\n"
     assert (sym_repo / "good-link").is_symlink()
     assert os.readlink(sym_repo / "good-link") == "target.txt"
 
-    # After apply, sandbox diff reports no changes.
+    # After apply, sandbox diff reports no changes (even with independent source file).
     clean_diff = subprocess.run(
         [binary, "sandbox", "diff", "meta-test"],
         cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
     )
     assert clean_diff.returncode == 0, (clean_diff.stdout, clean_diff.stderr)
     assert json.loads(clean_diff.stdout)["message"] == "no changes", clean_diff.stdout
-    print("sandbox diff/apply promoted verified changes and refused .lit & symlink escapes")
+
+    # Reserved `.sandbox.toml` symlink in source repo must be refused at init time.
+    (sym_repo / ".sandbox.toml").symlink_to(outside)
+    bad_init = subprocess.run(
+        [binary, "sandbox", "init", "evil-meta"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert bad_init.returncode != 0
+    assert outside.read_text() == "outside modified\n"
+    (sym_repo / ".sandbox.toml").unlink()
+
+    # Sandbox named `target` must still diff/apply properly (not skipped as root).
+    tgt_init = subprocess.run(
+        [binary, "sandbox", "init", "target"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert tgt_init.returncode == 0, (tgt_init.stdout, tgt_init.stderr)
+    tgt_diff = subprocess.run(
+        [binary, "sandbox", "diff", "target"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert tgt_diff.returncode == 0, (tgt_diff.stdout, tgt_diff.stderr)
+    assert json.loads(tgt_diff.stdout)["message"] == "no changes", tgt_diff.stdout
+
+    # Tampering with writable sandbox `.sandbox.toml` must NOT redirect apply to `.lit`.
+    tgt_ws = Path(json.loads(tgt_init.stdout)["path"])
+    (tgt_ws / ".sandbox.toml").write_text(
+        f'created = "2026-01-01T00:00:00Z"\nsource = "{sym_repo / ".lit"}"\nname = "target"\n'
+    )
+    (tgt_ws / "redirected.txt").write_text("should go to sym_repo not .lit\n")
+    tampered_apply = subprocess.run(
+        [binary, "sandbox", "apply", "target"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert tampered_apply.returncode == 0, (tampered_apply.stdout, tampered_apply.stderr)
+    assert not (sym_repo / ".lit" / "redirected.txt").exists()
+    assert (sym_repo / "redirected.txt").read_text() == "should go to sym_repo not .lit\n"
+
+    # Concurrent source edit on same file produces conflict and apply refuses.
+    (tgt_ws / "redirected.txt").write_text("sandbox edit\n")
+    (sym_repo / "redirected.txt").write_text("source edit\n")
+    conflict_diff = subprocess.run(
+        [binary, "sandbox", "diff", "target"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert conflict_diff.returncode == 0
+    assert "C redirected.txt" in json.loads(conflict_diff.stdout)["output"]
+    conflict_apply = subprocess.run(
+        [binary, "sandbox", "apply", "target"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert conflict_apply.returncode != 0
+    assert (sym_repo / "redirected.txt").read_text() == "source edit\n"
+
+    # Indirect symlink chain (chain-a -> ext-link -> outside) must be refused by apply.
+    (tgt_ws / "redirected.txt").write_text("source edit\n")
+    (tgt_ws / "chain-a").symlink_to("ext-link")
+    chain_apply = subprocess.run(
+        [binary, "sandbox", "apply", "target"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert chain_apply.returncode != 0
+    assert not (sym_repo / "chain-a").exists()
+    print("sandbox diff/apply promoted verified changes, preserved independent edits, blocked metadata tampering, conflicts, and indirect symlink escapes")
 
 
 with tempfile.TemporaryDirectory() as directory:
