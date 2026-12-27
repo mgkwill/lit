@@ -278,6 +278,124 @@ os.execv(sys.argv[1], sys.argv[1:])
     assert payload["output"] == "started\n" and payload["exit_code"] == 17
     print("Confined child retained its own output and exit status")
 
+    # 1. --timeout kills a hung child process and its process group cleanly.
+    pid_file = workspace / "grandchild.pid"
+    hung = success(
+        "sandbox", "run", "probe", "--strict", "--timeout", "1", "--",
+        "/bin/bash", "-c", f"/bin/sleep 30 & echo $! > {pid_file.name}; wait",
+    )
+    assert hung["exit_code"] == 124, hung
+    assert "timed out" in hung["message"].lower(), hung
+    assert "timeout" in hung["controls_enforced"], hung
+    assert "__lit_sandbox_ready__" not in (hung.get("output") or ""), hung
+    if pid_file.exists():
+        gc_pid = int(pid_file.read_text().strip())
+        try:
+            os.kill(gc_pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError(f"Grandchild process {gc_pid} survived --timeout kill")
+    print("Strict --timeout killed hung process group and returned exit code 124")
+
+    # 2. copy_tree preserves symlinks (and strict mode still refuses symlink escapes).
+    sym_repo = fixture / 'repo "quoted" \\dir'
+    sym_repo.mkdir()
+    (sym_repo / "target.txt").write_text("target data\n")
+    (sym_repo / "rel-link").symlink_to("target.txt")
+    (sym_repo / "ext-link").symlink_to(outside)
+    sym_init = subprocess.run(
+        [binary, "init", "."], cwd=sym_repo, env=environment,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert sym_init.returncode == 0, (sym_init.stdout, sym_init.stderr)
+    sb_meta_init = subprocess.run(
+        [binary, "sandbox", "init", "meta-test"], cwd=sym_repo, env=environment,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert sb_meta_init.returncode == 0, (sb_meta_init.stdout, sb_meta_init.stderr)
+    sym_ws = Path(json.loads(sb_meta_init.stdout)["path"])
+    assert (sym_ws / "rel-link").is_symlink()
+    assert os.readlink(sym_ws / "rel-link") == "target.txt"
+    assert (sym_ws / "ext-link").is_symlink()
+    assert os.readlink(sym_ws / "ext-link") == str(outside)
+    # Strict mode still refuses reading through the copied external symlink.
+    sym_strict = subprocess.run(
+        [binary, "sandbox", "run", "meta-test", "--strict", "--",
+         "/bin/bash", "-c", "if /bin/cat ext-link; then echo LEAK; else echo BLOCKED; fi"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert sym_strict.returncode == 0, (sym_strict.stdout, sym_strict.stderr)
+    assert "BLOCKED" in json.loads(sym_strict.stdout)["output"]
+    # TOML metadata round-trips special characters in source path via sandbox diff.
+    sym_diff = subprocess.run(
+        [binary, "sandbox", "diff", "meta-test"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert sym_diff.returncode == 0, (sym_diff.stdout, sym_diff.stderr)
+    assert json.loads(sym_diff.stdout)["message"] == "no changes", sym_diff.stdout
+    print("copy_tree preserved symlinks, strict mode blocked escape, and TOML metadata round-tripped")
+
+    # 3. sandbox diff & apply promote verified changes safely and refuse .lit / symlink escapes.
+    (sym_ws / "added.txt").write_text("new file\n")
+    (sym_ws / "target.txt").write_text("updated target\n")
+    (sym_ws / "good-link").symlink_to("target.txt")
+    diff_res = subprocess.run(
+        [binary, "sandbox", "diff", "meta-test"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert diff_res.returncode == 0, (diff_res.stdout, diff_res.stderr)
+    diff_json = json.loads(diff_res.stdout)
+    assert "A added.txt" in diff_json["output"], diff_json
+    assert "A good-link" in diff_json["output"], diff_json
+    assert "M target.txt" in diff_json["output"], diff_json
+    assert not (sym_repo / "added.txt").exists()
+    assert (sym_repo / "target.txt").read_text() == "target data\n"
+
+    # Injecting .lit/escape into sandbox must cause apply to fail closed with no partial writes.
+    (sym_ws / ".lit").mkdir()
+    (sym_ws / ".lit" / "pwned").write_text("nope")
+    bad_apply = subprocess.run(
+        [binary, "sandbox", "apply", "meta-test"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert bad_apply.returncode != 0
+    assert not (sym_repo / "added.txt").exists()
+    assert not (sym_repo / ".lit" / "pwned").exists()
+    (sym_ws / ".lit" / "pwned").unlink()
+    (sym_ws / ".lit").rmdir()
+
+    # Injecting an escaping symlink into sandbox must also cause apply to fail closed.
+    (sym_ws / "bad-link").symlink_to(outside)
+    bad_sym_apply = subprocess.run(
+        [binary, "sandbox", "apply", "meta-test"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert bad_sym_apply.returncode != 0
+    assert not (sym_repo / "added.txt").exists()
+    assert not (sym_repo / "bad-link").exists()
+    (sym_ws / "bad-link").unlink()
+
+    # Valid apply promotes added/modified files and safe relative symlinks.
+    ok_apply = subprocess.run(
+        [binary, "sandbox", "apply", "meta-test"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert ok_apply.returncode == 0, (ok_apply.stdout, ok_apply.stderr)
+    assert (sym_repo / "added.txt").read_text() == "new file\n"
+    assert (sym_repo / "target.txt").read_text() == "updated target\n"
+    assert (sym_repo / "good-link").is_symlink()
+    assert os.readlink(sym_repo / "good-link") == "target.txt"
+
+    # After apply, sandbox diff reports no changes.
+    clean_diff = subprocess.run(
+        [binary, "sandbox", "diff", "meta-test"],
+        cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert clean_diff.returncode == 0, (clean_diff.stdout, clean_diff.stderr)
+    assert json.loads(clean_diff.stdout)["message"] == "no changes", clean_diff.stdout
+    print("sandbox diff/apply promoted verified changes and refused .lit & symlink escapes")
+
 
 with tempfile.TemporaryDirectory() as directory:
     check(LIT, Path(directory).resolve())

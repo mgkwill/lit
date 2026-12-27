@@ -531,11 +531,18 @@ fn snapshot(root: &Path, destination: Option<&Path>) -> Result<String, LitError>
         let entry = entry.map_err(|error| LitError::io(error.to_string()))?;
         let path = entry.path();
         let name = path.strip_prefix(root).expect("entry below snapshot root");
+        let kind = entry.file_type();
+        // Ignore the disposable stat cache ONLY when it is a regular file so
+        // read-only `status`/`diff` on the source repo does not invalidate the
+        // rollback receipt. Symlinks, directories, or special files at this
+        // path are still hashed/rejected.
+        if kind.is_file() && name == Path::new(".lit/index.cache") {
+            continue;
+        }
         let mode = path.symlink_metadata()?.permissions().mode() & 0o777;
         let output = destination.map(|directory| directory.join(name));
         field(&mut hasher, name.as_os_str().as_bytes());
         hasher.update(mode.to_be_bytes());
-        let kind = entry.file_type();
         if kind.is_dir() {
             hasher.update(b"d");
             if let Some(output) = output {
@@ -587,4 +594,36 @@ fn snapshot(root: &Path, destination: Option<&Path>) -> Result<String, LitError>
         directory.sync_all()?;
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_ignores_regular_index_cache_only() {
+        let root = tempfile::tempdir().unwrap();
+        let lit_dir = root.path().join(".lit");
+        fs::create_dir_all(&lit_dir).unwrap();
+        fs::write(root.path().join("hello.txt"), "hi").unwrap();
+
+        let base = snapshot(root.path(), None).unwrap();
+
+        // Regular disposable `.lit/index.cache` must not change snapshot hash.
+        fs::write(lit_dir.join("index.cache"), b"cache-v1").unwrap();
+        assert_eq!(snapshot(root.path(), None).unwrap(), base);
+        fs::write(lit_dir.join("index.cache"), b"cache-v2-modified").unwrap();
+        assert_eq!(snapshot(root.path(), None).unwrap(), base);
+
+        // Copying must also skip the disposable `.lit/index.cache`.
+        let copy = tempfile::tempdir().unwrap();
+        let dest = copy.path().join("dst");
+        snapshot(root.path(), Some(&dest)).unwrap();
+        assert!(!dest.join(".lit/index.cache").exists());
+
+        // Symlink at `.lit/index.cache` MUST be rejected rather than ignored.
+        fs::remove_file(lit_dir.join("index.cache")).unwrap();
+        symlink(root.path().join("hello.txt"), lit_dir.join("index.cache")).unwrap();
+        assert!(snapshot(root.path(), None).is_err());
+    }
 }

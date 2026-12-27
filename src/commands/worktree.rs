@@ -909,3 +909,37 @@ pub(super) fn publish_new_directory(source: &Path, target: &Path) -> Result<(), 
     }
     Ok(())
 }
+
+#[cfg(windows)]
+pub(super) fn publish_new_directory(source: &Path, target: &Path) -> Result<(), LitError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+    let wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let from = wide(source);
+    let to = wide(target);
+    // Zero flags omits both MOVEFILE_REPLACE_EXISTING and MOVEFILE_COPY_ALLOWED,
+    // ensuring an atomic same-volume no-replace directory rename.
+    let result = unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    };
+    if let Err(win_err) = result {
+        return Err(LitError::structured(
+            crate::errors::ErrorCode::IoError,
+            format!("Cannot publish destination: {win_err}"),
+            format!("Cannot publish {}: {win_err}", target.display()),
+            false,
+        ));
+    }
+    Ok(())
+}

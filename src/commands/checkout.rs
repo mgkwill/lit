@@ -188,7 +188,7 @@ fn restore_commit_files(repo_root: &Path, commit_hash: &ObjectHash) -> Result<()
         fs::create_dir_all(target.parent().ok_or("Checkout path has no parent")?)
             .map_err(|e| e.to_string())?;
         // Renaming replaces the directory entry without following its old symlink.
-        fs::rename(prepared, target).map_err(|e| e.to_string())?;
+        replace_checkout_file(&prepared, &target)?;
     }
     index.save(repo_root)?;
     Ok(())
@@ -262,9 +262,28 @@ fn restore_paths(
         let target = safe_path(repo_root, &path)?;
         fs::create_dir_all(target.parent().ok_or("Checkout path has no parent")?)
             .map_err(|e| e.to_string())?;
-        fs::rename(prepared, target).map_err(|e| e.to_string())?;
+        replace_checkout_file(&prepared, &target)?;
         index.add(path, hash, mode);
     }
     index.save(repo_root)?;
     Ok(())
+}
+
+fn replace_checkout_file(prepared: &Path, target: &Path) -> Result<(), LitError> {
+    #[cfg(unix)]
+    {
+        fs::rename(prepared, target).map_err(|e| e.to_string().into())
+    }
+    #[cfg(windows)]
+    {
+        use std::io;
+        let parent = target.parent().ok_or("Checkout path has no parent")?;
+        let mut src = fs::File::open(prepared).map_err(|e| e.to_string())?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        io::copy(&mut src, &mut tmp).map_err(|e| e.to_string())?;
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp.persist(target).map_err(|e| e.error.to_string())?;
+        let _ = fs::remove_file(prepared);
+        Ok(())
+    }
 }
