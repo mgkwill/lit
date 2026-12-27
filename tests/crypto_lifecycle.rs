@@ -932,6 +932,7 @@ fn test_cross_wave_h3_reflog_caches_gc_and_h5_encrypted_workspace_destroy() {
     assert!(ok, "gc --prune failed on encrypted reflogs: {err}");
 
     // H5: Encrypted workspace destroy checks (clean, sandbox state, ignored file, --force)
+    let _ = &tip_oid;
     #[cfg(unix)]
     {
         let ws = tmp.path().join("ws-enc");

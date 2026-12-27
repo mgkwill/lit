@@ -4,7 +4,7 @@ use crate::crypto::encryption::{
 };
 use crate::response::{LfsMigrateResponse, LfsTrackResponse};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -182,7 +182,7 @@ fn atomic_write_lfs(path: &Path, bytes: &[u8], private: bool) -> Result<(), Stri
         .map_err(|e| format!("Failed to publish LFS object: {}", e.error))?;
     #[cfg(unix)]
     {
-        let _ = File::open(parent).and_then(|d| d.sync_all());
+        let _ = fs::File::open(parent).and_then(|d| d.sync_all());
     }
     Ok(())
 }

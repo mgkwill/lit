@@ -819,7 +819,7 @@ pub(super) fn remove_if_installed(target: &Path, installed_from: &Path) -> bool 
     {
         let _ = (target, installed_from);
         // Without atomic inode verification, keep backups and never risk deleting user edits.
-        return false;
+        false
     }
     #[cfg(unix)]
     {

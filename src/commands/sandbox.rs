@@ -566,7 +566,7 @@ fn run_unconfined(
             .envs(env);
         let outcome = run_command_with_timeout(&mut command, None, false)
             .map_err(|e| LitError::io(format!("failed to spawn command: {e}")))?;
-        return Ok((outcome, enforced, unenforced));
+        Ok((outcome, enforced, unenforced))
     }
 
     #[cfg(not(windows))]

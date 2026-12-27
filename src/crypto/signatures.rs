@@ -16,7 +16,7 @@ use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _, SecretKey as
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use subtle::ConstantTimeEq;
@@ -395,7 +395,7 @@ fn write_private_file_noclobber(path: &Path, bytes: &[u8]) -> Result<(), String>
     }
     #[cfg(unix)]
     {
-        let _ = File::open(parent).and_then(|d| d.sync_all());
+        let _ = fs::File::open(parent).and_then(|d| d.sync_all());
     }
     Ok(())
 }
@@ -431,7 +431,7 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("Failed to publish {}: {}", path.display(), e.error))?;
     #[cfg(unix)]
     {
-        let _ = File::open(parent).and_then(|d| d.sync_all());
+        let _ = fs::File::open(parent).and_then(|d| d.sync_all());
     }
     Ok(())
 }

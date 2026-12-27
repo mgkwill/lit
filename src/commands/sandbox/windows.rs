@@ -461,7 +461,7 @@ pub(super) fn execute_with_job_object(
                 | EXTENDED_STARTUPINFO_PRESENT,
             env_block.as_ptr().cast(),
             cwd.as_ptr(),
-            &mut startup.startup_info,
+            &startup.startup_info,
             &mut pi,
         )
     };
@@ -682,7 +682,7 @@ fn quote_windows_arg(arg: &str, out: &mut String) {
 
 fn build_env_block(env: &HashMap<String, String>) -> Vec<u16> {
     let mut entries: Vec<(&String, &String)> = env.iter().collect();
-    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    entries.sort_by_key(|a| a.0.to_ascii_uppercase());
     let mut wide = Vec::new();
     for (k, v) in entries {
         wide.extend(k.encode_utf16());

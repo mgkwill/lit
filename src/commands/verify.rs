@@ -54,6 +54,7 @@ pub fn execute_with_full_options(
     Ok(response)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) fn at(
     repo_root: &Path,
     legacy_refs: Option<&BTreeMap<String, String>>,
