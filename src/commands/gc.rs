@@ -281,7 +281,11 @@ pub fn execute_in_with_options(
     }
 
     if dry_run {
-        let estimated_packs_after = if repack {
+        let would_repack = repack
+            && (pack_members.len() > 1
+                || (!loose_hashes.is_empty() && !pack_members.is_empty())
+                || (pack_members.is_empty() && !loose_hashes.is_empty()));
+        let estimated_packs_after = if would_repack {
             if prune {
                 u64::from(!reachable.is_empty())
             } else {
@@ -848,6 +852,7 @@ fn collect_refs_recursive(
         }
     }
 
+    let refs_root = repo_root.join(".lit/refs");
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -855,6 +860,16 @@ fn collect_refs_recursive(
         if meta.file_type().is_dir() {
             collect_refs_recursive(repo_root, &path, roots)?;
         } else if meta.file_type().is_file() {
+            let rel_ref = path
+                .strip_prefix(&refs_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            // Classify by repo-relative ref namespace (not arbitrary path components).
+            let expected = if rel_ref.starts_with("tags/") {
+                None // Tags may point to a commit (lightweight) or tag object (annotated).
+            } else {
+                Some("commit")
+            };
             let content = read_ref_file(repo_root, &path).map_err(|e| {
                 LitError::repository(format!(
                     "Refusing to prune: cannot read ref {}: {e}",
@@ -878,12 +893,20 @@ fn collect_refs_recursive(
                         path.display()
                     )));
                 }
+                let target_content = read_ref_file(repo_root, &target_path).map_err(|e| {
+                    LitError::repository(format!(
+                        "Refusing to prune: cannot read symbolic ref {} target: {e}",
+                        path.display()
+                    ))
+                })?;
+                let target_trimmed = target_content.trim();
+                if !target_trimmed.starts_with("ref:") {
+                    roots.push((
+                        require_valid_oid(target_trimmed, &target_path.display().to_string())?,
+                        expected,
+                    ));
+                }
             } else {
-                let expected = if path.components().any(|c| c.as_os_str() == "tags") {
-                    None // Tags may be lightweight (commit) or annotated (tag object)
-                } else {
-                    Some("commit")
-                };
                 roots.push((
                     require_valid_oid(trimmed, &path.display().to_string())?,
                     expected,
@@ -1317,9 +1340,7 @@ fn collect_merge_roots(
                     format!("Refusing to prune: malformed original_index in worktree.json: {e}")
                 })?;
                 for entry in idx.entries.values() {
-                    if entry.mode == "160000" {
-                        continue;
-                    }
+                    // Preserve every saved merge index entry as a local blob to match recovery validation.
                     roots.push((
                         require_valid_oid(
                             &entry.hash,
@@ -1586,9 +1607,8 @@ fn collect_transaction_roots(
             format!("Refusing to prune: malformed index in transaction checkpoint: {e}")
         })?;
         for entry in idx.entries.values() {
-            if entry.mode == "160000" {
-                continue;
-            }
+            // Transaction rollback validates every saved checkpoint index entry as a local blob
+            // (see `src/commands/transaction.rs:421-425` and `src/commands/verify.rs:454-463`).
             roots.push((
                 require_valid_oid(
                     &entry.hash,

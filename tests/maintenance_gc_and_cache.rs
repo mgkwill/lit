@@ -142,13 +142,14 @@ fn corrupt_stale_oversized_and_trailing_cache_never_fails_status_or_mutates_inde
     assert_eq!(fs::read(&index_path).unwrap(), original_index);
 
     // 5. Stale cache bound to a different index digest WITH valid payload checksum
-    // so the index-digest binding guard itself is exercised.
+    // so the index-digest binding guard itself is verified directly.
     let mut stale = fs::read(&cache_path).unwrap();
     let body_len = stale.len() - 32;
     stale[10] ^= 0xFF;
     let stale_csum = lit::storage::binary_index::StatCache::digest_index_bytes(&stale[..body_len]);
     stale[body_len..].copy_from_slice(&stale_csum);
     fs::write(&cache_path, &stale).unwrap();
+    assert!(lit::storage::binary_index::StatCache::load(&f.repo, &idx_digest).is_none());
     fs::write(f.repo.join("hello.txt"), "changed content\n").unwrap();
     let s5 = f.run(&["status"]);
     assert_eq!(s5["clean"], false);
@@ -514,6 +515,14 @@ fn gc_prune_preserves_all_roots_and_sweeps_only_unreachable() {
     let tx_blob = store
         .write(&Object::Blob(Blob::new(b"tx checkpoint blob".to_vec())))
         .unwrap();
+    #[cfg(unix)]
+    let tx_tracked = serde_json::json!({
+        "tx.txt": { "blob": tx_blob.to_string(), "mode": 0o644u32 }
+    });
+    #[cfg(not(unix))]
+    let tx_tracked = serde_json::json!({
+        "tx.txt": { "blob": tx_blob.to_string(), "readonly": false }
+    });
     let tx_json = serde_json::json!({
         "tx_id": uuid::Uuid::new_v4().to_string(),
         "rolling_back": false,
@@ -522,9 +531,7 @@ fn gc_prune_preserves_all_roots_and_sweeps_only_unreachable() {
             "index": null,
             "branch": "main",
             "branch_ref": format!("{base_commit}\n").into_bytes(),
-            "tracked": {
-                "tx.txt": { "blob": tx_blob.to_string(), "mode": 0o644u32 }
-            }
+            "tracked": tx_tracked
         }
     });
     fs::write(
@@ -620,12 +627,19 @@ fn gc_prune_fails_closed_on_corrupt_or_incomplete_metadata_and_unsupported_forma
     assert!(lit::commands::gc::execute_in_with_options(&f.repo, true, false, true).is_err());
     fs::remove_file(&refs_enc).unwrap();
 
-    // H2: Typed reachability rejects a branch ref pointing to a blob.
+    // H2: Typed reachability rejects a branch ref pointing to a blob (including `heads/tags/topic`).
     let bad_branch = f.repo.join(".lit/refs/heads/badtype");
     fs::write(&bad_branch, format!("{orphan}\n")).unwrap();
     assert!(f.run_err(&["gc", "--prune"]).contains("expected 'commit'"));
     assert!(store.exists(&orphan));
     fs::remove_file(&bad_branch).unwrap();
+
+    let tricky_branch = f.repo.join(".lit/refs/heads/tags/topic");
+    fs::create_dir_all(tricky_branch.parent().unwrap()).unwrap();
+    fs::write(&tricky_branch, format!("{orphan}\n")).unwrap();
+    assert!(f.run_err(&["gc", "--prune"]).contains("expected 'commit'"));
+    assert!(store.exists(&orphan));
+    fs::remove_dir_all(f.repo.join(".lit/refs/heads/tags")).unwrap();
 
     // C1: Non-canonical uppercase loose object directory/name causes maintenance to refuse cleanly.
     let upper_dir = f.repo.join(".lit/objects/FFFF");
@@ -654,18 +668,23 @@ fn gc_prune_works_across_real_tx_begin_and_rollback() {
         .write(&Object::Blob(Blob::new(b"tx orphan".to_vec())))
         .unwrap();
 
-    // Start a real transaction, mutate working file, prune orphan, then rollback cleanly.
+    // Modify tracked file with uncommitted content before `tx begin` so its blob is ONLY
+    // retained by the transaction checkpoint (not by HEAD or index!).
+    fs::write(f.repo.join("doc.txt"), "uncommitted pre-tx\n").unwrap();
+    let pre_tx_blob = Object::Blob(Blob::new(b"uncommitted pre-tx\n".to_vec())).hash();
     f.run(&["tx", "begin"]);
+    assert!(store.exists(&pre_tx_blob));
     fs::write(f.repo.join("doc.txt"), "during tx\n").unwrap();
 
     let pruned = f.run(&["gc", "--prune"]);
     assert_eq!(pruned["objects_pruned"], 1);
     assert!(!store.exists(&orphan));
+    assert!(store.exists(&pre_tx_blob));
 
     f.run(&["tx", "rollback"]);
     assert_eq!(
         fs::read_to_string(f.repo.join("doc.txt")).unwrap(),
-        "before tx\n"
+        "uncommitted pre-tx\n"
     );
 }
 

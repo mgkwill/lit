@@ -127,6 +127,11 @@ fn glob_to_regex(pattern: &str, anchored: bool) -> String {
                         // Exclude `/` in negated classes so `[!x]` cannot cross directory boundaries.
                         out.push_str("^/");
                         j += 1;
+                        // Escape a leading `-` so `[!-x]` does not form an unintended `/-x` range.
+                        if j < close && chars[j] == '-' {
+                            out.push_str("\\-");
+                            j += 1;
+                        }
                     }
                     while j < close {
                         if chars[j] == '\\' && j + 1 < close {
@@ -480,6 +485,10 @@ mod tests {
         let neg_slash = WatchFilter::compile("src[!x]main.rs").unwrap();
         assert!(!neg_slash.matches("src/main.rs"));
         assert!(neg_slash.matches("src_main.rs"));
+        let neg_hyphen = WatchFilter::compile("src/[!-x].rs").unwrap();
+        assert!(neg_hyphen.matches("src/a.rs"));
+        assert!(!neg_hyphen.matches("src/-.rs"));
+        assert!(!neg_hyphen.matches("src/x.rs"));
     }
 
     #[test]
