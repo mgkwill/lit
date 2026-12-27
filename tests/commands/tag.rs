@@ -246,3 +246,50 @@ fn test_tag_signed_creates_pq_signature() {
     );
     assert!(result.is_ok(), "Creating signed tag should succeed");
 }
+
+#[test]
+fn test_tag_rejects_path_traversal_and_special_names() {
+    let temp = init_test_repo();
+    create_commit(temp.path(), "test.txt", "hello", "Initial commit");
+    let sentinel = temp.path().join(".lit/sentinel.txt");
+    fs::write(&sentinel, "do-not-delete").unwrap();
+
+    let _cwd = super::test_helpers::CwdGuard::new(temp.path());
+
+    for bad in [
+        "../sentinel.txt",
+        "../../escape",
+        "foo/../bar",
+        "foo//bar",
+        "foo.lock",
+        "bad~1",
+        "bad^1",
+        "bad:ref",
+        "bad@{0}",
+        "-flag",
+    ] {
+        let create = lit::commands::tag::execute(
+            Some(bad.to_string()),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert!(create.is_err(), "tag create must reject '{bad}'");
+        let delete = lit::commands::tag::execute(
+            Some(bad.to_string()),
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert!(delete.is_err(), "tag delete must reject '{bad}'");
+    }
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do-not-delete");
+}

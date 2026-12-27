@@ -75,23 +75,21 @@ fn error_json(status: u16, code: &str, message: &str) -> (u16, String) {
     )
 }
 
-fn list_refs_json(repo_root: &Path, kind: &str) -> serde_json::Value {
+fn list_refs_json(repo_root: &Path, kind: &str) -> Result<serde_json::Value, LitError> {
     let mut refs = Vec::new();
     if kind == "all" || kind == "heads" {
-        if let Ok(head_refs) = crate::core::refs::list_refs(repo_root, "heads") {
-            for r in head_refs {
-                refs.push(serde_json::json!({"kind": "heads", "name": r.name, "hash": r.hash}));
-            }
+        let head_refs = crate::core::refs::list_refs(repo_root, "heads")?;
+        for r in head_refs {
+            refs.push(serde_json::json!({"kind": "heads", "name": r.name, "hash": r.hash}));
         }
     }
     if kind == "all" || kind == "tags" {
-        if let Ok(tag_refs) = crate::core::refs::list_refs(repo_root, "tags") {
-            for r in tag_refs {
-                refs.push(serde_json::json!({"kind": "tags", "name": r.name, "hash": r.hash}));
-            }
+        let tag_refs = crate::core::refs::list_refs(repo_root, "tags")?;
+        for r in tag_refs {
+            refs.push(serde_json::json!({"kind": "tags", "name": r.name, "hash": r.hash}));
         }
     }
-    serde_json::json!({"refs": refs})
+    Ok(serde_json::json!({"refs": refs}))
 }
 
 fn handle_v1(
@@ -104,7 +102,7 @@ fn handle_v1(
     match (method, path) {
         (Method::Get, "/api/v1/transport/refs") => {
             let kind = parse_query_param(url, "kind").unwrap_or_else(|| "all".to_string());
-            Ok((200, list_refs_json(repo_root, &kind).to_string()))
+            Ok((200, list_refs_json(repo_root, &kind)?.to_string()))
         }
 
         (Method::Get, "/api/v1/transport/head") => {
@@ -239,7 +237,7 @@ fn handle_v2(
             if !matches!(kind.as_str(), "all" | "heads" | "tags") {
                 return Ok(error_json(400, "INVALID_INPUT", "Invalid ref kind"));
             }
-            Ok((200, list_refs_json(repo_root, &kind).to_string()))
+            Ok((200, list_refs_json(repo_root, &kind)?.to_string()))
         }
 
         (Method::Get, "/api/v2/transport/head") => {
@@ -783,16 +781,6 @@ fn handle_upload_object_chunk(body: &str, repo_root: &Path) -> Result<(u16, Stri
     result
 }
 
-fn lfs_object_path(repo_root: &Path, oid: &str) -> Result<PathBuf, (u16, String)> {
-    if !is_valid_hex_hash(oid) {
-        return Err((400, "Invalid 192-hex LFS object ID".to_string()));
-    }
-    let base = repo_root.join(".lit").join("lfs").join("objects");
-    let shard = &oid[..4];
-    let rest = &oid[4..];
-    Ok(base.join(shard).join(rest))
-}
-
 fn handle_lfs_batch(body: &str, repo_root: &Path) -> Result<(u16, String), LitError> {
     let payload: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
@@ -820,20 +808,18 @@ fn handle_lfs_batch(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
             return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS object ID"));
         };
         let declared_size = entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-        let path = match lfs_object_path(repo_root, oid) {
-            Ok(p) => p,
-            Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", &msg)),
-        };
-        let existing_size = match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => Some(meta.len()),
-            Ok(_) => {
-                return Ok(error_json(
-                    400,
-                    "INVALID_INPUT",
-                    "Invalid LFS storage entry",
-                ));
+        let existing_size = match super::lfs::lfs_object_plaintext_size(repo_root, oid) {
+            Ok(size) => size,
+            Err(e) => {
+                let msg = e.internal_message();
+                if msg.contains("Invalid LFS")
+                    || msg.contains("symlink")
+                    || msg.contains("regular file")
+                {
+                    return Ok(error_json(400, "INVALID_INPUT", msg));
+                }
+                return Err(e);
             }
-            Err(_) => None,
         };
         if operation == "download" {
             if let Some(size) = existing_size {
@@ -867,33 +853,31 @@ fn handle_lfs_batch(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
 }
 
 fn handle_lfs_download(url: &str, oid: &str, repo_root: &Path) -> Result<(u16, String), LitError> {
-    let path = match lfs_object_path(repo_root, oid) {
-        Ok(p) => p,
-        Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", &msg)),
-    };
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) if m.is_file() => m,
-        Ok(_) => {
-            return Ok(error_json(
-                400,
-                "INVALID_INPUT",
-                "Invalid LFS storage entry",
-            ))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(error_json(404, "NOT_FOUND", "LFS object not found"));
-        }
-        Err(e) => return Err(format!("Inspect LFS object: {e}").into()),
-    };
-    let data = fs::read(&path).map_err(|e| format!("Read LFS object: {e}"))?;
-    if ObjectHash::from_bytes(&data).as_str() != oid {
+    if !is_valid_hex_hash(oid) {
         return Ok(error_json(
-            500,
-            "HASH_MISMATCH",
-            "Stored LFS object failed integrity check",
+            400,
+            "INVALID_INPUT",
+            "Invalid 192-hex LFS object ID",
         ));
     }
-    let total_size = meta.len();
+    let data = match super::lfs::read_lfs_object_by_oid(repo_root, oid) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(error_json(404, "NOT_FOUND", "LFS object not found")),
+        Err(e) => {
+            let msg = e.internal_message();
+            if msg.contains("integrity check") {
+                return Ok(error_json(500, "HASH_MISMATCH", msg));
+            }
+            if msg.contains("Invalid LFS")
+                || msg.contains("symlink")
+                || msg.contains("regular file")
+            {
+                return Ok(error_json(400, "INVALID_INPUT", msg));
+            }
+            return Err(e);
+        }
+    };
+    let total_size = data.len() as u64;
     let offset = parse_query_param(url, "offset")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
@@ -966,12 +950,17 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
         ));
     }
 
-    let final_path = match lfs_object_path(repo_root, oid) {
-        Ok(p) => p,
-        Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", &msg)),
-    };
+    if let Err(msg) = super::lfs::lfs_object_path(repo_root, oid) {
+        return Ok(error_json(400, "INVALID_INPUT", &msg));
+    }
     let staging_dir = repo_root.join(".lit").join("tmp").join("lfs-uploads");
     fs::create_dir_all(&staging_dir).map_err(|e| format!("Create LFS staging dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Protect LFS staging dir: {e}"))?;
+    }
     cleanup_stale_uploads(&staging_dir);
 
     let part_path = staging_dir.join(format!("{upload_id}.part"));
@@ -1000,11 +989,22 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
         }
     };
     {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(&part_path)
             .map_err(|e| format!("Open LFS stage: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Protect LFS stage: {e}"))?;
+        }
         file.write_all(&chunk)
             .map_err(|e| format!("Write LFS chunk: {e}"))?;
     }
@@ -1037,10 +1037,8 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
                 "Uploaded LFS object hash mismatch",
             ));
         }
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Create LFS shard dir: {e}"))?;
-        }
-        fs::rename(&part_path, &final_path).map_err(|e| format!("Persist LFS object: {e}"))?;
+        // Route persistence through the shared encryption-aware LFS storage helper.
+        super::lfs::store_lfs_object(repo_root, &data)?;
         Ok((
             200,
             serde_json::json!({
@@ -1230,10 +1228,38 @@ fn update_remote_ref_cas(
     )?;
 
     if let Some(head) = initialize_head {
+        let _key_guard = crate::crypto::encryption::lock_key_writes(repo_root, false)
+            .map_err(|e| (500, format!("Lock encryption key: {e}")))?;
+        crate::crypto::encryption::require_rotation_complete(repo_root).map_err(|e| (500, e))?;
+        let enc =
+            crate::crypto::encryption::EncryptionConfig::load(repo_root).map_err(|e| (500, e))?;
+        let content = format!("{head}\n");
+        let bytes = if enc.enabled {
+            let manager =
+                crate::crypto::encryption::EncryptionManager::for_repository(repo_root, None, true)
+                    .map_err(|e| (500, e))?;
+            manager.encrypt(content.as_bytes()).map_err(|e| (500, e))?
+        } else {
+            content.into_bytes()
+        };
         let dir = repo_root.join(".lit");
         let mut prepared =
             tempfile::NamedTempFile::new_in(&dir).map_err(|e| (500, e.to_string()))?;
-        writeln!(prepared, "{head}").map_err(|e| (500, e.to_string()))?;
+        #[cfg(unix)]
+        if enc.enabled {
+            use std::os::unix::fs::PermissionsExt;
+            prepared
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| (500, e.to_string()))?;
+        }
+        prepared
+            .write_all(&bytes)
+            .map_err(|e| (500, e.to_string()))?;
+        prepared
+            .as_file()
+            .sync_all()
+            .map_err(|e| (500, e.to_string()))?;
         if let Err(error) = prepared.persist_noclobber(dir.join("HEAD")) {
             if error.error.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err((500, format!("Initialize remote HEAD: {}", error.error)));

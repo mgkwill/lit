@@ -453,7 +453,9 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
                         {
                             continue;
                         }
-                        let ref_oid = fs::read_to_string(&path)?.trim().to_owned();
+                        let ref_oid = crate::core::refs::read_ref_file(&target, &path)?
+                            .trim()
+                            .to_owned();
                         if ref_oid != base {
                             return Err(LitError::repository(
                                 "Workspace has refs pointing away from its pinned base; re-run with --force to destroy",
@@ -493,6 +495,57 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
                 return Err(LitError::repository(
                     "Workspace has unexpected stash state; re-run with --force to destroy",
                 ));
+            }
+        }
+        // Refuse removal if any ignored/untracked working files exist outside the index
+        // (status deliberately omits ignored files, which could hold unique user data).
+        let index = Index::load_with_encryption(&target, None)?;
+        for entry in WalkDir::new(&target)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| !(e.depth() == 1 && e.file_name() == std::ffi::OsStr::new(".lit")))
+        {
+            let entry = entry.map_err(|e| {
+                LitError::repository(format!(
+                    "Cannot verify workspace preservation: {e}; re-run with --force to destroy"
+                ))
+            })?;
+            if entry.file_type().is_file() || entry.file_type().is_symlink() {
+                let rel = entry
+                    .path()
+                    .strip_prefix(&target)
+                    .map_err(|_| {
+                        LitError::repository(
+                            "Cannot verify workspace preservation; re-run with --force to destroy",
+                        )
+                    })?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if !index.entries.contains_key(&rel) {
+                    return Err(LitError::repository(
+                        "Workspace has ignored or untracked files that would be lost; re-run with --force to destroy",
+                    ));
+                }
+            }
+        }
+        // Refuse removal if any sandbox state exists under `.lit/sandboxes` or `.lit/sandbox-meta`.
+        for sb_dir in [".lit/sandboxes", ".lit/sandbox-meta"] {
+            let p = target.join(sb_dir);
+            if let Ok(meta) = p.symlink_metadata() {
+                if !meta.is_dir() {
+                    return Err(LitError::repository(
+                        "Workspace has unexpected sandbox metadata; re-run with --force to destroy",
+                    ));
+                }
+                if fs::read_dir(&p)
+                    .map_err(|e| LitError::repository(format!("Cannot inspect {sb_dir}: {e}")))?
+                    .next()
+                    .is_some()
+                {
+                    return Err(LitError::repository(
+                        "Workspace has sandbox state that may contain unapplied work; re-run with --force to destroy",
+                    ));
+                }
             }
         }
     }

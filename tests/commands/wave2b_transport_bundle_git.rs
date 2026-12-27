@@ -9,15 +9,20 @@
 use lit::core::refs::ExpectedRef;
 use lit::core::{Blob, Object, ObjectHash};
 use lit::storage::ObjectStore;
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+fn lit_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_lit"))
+}
 
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -945,6 +950,240 @@ fn astra_c1_h1_h2_h3_h4_h5_regression_guards() {
         .delete_ref("heads", "../tags/rel", None)
         .is_err());
     assert!(file_remote.delete_ref("other", "main", None).is_err());
+}
+
+#[test]
+fn test_cross_wave_h1_h2_h4_fetch_encrypted_lfs_and_head() {
+    // ── H1: First-time native tag fetch must not deadlock ──
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    lit_json(remote.path(), &["init", "."]);
+    fs::write(remote.path().join("a.txt"), "v1\n").unwrap();
+    lit_json(remote.path(), &["add", "a.txt"]);
+    let c1 = lit_json(remote.path(), &["commit", "-m", "v1"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    lit_json(remote.path(), &["tag", "v1.0"]);
+
+    lit_json(local.path(), &["init", "."]);
+    let remote_url = format!("file://{}", remote.path().display());
+    lit_json(local.path(), &["remote", "add", "origin", &remote_url]);
+    let mut child = Command::new(lit_binary())
+        .args(["fetch", "origin"])
+        .current_dir(local.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "H1: first-time tag fetch deadlocked"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "fetch failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        lit::core::refs::read_ref(local.path(), "tags/v1.0").unwrap(),
+        c1
+    );
+
+    // ── H2 + H4: Encrypted LFS over transport v2 + encrypted HEAD clone/first-push + list_refs error ──
+    let enc_repo = TempDir::new().unwrap();
+    let enc_bare = TempDir::new().unwrap();
+    let pass_dir = TempDir::new().unwrap();
+    let pass_file = pass_dir.path().join("enc.pass");
+    fs::write(&pass_file, "Transport-Enc-Pass-2026!\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pass_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let init_enc = Command::new(lit_binary())
+        .args(["init", "--encrypt", "."])
+        .current_dir(enc_repo.path())
+        .env("LIT_PASSPHRASE_FILE", &pass_file)
+        .output()
+        .unwrap();
+    assert!(
+        init_enc.status.success(),
+        "init --encrypt failed: {}",
+        String::from_utf8_lossy(&init_enc.stderr)
+    );
+    fs::write(enc_repo.path().join("secret.txt"), "top-secret-data\n").unwrap();
+    let out_add = Command::new(lit_binary())
+        .args(["add", "secret.txt"])
+        .current_dir(enc_repo.path())
+        .env("LIT_PASSPHRASE_FILE", &pass_file)
+        .output()
+        .unwrap();
+    assert!(out_add.status.success());
+    let out_commit = Command::new(lit_binary())
+        .args(["commit", "-m", "secret commit"])
+        .current_dir(enc_repo.path())
+        .env("LIT_PASSPHRASE_FILE", &pass_file)
+        .output()
+        .unwrap();
+    assert!(out_commit.status.success());
+
+    // Encrypted HEAD read via native transport
+    std::env::set_var("LIT_PASSPHRASE_FILE", &pass_file);
+    let head = lit::network::transport::read_remote_head(enc_repo.path()).unwrap();
+    assert!(
+        head.starts_with("ref: refs/heads/"),
+        "expected symbolic HEAD, got {head}"
+    );
+
+    // First push to encrypted bare repo must initialize encrypted HEAD
+    let init_bare = Command::new(lit_binary())
+        .args(["init", "--bare", "--encrypt", "."])
+        .current_dir(enc_bare.path())
+        .env("LIT_PASSPHRASE_FILE", &pass_file)
+        .output()
+        .unwrap();
+    assert!(init_bare.status.success());
+    // Copy encrypted objects & encryption config/key into enc_bare and drop HEAD so first push initializes it.
+    let _ = fs::remove_file(enc_bare.path().join(".lit/HEAD"));
+    fs::copy(
+        enc_repo.path().join(".lit/encryption.toml"),
+        enc_bare.path().join(".lit/encryption.toml"),
+    )
+    .unwrap();
+    if let Ok(entries) = fs::read_dir(enc_repo.path().join(".lit/keys")) {
+        fs::create_dir_all(enc_bare.path().join(".lit/keys")).unwrap();
+        for e in entries.flatten() {
+            fs::copy(e.path(), enc_bare.path().join(".lit/keys").join(e.file_name())).unwrap();
+        }
+    }
+    let src_objects = enc_repo.path().join(".lit/objects");
+    let dst_objects = enc_bare.path().join(".lit/objects");
+    for shard in fs::read_dir(&src_objects).unwrap().flatten() {
+        let spath = shard.path();
+        if spath.is_dir() {
+            let dshard = dst_objects.join(shard.file_name());
+            fs::create_dir_all(&dshard).unwrap();
+            for obj_entry in fs::read_dir(&spath).unwrap().flatten() {
+                fs::copy(obj_entry.path(), dshard.join(obj_entry.file_name())).unwrap();
+            }
+        }
+    }
+    let commit_hash = lit::core::refs::read_head(enc_repo.path()).unwrap();
+    lit::network::transport::update_remote_branch_ref_cas(
+        enc_bare.path(),
+        "main",
+        &commit_hash,
+        None,
+        true,
+    )
+    .unwrap();
+    let raw_bare_head = fs::read(enc_bare.path().join(".lit/HEAD")).unwrap();
+    assert!(
+        !raw_bare_head.starts_with(b"ref: "),
+        "H4: bare encrypted HEAD leaked plaintext"
+    );
+    assert_eq!(
+        lit::network::transport::read_remote_head(enc_bare.path()).unwrap(),
+        "ref: refs/heads/main"
+    );
+
+    // H2: Transport v2 LFS chunk upload encrypts on disk, batch reports plaintext size, download decrypts
+    let secret_lfs = b"super-secret-lfs-transport-v2-payload-9876543210";
+    let oid = lit::core::ObjectHash::from_bytes(secret_lfs)
+        .as_str()
+        .to_string();
+    let chunk_body = json!({
+        "upload_id": "enc-lfs-1",
+        "oid": oid,
+        "offset": 0,
+        "total_size": secret_lfs.len(),
+        "finish": true,
+        "data": base64_encode_test(secret_lfs),
+    })
+    .to_string();
+    let (status, resp) = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Post,
+        "/api/v2/transport/lfs/chunk",
+        &chunk_body,
+        enc_repo.path(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(status, 200, "LFS chunk upload failed: {resp}");
+    let lfs_disk = fs::read(
+        enc_repo
+            .path()
+            .join(".lit/lfs/objects")
+            .join(&oid[..4])
+            .join(&oid[4..]),
+    )
+    .unwrap();
+    assert!(
+        !lfs_disk.windows(secret_lfs.len()).any(|w| w == secret_lfs),
+        "H2: LFS payload stored in plaintext in encrypted repo"
+    );
+
+    let batch_body = json!({
+        "operation": "download",
+        "objects": [{"oid": oid, "size": 0}],
+    })
+    .to_string();
+    let (bstatus, bresp) = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Post,
+        "/api/v2/transport/lfs/batch",
+        &batch_body,
+        enc_repo.path(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(bstatus, 200, "LFS batch failed: {bresp}");
+    let bjson: Value = serde_json::from_str(&bresp).unwrap();
+    assert_eq!(
+        bjson["objects"][0]["size"].as_u64().unwrap(),
+        secret_lfs.len() as u64,
+        "H2: batch must report plaintext size"
+    );
+
+    let (dstatus, dresp) = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Get,
+        &format!("/api/v2/transport/lfs/objects/{oid}"),
+        "",
+        enc_repo.path(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(dstatus, 200, "LFS download failed: {dresp}");
+    let djson: Value = serde_json::from_str(&dresp).unwrap();
+    assert_eq!(djson["size"].as_u64().unwrap(), secret_lfs.len() as u64);
+    assert_eq!(
+        djson["data"].as_str().unwrap(),
+        base64_encode_test(secret_lfs)
+    );
+
+    // H4: list_refs must propagate decryption errors rather than returning empty refs
+    fs::write(
+        enc_repo.path().join(".lit/refs/heads/corrupt"),
+        [1u8, 2, 3, 4],
+    )
+    .unwrap();
+    let refs_res = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Get,
+        "/api/v2/transport/refs?kind=heads",
+        "",
+        enc_repo.path(),
+    )
+    .unwrap();
+    assert!(
+        refs_res.is_err(),
+        "H4: corrupt encrypted ref must propagate error instead of silent omission"
+    );
+    std::env::remove_var("LIT_PASSPHRASE_FILE");
 }
 
 fn base64_encode_test(data: &[u8]) -> String {

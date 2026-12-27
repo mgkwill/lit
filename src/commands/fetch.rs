@@ -158,7 +158,7 @@ pub(super) fn fetch_from(
     for tag in &tags_to_fetch {
         let ref_name = format!("tags/{}", tag.name);
         if std::fs::symlink_metadata(repo_root.join(".lit").join("refs").join(&ref_name)).is_err() {
-            crate::core::refs::write_ref_cas(
+            crate::core::refs::write_ref_cas_locked(
                 repo_root,
                 &ref_name,
                 crate::core::refs::ExpectedRef::Absent,

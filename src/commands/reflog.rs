@@ -1,7 +1,11 @@
 use crate::core::{find_repo_root, get_current_branch};
+use crate::crypto::encryption::{
+    lock_key_writes, require_rotation_complete, EncryptionConfig, EncryptionManager,
+};
 use crate::response::{ReflogEntry, ReflogResponse};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +62,78 @@ fn reflog_path(repo_root: &Path, ref_name: &str) -> PathBuf {
         .join(encode_ref_filename(ref_name))
 }
 
+fn decode_reflog_bytes(repo_root: &Path, bytes: &[u8]) -> Result<String, crate::errors::LitError> {
+    if crate::core::refs::is_encrypted_ref(bytes) {
+        let config = EncryptionConfig::load(repo_root)?;
+        if !config.enabled {
+            return Err("Encrypted reflog requires repository encryption".into());
+        }
+        let manager = EncryptionManager::for_repository(repo_root, None, false)?;
+        let decoded = manager.decrypt(bytes)?;
+        String::from_utf8(decoded)
+            .map_err(|e| format!("Invalid UTF-8 in decrypted reflog: {e}").into())
+    } else {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|e| format!("Invalid UTF-8 in reflog: {e}").into())
+    }
+}
+
+/// Read a reflog file, decrypting transparently on encrypted repositories under the shared
+/// key-write guard and rotation-completeness check.
+pub(crate) fn read_reflog_text(
+    repo_root: &Path,
+    path: &Path,
+) -> Result<String, crate::errors::LitError> {
+    let _key_guard =
+        lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+    require_rotation_complete(repo_root)?;
+    let bytes = fs::read(path).map_err(|e| format!("Failed to read reflog: {e}"))?;
+    decode_reflog_bytes(repo_root, &bytes)
+}
+
+fn write_reflog_atomic(
+    repo_root: &Path,
+    path: &Path,
+    json_bytes: &[u8],
+) -> Result<(), crate::errors::LitError> {
+    let _key_guard =
+        lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+    require_rotation_complete(repo_root)?;
+    let config = EncryptionConfig::load(repo_root)?;
+    let existing_encrypted = match fs::read(path) {
+        Ok(bytes) => crate::core::refs::is_encrypted_ref(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("Cannot inspect existing reflog: {e}").into()),
+    };
+    if existing_encrypted && !config.enabled {
+        return Err("Encrypted reflog requires repository encryption".into());
+    }
+    if config.enabled {
+        let manager = EncryptionManager::for_repository(repo_root, None, true)?;
+        let ciphertext = manager.encrypt(json_bytes)?;
+        let parent = path.parent().ok_or("Reflog path has no parent directory")?;
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        tmp.write_all(&ciphertext)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        {
+            let _ = fs::File::open(parent).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    } else {
+        super::worktree::replace(path, json_bytes)
+    }
+}
+
 /// Validate that an existing reflog file (if present) is readable and valid JSON
 /// BEFORE mutating any branch ref or HEAD.
 pub(crate) fn validate_reflog(
@@ -71,7 +147,7 @@ pub(crate) fn validate_reflog(
     if !path.exists() {
         return Ok(());
     }
-    let data = fs::read_to_string(&path).map_err(|e| format!("Failed to read reflog: {}", e))?;
+    let data = read_reflog_text(repo_root, &path)?;
     let _: ReflogFile = serde_json::from_str(&data)
         .map_err(|e| format!("Malformed reflog for '{}': {}", ref_name, e))?;
     Ok(())
@@ -97,7 +173,7 @@ pub(crate) fn latest_new_hash(
     if !path.exists() {
         return Ok(None);
     }
-    let data = fs::read_to_string(&path).map_err(|e| format!("Failed to read reflog: {}", e))?;
+    let data = read_reflog_text(repo_root, &path)?;
     let reflog: ReflogFile = serde_json::from_str(&data)
         .map_err(|e| format!("Malformed reflog for '{}': {}", ref_name, e))?;
     Ok(reflog.entries.last().map(|r| r.new_hash.clone()))
@@ -124,8 +200,7 @@ pub fn append_reflog(
     let path = reflog_path(repo_root, ref_name);
 
     let mut reflog = if path.exists() {
-        let data =
-            fs::read_to_string(&path).map_err(|e| format!("Failed to read reflog: {}", e))?;
+        let data = read_reflog_text(repo_root, &path)?;
         serde_json::from_str(&data)
             .map_err(|e| format!("Malformed reflog for '{}': {}", ref_name, e))?
     } else {
@@ -144,7 +219,7 @@ pub fn append_reflog(
 
     let data = serde_json::to_vec_pretty(&reflog)
         .map_err(|e| format!("Failed to serialize reflog: {}", e))?;
-    super::worktree::replace(&path, &data)
+    write_reflog_atomic(repo_root, &path, &data)
 }
 
 /// Record a HEAD movement in both the active branch reflog (when attached) and `HEAD`.
@@ -198,8 +273,7 @@ pub fn execute(
         });
     }
 
-    let data =
-        fs::read_to_string(&legacy_path).map_err(|e| format!("Failed to read reflog: {}", e))?;
+    let data = read_reflog_text(&repo_root, &legacy_path)?;
     let reflog: ReflogFile = serde_json::from_str(&data)
         .map_err(|e| format!("Failed to parse reflog for '{}': {}", target_ref, e))?;
 

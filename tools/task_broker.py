@@ -402,6 +402,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'POST' and route == '/v4/artifacts':
                 if self.server.replica is not None:
                     raise admission.Rejected('artifact_replication_unsupported',503,False)
+                if not callable(getattr(self.server, 'v4_publisher', None)):
+                    raise admission.Rejected('v4_publisher_unconfigured',501,False)
                 lengths=self.headers.get_all('Content-Length',[])
                 max_bytes=int(config.get('max_artifact_bytes',admission.MAX_ARTIFACT_BYTES))
                 if (len(lengths)!=1 or not lengths[0].isdigit() or not 0<int(lengths[0])<=max_bytes

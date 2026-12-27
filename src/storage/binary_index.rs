@@ -205,19 +205,15 @@ impl StatCache {
     }
 
     fn try_save(&self, repo_root: &Path) -> Result<(), String> {
+        let _key_guard =
+            lock_key_writes(repo_root, false).map_err(|e| format!("Lock key writes: {e}"))?;
         require_rotation_complete(repo_root)?;
         let lit_dir = repo_root.join(".lit");
         let cache_path = lit_dir.join("index.cache");
         let plain = encode_stat_cache(self)?;
         let encryption_enabled = EncryptionConfig::load(repo_root)?.enabled;
-        let _key_guard = if encryption_enabled {
-            Some(lock_key_writes(repo_root, false).map_err(|e| format!("Lock key writes: {e}"))?)
-        } else {
-            None
-        };
         let bytes = if encryption_enabled {
-            // Re-verify rotation didn't start before locking and don't create a new key for a cache.
-            require_rotation_complete(repo_root)?;
+            // Don't create a new key just for a disposable stat cache.
             let manager = EncryptionManager::for_repository(repo_root, None, false)?;
             manager.encrypt(&plain)?
         } else {
@@ -225,6 +221,13 @@ impl StatCache {
         };
         let mut tmp = tempfile::NamedTempFile::new_in(&lit_dir)
             .map_err(|e| format!("Create temp index cache: {e}"))?;
+        #[cfg(unix)]
+        if encryption_enabled {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Protect temp index cache: {e}"))?;
+        }
         tmp.write_all(&bytes)
             .map_err(|e| format!("Write temp index cache: {e}"))?;
         tmp.as_file()

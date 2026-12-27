@@ -855,3 +855,161 @@ fn secret_env_vars_and_non_cli_signing_policy() {
         "expected H8 persistent signing denial on non-CLI entrypoint: {err}"
     );
 }
+
+#[test]
+fn test_cross_wave_h3_reflog_caches_gc_and_h5_encrypted_workspace_destroy() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let pass_file = tmp.path().join("pass.txt");
+    fs::write(&pass_file, "CrossWave-H3-H5-Pass-2026!\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pass_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let enc_env = vec![("LIT_PASSPHRASE_FILE", pass_file.to_str().unwrap())];
+    let secret_msg = "REFLOG_SECRET_MESSAGE_ALPHA_999";
+
+    let (ok, _, err) = run_lit(&home, &repo, &["init"], &[]);
+    assert!(ok, "init failed: {err}");
+    fs::write(repo.join(".litignore"), "ignored.local\n").unwrap();
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    let (ok, _, err) = run_lit(&home, &repo, &["add", "a.txt", ".litignore"], &[]);
+    assert!(ok, "add failed: {err}");
+    let (ok, c1, err) = run_lit(&home, &repo, &["commit", "-m", secret_msg], &[]);
+    assert!(ok, "commit failed: {err}");
+    let base_oid = c1["hash"].as_str().unwrap().to_string();
+
+    // Seed disposable plaintext caches before enabling encryption.
+    fs::create_dir_all(repo.join(".lit/git-cache/objects")).unwrap();
+    fs::write(repo.join(".lit/git-cache/objects/leak"), b"stale-git-cache").unwrap();
+    fs::write(repo.join(".lit/index.cache"), b"stale-index-cache").unwrap();
+
+    // Enable encryption: caches MUST be retired and reflogs MUST be encrypted.
+    let (ok, _, err) = run_lit(&home, &repo, &["key", "enable-encryption"], &enc_env);
+    assert!(ok, "enable-encryption failed: {err}");
+    assert!(
+        !repo.join(".lit/git-cache").exists(),
+        "H3: .lit/git-cache must be removed on enable-encryption"
+    );
+    assert!(
+        !repo.join(".lit/index.cache").exists(),
+        "H3: .lit/index.cache must be removed on enable-encryption"
+    );
+    assert!(
+        scan_dir_for_needle(&repo.join(".lit/reflog"), secret_msg.as_bytes()).is_empty(),
+        "H3: reflog leaked plaintext commit message"
+    );
+    assert!(
+        scan_dir_for_needle(&repo.join(".lit/reflog"), base_oid.as_bytes()).is_empty(),
+        "H3: reflog leaked plaintext commit hash"
+    );
+
+    // Subsequent commit on encrypted repo must also write encrypted reflog entries.
+    let secret_msg2 = "REFLOG_SECRET_MESSAGE_BETA_888";
+    fs::write(repo.join("b.txt"), "world\n").unwrap();
+    let (ok, _, err) = run_lit(&home, &repo, &["add", "b.txt"], &enc_env);
+    assert!(ok, "add2 failed: {err}");
+    let (ok, c2, err) = run_lit(&home, &repo, &["commit", "-m", secret_msg2], &enc_env);
+    assert!(ok, "commit2 failed: {err}");
+    let tip_oid = c2["hash"].as_str().unwrap().to_string();
+    assert!(
+        scan_dir_for_needle(&repo.join(".lit/reflog"), secret_msg2.as_bytes()).is_empty(),
+        "H3: new commit reflog leaked plaintext message"
+    );
+
+    // `lit reflog` and `lit gc --prune` must read encrypted reflogs cleanly.
+    let (ok, rlog, err) = run_lit(&home, &repo, &["reflog"], &enc_env);
+    assert!(ok, "reflog failed: {err}");
+    assert!(
+        rlog["entries"].as_array().unwrap().len() >= 2,
+        "expected >=2 reflog entries: {rlog}"
+    );
+    let (ok, _, err) = run_lit(&home, &repo, &["gc", "--prune"], &enc_env);
+    assert!(ok, "gc --prune failed on encrypted reflogs: {err}");
+
+    // H5: Encrypted workspace destroy checks (clean, sandbox state, ignored file, --force)
+    #[cfg(unix)]
+    {
+        let ws = tmp.path().join("ws-enc");
+        let (ok, _, err) = run_lit(
+            &home,
+            &repo,
+            &[
+                "workspace",
+                "create",
+                ws.to_str().unwrap(),
+                "--base",
+                &tip_oid,
+            ],
+            &enc_env,
+        );
+        assert!(ok, "workspace create failed: {err}");
+
+        // Sandbox state must block non-forced destroy.
+        fs::create_dir_all(ws.join(".lit/sandboxes/sb1")).unwrap();
+        let (ok, _, err) = run_lit(
+            &home,
+            &repo,
+            &["workspace", "destroy", ws.to_str().unwrap()],
+            &enc_env,
+        );
+        assert!(
+            !ok && err.contains("sandbox"),
+            "expected sandbox block: {err}"
+        );
+        fs::remove_dir_all(ws.join(".lit/sandboxes")).unwrap();
+
+        // Ignored working file must block non-forced destroy.
+        fs::write(ws.join("ignored.local"), "precious-local-data").unwrap();
+        let (ok, _, err) = run_lit(
+            &home,
+            &repo,
+            &["workspace", "destroy", ws.to_str().unwrap()],
+            &enc_env,
+        );
+        assert!(
+            !ok && err.contains("ignored"),
+            "expected ignored block: {err}"
+        );
+        fs::remove_file(ws.join("ignored.local")).unwrap();
+
+        // Clean encrypted workspace must succeed without --force (H5 residual encrypted ref read).
+        let (ok, _, err) = run_lit(
+            &home,
+            &repo,
+            &["workspace", "destroy", ws.to_str().unwrap()],
+            &enc_env,
+        );
+        assert!(ok, "clean encrypted workspace destroy failed: {err}");
+        assert!(!ws.exists());
+
+        // Forced destroy still removes workspace with sandbox state.
+        let ws2 = tmp.path().join("ws-force");
+        let (ok, _, err) = run_lit(
+            &home,
+            &repo,
+            &[
+                "workspace",
+                "create",
+                ws2.to_str().unwrap(),
+                "--base",
+                &tip_oid,
+            ],
+            &enc_env,
+        );
+        assert!(ok, "workspace2 create failed: {err}");
+        fs::create_dir_all(ws2.join(".lit/sandboxes/sb2")).unwrap();
+        let (ok, _, err) = run_lit(
+            &home,
+            &repo,
+            &["workspace", "destroy", ws2.to_str().unwrap(), "--force"],
+            &enc_env,
+        );
+        assert!(ok, "forced workspace destroy failed: {err}");
+        assert!(!ws2.exists());
+    }
+}

@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 
 from task_broker import private_file
 import task_ownership as ownership
@@ -80,11 +81,42 @@ def install_new(staged, destination):
         os.close(directory)
 
 
+def expire_stale_artifacts_before_export(root, *, ttl_seconds=None, now=None):
+    """Transactionally expire TTL-elapsed unbound artifacts on an idle stopped broker."""
+    import broker_admission as admission
+    import broker_db
+    source=private_file(root/'queue.sqlite')
+    if broker_db.has_sidecars(source):
+        raise ValueError('export requires a checkpoint database without SQLite sidecars')
+    ttl=admission.ARTIFACT_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    ts=time.time() if now is None else now
+    with database_readonly(source) as ro:
+        has_table=ro.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_manifests'"
+        ).fetchone()
+        if not has_table:
+            return 0
+        stale=ro.execute(
+            "SELECT count(*) FROM artifact_manifests "
+            "WHERE phase='uploaded' AND claim IS NULL AND ? - created_at >= ?",
+            (ts,ttl),
+        ).fetchone()[0]
+        if not stale:
+            return 0
+    with closing(sqlite3.connect(source)) as rw:
+        rw.row_factory=sqlite3.Row
+        with rw:
+            expired=admission.expire_unbound_artifacts(rw,ttl_seconds=ttl,now=ts)
+            admission.prune_unreferenced_artifacts(rw,root,ttl_seconds=ttl,now=ts)
+    return expired
+
+
 def export_checkpoint(root, path, manifest):
     import broker_db
     source=private_file(root/'queue.sqlite')
     if broker_db.has_sidecars(source):
         raise ValueError('export requires a checkpoint database without SQLite sidecars')
+    expire_stale_artifacts_before_export(root)
     with staging_file(path.parent) as staged:
         with database_readonly(source) as db, closing(sqlite3.connect(staged)) as copy:
             db.backup(copy)

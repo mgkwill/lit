@@ -126,8 +126,7 @@ pub(crate) fn encode_ref_file(
 
 /// Read a reference file
 pub fn read_ref(repo_path: &Path, ref_name: &str) -> Result<String, String> {
-    let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
-
+    let ref_path = resolve_confined_ref_path(repo_path, ref_name)?;
     if !ref_path.exists() {
         return Err(format!("Reference '{}' not found", ref_name));
     }
@@ -143,7 +142,7 @@ pub fn read_ref_encrypted(
     ref_name: &str,
     encryption: &Arc<Mutex<EncryptionManager>>,
 ) -> Result<String, String> {
-    let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
+    let ref_path = resolve_confined_ref_path(repo_path, ref_name)?;
 
     if !ref_path.exists() {
         return Err(format!("Reference '{}' not found", ref_name));
@@ -217,7 +216,7 @@ fn atomic_write_file(repo_root: &Path, path: &Path, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
-fn validate_ref_name(ref_name: &str) -> Result<(), String> {
+pub(crate) fn validate_ref_name(ref_name: &str) -> Result<(), String> {
     if ref_name.is_empty() || ref_name.len() > 256 {
         return Err(format!("Invalid reference name: '{ref_name}'"));
     }
@@ -226,11 +225,87 @@ fn validate_ref_name(ref_name: &str) -> Result<(), String> {
         || ref_name.contains("..")
         || ref_name.contains("//")
         || ref_name.contains('\\')
-        || ref_name.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || ref_name.contains("@{")
+        || ref_name
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'['))
     {
         return Err(format!("Invalid reference name: '{ref_name}'"));
     }
+    for component in ref_name.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.ends_with(".lock")
+        {
+            return Err(format!("Invalid reference name: '{ref_name}'"));
+        }
+    }
     Ok(())
+}
+
+fn resolve_confined_ref_path(repo_path: &Path, ref_name: &str) -> Result<PathBuf, String> {
+    validate_ref_name(ref_name)?;
+    let mut cur = repo_path.to_path_buf();
+    for part in [".lit", "refs"] {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing symlink in reference path '{}': {}",
+                    ref_name,
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("Cannot inspect reference path '{}': {e}", ref_name));
+            }
+        }
+    }
+    let refs_root = cur.clone();
+    for part in ref_name.split('/') {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing symlink in reference path '{}': {}",
+                    ref_name,
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("Cannot inspect reference path '{}': {e}", ref_name));
+            }
+        }
+    }
+    if refs_root.exists() {
+        let canon_root = fs::canonicalize(&refs_root)
+            .map_err(|e| format!("Failed to canonicalize refs directory: {e}"))?;
+        let mut probe = cur.as_path();
+        loop {
+            if probe.exists() {
+                let canon_existing = fs::canonicalize(probe).map_err(|e| {
+                    format!("Failed to canonicalize reference path '{}': {e}", ref_name)
+                })?;
+                if !canon_existing.starts_with(&canon_root) {
+                    return Err(format!("Reference '{}' escapes refs directory", ref_name));
+                }
+                break;
+            }
+            if probe == refs_root {
+                break;
+            }
+            match probe.parent() {
+                Some(parent) => probe = parent,
+                None => break,
+            }
+        }
+    }
+    Ok(cur)
 }
 
 /// Read HEAD as a typed `HeadState`, preserving real I/O, corruption, and decryption errors.
@@ -243,11 +318,7 @@ pub fn read_head_state(repo_path: &Path) -> Result<HeadState, String> {
         read_ref_file(repo_path, &head_path).map_err(|e| format!("Failed to read HEAD: {e}"))?;
     let trimmed = content.trim();
     if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-        validate_ref_name(branch)?;
-        let ref_path = get_lit_dir(repo_path)
-            .join("refs")
-            .join("heads")
-            .join(branch);
+        let ref_path = resolve_confined_ref_path(repo_path, &format!("heads/{branch}"))?;
         match fs::read(&ref_path) {
             Ok(bytes) => {
                 let target = decode_ref_bytes(repo_path, &bytes)
@@ -268,7 +339,6 @@ pub fn read_head_state(repo_path: &Path) -> Result<HeadState, String> {
         }
     } else if let Some(ref_name) = trimmed.strip_prefix("ref: ") {
         let stripped = ref_name.strip_prefix("refs/").unwrap_or(ref_name);
-        validate_ref_name(stripped)?;
         let target = read_ref(repo_path, stripped)?;
         if !crate::core::ObjectHash::is_full_hex(&target) {
             return Err(format!("Malformed ref target in '{stripped}'"));
@@ -303,9 +373,8 @@ pub fn write_ref_cas_locked(
     expected: ExpectedRef,
     new_hash: &str,
 ) -> Result<(), String> {
-    validate_ref_name(ref_name)?;
+    let ref_path = resolve_confined_ref_path(repo_path, ref_name)?;
     require_rotation_complete(repo_path)?;
-    let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
     let current: Option<String> = match fs::read(&ref_path) {
         Ok(bytes) => Some(
             decode_ref_bytes(repo_path, &bytes)
@@ -349,7 +418,7 @@ pub fn write_ref_cas_locked(
 
 /// Write a reference file
 pub fn write_ref(repo_path: &Path, ref_name: &str, hash: &str) -> Result<(), String> {
-    let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
+    let ref_path = resolve_confined_ref_path(repo_path, ref_name)?;
 
     if let Some(parent) = ref_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create ref directory: {}", e))?;
@@ -365,12 +434,11 @@ pub fn write_ref_encrypted(
     hash: &str,
     encryption: &Arc<Mutex<EncryptionManager>>,
 ) -> Result<(), String> {
-    validate_ref_name(ref_name)?;
+    let ref_path = resolve_confined_ref_path(repo_path, ref_name)?;
     let _key_guard =
         lock_key_writes(repo_path, false).map_err(|e| format!("Lock encryption key: {e}"))?;
     require_rotation_complete(repo_path)?;
     let config = EncryptionConfig::load(repo_path)?;
-    let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
 
     let data = format!("{}\n", hash);
 
@@ -389,11 +457,17 @@ pub fn write_ref_encrypted(
 
 /// Delete a reference
 pub fn delete_ref(repo_path: &Path, ref_name: &str) -> Result<(), String> {
+    let ref_path = resolve_confined_ref_path(repo_path, ref_name)?;
     require_rotation_complete(repo_path)?;
-    let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
-
-    if !ref_path.exists() {
-        return Err(format!("Reference '{}' not found", ref_name));
+    let meta = fs::symlink_metadata(&ref_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("Reference '{}' not found", ref_name)
+        } else {
+            format!("Failed to inspect reference '{}': {}", ref_name, e)
+        }
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Reference '{}' is not a regular file", ref_name));
     }
 
     fs::remove_file(&ref_path).map_err(|e| format!("Failed to delete reference: {}", e))

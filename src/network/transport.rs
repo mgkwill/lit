@@ -434,13 +434,43 @@ pub fn update_remote_branch_ref_cas(
     };
     crate::core::refs::write_ref_cas_locked(remote_path, &reference, cas, hash)?;
     if let Some(head) = initialize_head {
-        use std::io::Write;
-        let dir = remote_path.join(".lit");
-        let mut prepared = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
-        writeln!(prepared, "{head}").map_err(|e| e.to_string())?;
-        if let Err(error) = prepared.persist_noclobber(dir.join("HEAD")) {
-            if error.error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(format!("Initialize remote HEAD: {}", error.error));
+        let head_path = remote_path.join(".lit").join("HEAD");
+        if head_path.symlink_metadata().is_err() {
+            // Use the shared key-write guard and encrypted-ref format so encrypted bare
+            // repositories initialize encrypted HEAD instead of leaking plaintext.
+            let _key_guard = crate::crypto::encryption::lock_key_writes(remote_path, false)
+                .map_err(|e| format!("Lock encryption key: {e}"))?;
+            crate::crypto::encryption::require_rotation_complete(remote_path)?;
+            let enc = crate::crypto::encryption::EncryptionConfig::load(remote_path)
+                .map_err(|e| e.to_string())?;
+            let content = format!("{head}\n");
+            let bytes = if enc.enabled {
+                let manager = crate::crypto::encryption::EncryptionManager::for_repository(
+                    remote_path,
+                    None,
+                    true,
+                )?;
+                manager.encrypt(content.as_bytes())?
+            } else {
+                content.into_bytes()
+            };
+            use std::io::Write;
+            let dir = remote_path.join(".lit");
+            let mut prepared = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            if enc.enabled {
+                use std::os::unix::fs::PermissionsExt;
+                prepared
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| e.to_string())?;
+            }
+            prepared.write_all(&bytes).map_err(|e| e.to_string())?;
+            prepared.as_file().sync_all().map_err(|e| e.to_string())?;
+            if let Err(error) = prepared.persist_noclobber(dir.join("HEAD")) {
+                if error.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(format!("Initialize remote HEAD: {}", error.error));
+                }
             }
         }
     }
@@ -459,7 +489,7 @@ pub fn is_fast_forward_push(
 /// Read HEAD from a remote repo (for clone).
 pub fn read_remote_head(remote_path: &Path) -> Result<String, String> {
     let head_path = remote_path.join(".lit").join("HEAD");
-    match fs::read_to_string(head_path) {
+    match crate::core::refs::read_ref_file(remote_path, &head_path) {
         Ok(content) => Ok(content.trim().to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let branches = list_remote_branches(remote_path)?;

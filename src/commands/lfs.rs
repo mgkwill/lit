@@ -329,6 +329,80 @@ pub fn read_lfs_object(
     Ok(plaintext)
 }
 
+/// Read, decrypt (if encrypted), and verify an LFS object by OID under the shared
+/// key-write guard and rotation-completeness check. Returns `Ok(None)` if absent.
+pub(crate) fn read_lfs_object_by_oid(
+    repo_root: &Path,
+    oid: &str,
+) -> Result<Option<Vec<u8>>, crate::errors::LitError> {
+    let _ = lfs_object_path(repo_root, oid)?;
+    let _key_guard =
+        lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+    require_rotation_complete(repo_root)?;
+    read_lfs_object_by_oid_locked(repo_root, oid)
+}
+
+fn read_lfs_object_by_oid_locked(
+    repo_root: &Path,
+    oid: &str,
+) -> Result<Option<Vec<u8>>, crate::errors::LitError> {
+    let obj_path = lfs_object_path(repo_root, oid)?;
+    let meta = match fs::symlink_metadata(&obj_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Err("LFS object path is not a regular file".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to inspect LFS object: {e}").into()),
+    };
+    let _ = meta;
+    let stored = fs::read(&obj_path).map_err(|e| format!("Failed to read LFS object: {e}"))?;
+    let config = EncryptionConfig::load(repo_root)?;
+    let plaintext = if config.enabled {
+        let manager = EncryptionManager::for_repository(repo_root, None, false)?;
+        match manager.decrypt(&stored) {
+            Ok(bytes) => bytes,
+            Err(decrypt_err) => {
+                if ObjectHash::from_bytes(&stored).as_str() == oid {
+                    return Err(
+                        "Legacy plaintext LFS object found in encrypted repository; run 'lit rotate-key' to encrypt it"
+                            .into(),
+                    );
+                }
+                return Err(decrypt_err.into());
+            }
+        }
+    } else {
+        stored
+    };
+    if ObjectHash::from_bytes(&plaintext).as_str() != oid {
+        return Err("Stored LFS object failed integrity check".into());
+    }
+    Ok(Some(plaintext))
+}
+
+/// Return the verified plaintext byte size of an LFS object (or `Ok(None)` if missing).
+/// On encrypted repositories, decrypts and verifies integrity under the shared key guard.
+pub(crate) fn lfs_object_plaintext_size(
+    repo_root: &Path,
+    oid: &str,
+) -> Result<Option<u64>, crate::errors::LitError> {
+    let _ = lfs_object_path(repo_root, oid)?;
+    let _key_guard =
+        lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+    require_rotation_complete(repo_root)?;
+    let obj_path = lfs_object_path(repo_root, oid)?;
+    let meta = match fs::symlink_metadata(&obj_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Err("LFS object path is not a regular file".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to inspect LFS object: {e}").into()),
+    };
+    let config = EncryptionConfig::load(repo_root)?;
+    if !config.enabled {
+        return Ok(Some(meta.len()));
+    }
+    Ok(read_lfs_object_by_oid_locked(repo_root, oid)?.map(|bytes| bytes.len() as u64))
+}
+
 /// Execute `lfs track` — add tracking patterns for large files
 pub fn execute_track(patterns: Vec<String>) -> Result<LfsTrackResponse, crate::errors::LitError> {
     let repo_root = find_repo_root()?;

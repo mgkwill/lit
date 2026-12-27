@@ -786,7 +786,7 @@ fn collect_gc_roots(repo_root: &Path) -> Result<Vec<TypedRoot>, LitError> {
     collect_refs_recursive(repo_root, &lit_dir.join("refs"), &mut roots)?;
     collect_head_root(repo_root, &lit_dir.join("HEAD"), &mut roots)?;
     collect_index_roots(repo_root, &lit_dir.join("index"), &mut roots)?;
-    collect_reflog_roots(&lit_dir.join("reflog"), &mut roots)?;
+    collect_reflog_roots(repo_root, &lit_dir.join("reflog"), &mut roots)?;
     collect_stash_roots(&lit_dir.join("stash"), &mut roots)?;
     collect_bisect_roots(&lit_dir.join("bisect.json"), &mut roots)?;
     collect_merge_roots(repo_root, &lit_dir.join("merge"), &mut roots)?;
@@ -1036,7 +1036,11 @@ fn collect_index_roots(
     Ok(())
 }
 
-fn collect_reflog_roots(reflog_dir: &Path, roots: &mut Vec<TypedRoot>) -> Result<(), LitError> {
+fn collect_reflog_roots(
+    repo_root: &Path,
+    reflog_dir: &Path,
+    roots: &mut Vec<TypedRoot>,
+) -> Result<(), LitError> {
     #[derive(Deserialize)]
     struct ReflogRecord {
         old_hash: String,
@@ -1067,10 +1071,11 @@ fn collect_reflog_roots(reflog_dir: &Path, roots: &mut Vec<TypedRoot>) -> Result
                 path.display()
             )));
         }
-        let data = fs::read_to_string(&path).map_err(|e| {
+        let data = super::reflog::read_reflog_text(repo_root, &path).map_err(|e| {
             format!(
-                "Refusing to prune: cannot read reflog {}: {e}",
-                path.display()
+                "Refusing to prune: cannot read reflog {}: {}",
+                path.display(),
+                e.internal_message()
             )
         })?;
         let parsed: ReflogFile = serde_json::from_str(&data).map_err(|e| {

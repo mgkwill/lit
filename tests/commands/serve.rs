@@ -308,3 +308,49 @@ fn test_serve_rejects_unsupported_flags_on_stdio_and_daemon() {
         assert!(!output.status.success(), "{args:?} must be rejected");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn test_serve_add_rejects_fifo_without_blocking() {
+    let repo = init_test_repo();
+    let mk = Command::new("mkfifo")
+        .arg(repo.path().join("hang.fifo"))
+        .status()
+        .unwrap();
+    assert!(mk.success(), "mkfifo failed");
+
+    let port = free_port();
+    let token = "fifo-test-token";
+    let mut child = Command::new(lit_binary())
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--token",
+            token,
+        ])
+        .current_dir(repo.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_ready(port, &mut child);
+    let _guard = ServerGuard(child);
+
+    let auth = format!("Bearer {token}");
+    let body = json!({"files": ["hang.fifo"]}).to_string();
+    let (status, resp) = http_request(
+        port,
+        "POST",
+        "/api/v1/add",
+        &body,
+        &[("Authorization", &auth)],
+    );
+    assert_eq!(status, 400, "FIFO add must fail immediately: {resp}");
+    assert!(
+        resp.contains("INVALID_INPUT") || resp.contains("special file"),
+        "unexpected response: {resp}"
+    );
+}

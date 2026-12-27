@@ -323,6 +323,47 @@ fn prepare(
         }
     }
 
+    // Rotate (or initially encrypt) all reflog files so history messages and OIDs
+    // never remain in plaintext inside an encrypted repository.
+    let reflog_root = metadata.join("reflog");
+    match reflog_root.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "Expected .lit/reflog to be a real directory at {}",
+                reflog_root.display()
+            )
+            .into());
+        }
+        Ok(_) => {
+            for entry in fs::read_dir(&reflog_root)? {
+                let entry = entry?;
+                let path = entry.path();
+                let ftype = entry.file_type()?;
+                if ftype.is_symlink() || !ftype.is_file() {
+                    return Err(format!(
+                        "Non-regular entry obstructs key rotation at {}",
+                        path.display()
+                    )
+                    .into());
+                }
+                let rel = Path::new("reflog").join(entry.file_name());
+                let source = checked_path(&metadata, &rel)?;
+                let raw = fs::read(source)?;
+                let plaintext = if refs::is_encrypted_ref(&raw) {
+                    old.decrypt(&raw)?
+                } else {
+                    let text = std::str::from_utf8(&raw)
+                        .map_err(|e| format!("Invalid reflog {}: {e}", rel.display()))?;
+                    text.as_bytes().to_vec()
+                };
+                stage_bytes(&files.join(&rel), &new.encrypt(&plaintext)?)?;
+                paths.push(rel);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
     // Rotate (or initially encrypt) all LFS object payloads with integrity checks.
     let mut lfs_objects_rotated = 0;
     let lfs_root = metadata.join("lfs").join("objects");
@@ -487,6 +528,22 @@ fn finish(
 
     let retired = tempfile::tempdir_in(&metadata)?;
     fs::rename(journal, retired.path().join("completed"))?;
+    // Retire disposable plaintext caches after key rotation / encryption enablement
+    // so no stale unencrypted history or index metadata lingers under `.lit/`.
+    let index_cache = metadata.join("index.cache");
+    if index_cache
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file())
+    {
+        let _ = fs::remove_file(&index_cache);
+    }
+    let git_cache = metadata.join("git-cache");
+    if git_cache
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_dir())
+    {
+        let _ = fs::remove_dir_all(&git_cache);
+    }
     super::gc::sync_directory(&metadata)?;
     clear_passphrase_cache();
     clear_dek_cache();

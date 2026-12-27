@@ -672,6 +672,104 @@ class V4ArtifactProposalTests(unittest.TestCase):
                 admission.read_artifact(state, fake_digest)
             self.assertEqual(ctx.exception.code, "artifact_store_blocked")
 
+    def test_h7_unconfigured_v4_upload_501_and_idle_checkpoint_expiry(self):
+        import io
+        import sqlite3
+        import time
+        import task_broker
+        import task_broker_checkpoint as checkpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            manifest = {"repo": "owner/repo", "rules": {"main": 1}}
+            db = broker_db.connect(state)
+            try:
+                broker_db.initialize_broker(db)
+                with db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO metadata(key, value) VALUES ('manifest', ?)",
+                        (json.dumps(manifest),),
+                    )
+            finally:
+                db.close()
+            os.chmod(state / "queue.sqlite", 0o600)
+
+            # (a) HTTP POST /v4/artifacts returns 501 when v4_publisher is None
+            payload = json.dumps({
+                "api_version": 4,
+                "kind": "patchset",
+                "commits": [{"id": 0, "files": [{"path": "a.txt", "content": "hi\n"}]}],
+            }).encode("utf-8")
+            cert_bytes = b"fake-worker-cert"
+            cert_digest = hashlib.sha256(cert_bytes).hexdigest()
+            server = self._make_server(state, v4_publisher=None)
+            server.config = {"state": str(state)}
+            server.metrics = None
+            captured = {}
+
+            handler = object.__new__(task_broker.Handler)
+            handler.server = server
+            handler._auth = type("_A", (), {"principals": {cert_digest: {"role": "worker", "owner": "w[bot]"}}})()
+            handler._role = None
+            handler._error_code = None
+            handler._request_id = "test-req-h7"
+            handler.command = "POST"
+            handler.path = "/v4/artifacts"
+            handler.headers = type(
+                "_H",
+                (),
+                {
+                    "get": lambda self, k, d=None: {
+                        "Content-Length": str(len(payload)),
+                        "Content-Type": "application/octet-stream",
+                        "X-Lit-Artifact-Kind": "patchset",
+                    }.get(k, d),
+                    "get_all": lambda self, k, d=None: [str(len(payload))] if k == "Content-Length" else (d or []),
+                },
+            )()
+            handler.rfile = io.BytesIO(payload)
+            handler.reply = lambda code, body: captured.update({"code": code, "body": body})
+            handler.connection = type("_C", (), {"getpeercert": lambda self, binary_form=False: cert_bytes})()
+            handler.client_address = ("127.0.0.1", 12345)
+            handler.close_connection = False
+            task_broker.Handler.dispatch_request(handler)
+            self.assertEqual(captured.get("code"), 501, f"expected 501, got {captured}")
+            self.assertEqual(captured.get("body", {}).get("error"), "v4_publisher_unconfigured")
+
+            # (b) Fresh unbound uploaded artifact still blocks export_checkpoint
+            db = broker_db.connect(state)
+            try:
+                rev_before = broker_db.read_mutation_revision(db)
+                art = admission.register_artifact_manifest(
+                    db, state, "w[bot]", payload, kind="patchset", commit_count=1,
+                )
+            finally:
+                db.close()
+
+            ckpt = state / "ckpt.sqlite"
+            with self.assertRaises(ValueError):
+                checkpoint.export_checkpoint(state, ckpt, manifest)
+            self.assertFalse(ckpt.exists())
+
+            # (c) TTL-expired unbound artifact on an idle broker is transactionally expired
+            db = sqlite3.connect(state / "queue.sqlite")
+            try:
+                old_ts = time.time() - admission.ARTIFACT_TTL_SECONDS - 60
+                with db:
+                    db.execute("UPDATE artifact_manifests SET created_at=? WHERE artifact_id=?", (old_ts, art["artifact_id"]))
+            finally:
+                db.close()
+            digest = checkpoint.export_checkpoint(state, ckpt, manifest)
+            self.assertEqual(len(digest), 64)
+            self.assertTrue(ckpt.is_file())
+            db = broker_db.connect(state)
+            try:
+                phase = db.execute("SELECT phase FROM artifact_manifests WHERE artifact_id=?", (art["artifact_id"],)).fetchone()[0]
+                self.assertEqual(phase, "expired")
+                self.assertGreater(broker_db.read_mutation_revision(db), rev_before + 1)
+            finally:
+                db.close()
+
 
 class PiPilotDecouplingTests(unittest.TestCase):
     def test_null_and_custom_workload_adapters_avoid_fixture_imports(self):

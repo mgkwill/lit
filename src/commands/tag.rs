@@ -45,6 +45,14 @@ pub fn execute_with_options(
     }
 
     let tag_name = name.ok_or("Tag name is required")?;
+    if tag_name.starts_with('-')
+        || crate::core::refs::validate_ref_name(&format!("tags/{tag_name}")).is_err()
+    {
+        return Err(crate::errors::LitError::with_code(
+            crate::errors::ErrorCode::InvalidInput,
+            format!("Invalid tag name: '{tag_name}'"),
+        ));
+    }
 
     if verify && !delete {
         return verify_tag(&repo_root, &tag_name, allowed_signers.as_deref());

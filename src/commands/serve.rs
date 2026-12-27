@@ -1734,7 +1734,7 @@ fn route_with_context(
             for f in &files {
                 ctx.resolve_path(f)?;
             }
-            let resp = commands::add::execute_in(ctx, files)?;
+            let resp = commands::add::execute_in_regular_only(ctx, files)?;
             Ok((200, resp.to_json_output()))
         }
 

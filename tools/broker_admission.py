@@ -496,15 +496,22 @@ def _artifact_store_usage(state_dir):
     return total, len(files), files
 
 
+def expire_unbound_artifacts(db, *, ttl_seconds=ARTIFACT_TTL_SECONDS, now=None):
+    """Mark TTL-expired unbound uploaded artifact manifests as expired."""
+    now = time.time() if now is None else now
+    cursor = db.execute(
+        "UPDATE artifact_manifests SET phase='expired' WHERE phase='uploaded' AND claim IS NULL AND ? - created_at >= ?",
+        (now, ttl_seconds),
+    )
+    return cursor.rowcount
+
+
 def prune_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
                                  max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
                                  max_count=MAX_ARTIFACT_COUNT, now=None):
     """Bounded cleanup of expired unbound manifests and excess unreferenced artifact files."""
     now = time.time() if now is None else now
-    db.execute(
-        "UPDATE artifact_manifests SET phase='expired' WHERE phase='uploaded' AND claim IS NULL AND ? - created_at >= ?",
-        (now, ttl_seconds),
-    )
+    expire_unbound_artifacts(db, ttl_seconds=ttl_seconds, now=now)
     pinned = set()
     rows = db.execute(
         "SELECT sha256 FROM artifact_manifests WHERE phase NOT IN ('expired', 'pruned', 'rejected', 'done')"

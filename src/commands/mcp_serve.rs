@@ -1908,7 +1908,7 @@ fn dispatch_tool_in_ctx(
             for f in &files {
                 ctx.resolve_path(f)?;
             }
-            let resp = commands::add::execute_in(ctx, files)?;
+            let resp = commands::add::execute_in_regular_only(ctx, files)?;
             serde_json::to_value(&resp).map_err(|e| e.to_string().into())
         }
         "lit_commit" => {
@@ -2155,6 +2155,14 @@ fn dispatch_tool_in_ctx(
                 cmd_args.push(format!("--commit={commit}"));
             }
             if let Some(tname) = args.get("name").and_then(|v| v.as_str()) {
+                if tname.starts_with('-')
+                    || crate::core::refs::validate_ref_name(&format!("tags/{tname}")).is_err()
+                {
+                    return Err(LitError::with_code(
+                        ErrorCode::InvalidInput,
+                        format!("Invalid tag name: '{tname}'"),
+                    ));
+                }
                 cmd_args.push("--".into());
                 cmd_args.push(tname.into());
             }

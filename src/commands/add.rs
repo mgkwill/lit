@@ -23,12 +23,36 @@ pub fn execute_in(
         ));
     }
     let _guard = super::transaction::lock_writes(&ctx.root)?;
-    execute_locked_in(ctx, files)
+    execute_locked_in_with_mode(ctx, files, true)
+}
+
+/// Server-safe staging entrypoint (REST/MCP): rejects special files such as FIFOs,
+/// sockets, and device nodes so bounded worker pools cannot block indefinitely.
+pub fn execute_in_regular_only(
+    ctx: &crate::context::RepoContext,
+    files: Vec<String>,
+) -> Result<AddResponse, crate::errors::LitError> {
+    if ctx.principal.as_ref().is_some_and(|p| p.read_only) {
+        return Err(crate::errors::LitError::with_code(
+            crate::errors::ErrorCode::AuthFailed,
+            "Read-only principal cannot modify repository state",
+        ));
+    }
+    let _guard = super::transaction::lock_writes(&ctx.root)?;
+    execute_locked_in_with_mode(ctx, files, false)
 }
 
 pub(super) fn execute_locked_in(
     ctx: &crate::context::RepoContext,
     files: Vec<String>,
+) -> Result<AddResponse, crate::errors::LitError> {
+    execute_locked_in_with_mode(ctx, files, true)
+}
+
+fn execute_locked_in_with_mode(
+    ctx: &crate::context::RepoContext,
+    files: Vec<String>,
+    allow_special: bool,
 ) -> Result<AddResponse, crate::errors::LitError> {
     let repo_root = &ctx.root;
     let store = ObjectStore::new(repo_root);
@@ -103,12 +127,18 @@ pub(super) fn execute_locked_in(
                     add_file(repo_root, &full_path, &store, &mut index)?;
                     total_added += 1;
                 }
-                Ok(_) => {
-                    // Explicit non-dir/non-symlink paths (including FIFOs used by
-                    // crash-recovery lock tests) go through `add_file` while directory
-                    // walks skip non-regular entries.
+                Ok(_) if allow_special => {
+                    // Explicit non-dir/non-symlink paths on local CLI (including FIFOs used by
+                    // crash-recovery lock tests) go through `add_file` while directory walks
+                    // skip non-regular entries.
                     add_file(repo_root, &full_path, &store, &mut index)?;
                     total_added += 1;
+                }
+                Ok(_) => {
+                    return Err(crate::errors::LitError::with_code(
+                        crate::errors::ErrorCode::InvalidInput,
+                        "Unsupported special file type on server entrypoint",
+                    ));
                 }
             }
         }

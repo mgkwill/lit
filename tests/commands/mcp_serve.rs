@@ -700,3 +700,79 @@ fn test_mcp_stdio_starts_and_initializes_outside_repo() {
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 30);
     assert_eq!(lines[2]["result"]["isError"], true);
 }
+
+#[test]
+fn test_mcp_tag_traversal_and_add_fifo_rejected() {
+    let repo = init_test_repo();
+    fs::write(repo.path().join("init.txt"), "hello\n").unwrap();
+    let sentinel = repo.path().join(".lit/sentinel.txt");
+    fs::write(&sentinel, "keep-me").unwrap();
+
+    let mut init_cmd = Command::new(lit_binary());
+    init_cmd
+        .args(["add", "init.txt"])
+        .current_dir(repo.path())
+        .status()
+        .unwrap();
+    Command::new(lit_binary())
+        .args(["commit", "-m", "initial"])
+        .current_dir(repo.path())
+        .status()
+        .unwrap();
+
+    #[cfg(unix)]
+    {
+        let status = Command::new("mkfifo")
+            .arg(repo.path().join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lit_tag","arguments":{"name":"../../sentinel.txt","delete":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lit_tag","arguments":{"name":"../escape"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"lit_add","arguments":{"files":["pipe"]}}}),
+    ];
+    let mut input = String::new();
+    for req in &requests {
+        input.push_str(&req.to_string());
+        input.push('\n');
+    }
+
+    let mut child = Command::new(lit_binary())
+        .args(["mcp-serve", "--stdio"])
+        .current_dir(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "mcp-serve blocked (likely on FIFO)"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let output = child.wait_with_output().unwrap();
+    let lines: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[1]["result"]["isError"], true, "tag delete traversal");
+    assert_eq!(lines[2]["result"]["isError"], true, "tag create traversal");
+    #[cfg(unix)]
+    assert_eq!(lines[3]["result"]["isError"], true, "add FIFO rejected");
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep-me");
+}

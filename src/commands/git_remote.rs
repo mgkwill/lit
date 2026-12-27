@@ -535,7 +535,7 @@ pub(super) fn fetch(
         if let Some(hash) = objects.get(&oid) {
             let tag_ref = format!("tags/{t}");
             if fs::symlink_metadata(root.join(".lit").join("refs").join(&tag_ref)).is_err() {
-                crate::core::refs::write_ref_cas(
+                crate::core::refs::write_ref_cas_locked(
                     root,
                     &tag_ref,
                     crate::core::refs::ExpectedRef::Absent,
