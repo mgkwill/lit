@@ -366,6 +366,10 @@ pub fn write_ref_encrypted(
     encryption: &Arc<Mutex<EncryptionManager>>,
 ) -> Result<(), String> {
     validate_ref_name(ref_name)?;
+    let _key_guard =
+        lock_key_writes(repo_path, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+    require_rotation_complete(repo_path)?;
+    let config = EncryptionConfig::load(repo_path)?;
     let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
 
     let data = format!("{}\n", hash);
@@ -373,6 +377,9 @@ pub fn write_ref_encrypted(
     let enc_guard = encryption
         .lock()
         .map_err(|_| "Failed to lock encryption manager".to_string())?;
+    if !enc_guard.matches_config(&config) {
+        return Err("Repository encryption config changed; reload EncryptionManager".into());
+    }
 
     let encrypted = enc_guard.encrypt(data.as_bytes())?;
     drop(enc_guard);
@@ -486,6 +493,10 @@ pub fn update_head_encrypted(
     encryption: &Arc<Mutex<EncryptionManager>>,
 ) -> Result<(), String> {
     validate_ref_name(branch)?;
+    let _key_guard =
+        lock_key_writes(repo_path, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+    require_rotation_complete(repo_path)?;
+    let config = EncryptionConfig::load(repo_path)?;
     let head_path = get_lit_dir(repo_path).join("HEAD");
 
     let data = format!("ref: refs/heads/{}\n", branch);
@@ -493,6 +504,9 @@ pub fn update_head_encrypted(
     let enc_guard = encryption
         .lock()
         .map_err(|_| "Failed to lock encryption manager".to_string())?;
+    if !enc_guard.matches_config(&config) {
+        return Err("Repository encryption config changed; reload EncryptionManager".into());
+    }
 
     let encrypted = enc_guard.encrypt(data.as_bytes())?;
     drop(enc_guard);
@@ -513,6 +527,10 @@ pub fn set_head_detached_encrypted(
     hash: &str,
     encryption: &Arc<Mutex<EncryptionManager>>,
 ) -> Result<(), String> {
+    let _key_guard =
+        lock_key_writes(repo_path, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+    require_rotation_complete(repo_path)?;
+    let config = EncryptionConfig::load(repo_path)?;
     let head_path = get_lit_dir(repo_path).join("HEAD");
 
     let data = format!("{}\n", hash);
@@ -520,6 +538,9 @@ pub fn set_head_detached_encrypted(
     let enc_guard = encryption
         .lock()
         .map_err(|_| "Failed to lock encryption manager".to_string())?;
+    if !enc_guard.matches_config(&config) {
+        return Err("Repository encryption config changed; reload EncryptionManager".into());
+    }
 
     let encrypted = enc_guard.encrypt(data.as_bytes())?;
     drop(enc_guard);
@@ -613,6 +634,7 @@ mod tests {
                 .to_string(),
             ..Default::default()
         };
+        config.save(&temp_dir).unwrap();
 
         let mut enc_manager = EncryptionManager::new(config);
         enc_manager.initialize("test-passphrase-refs-A1!").unwrap();
@@ -644,6 +666,7 @@ mod tests {
                 .to_string(),
             ..Default::default()
         };
+        config.save(&temp_dir).unwrap();
 
         let mut enc_manager = EncryptionManager::new(config);
         enc_manager.initialize("test-passphrase-head-A1!").unwrap();
@@ -681,6 +704,7 @@ mod tests {
                 .to_string(),
             ..Default::default()
         };
+        config.save(&temp_dir).unwrap();
 
         let mut enc_manager = EncryptionManager::new(config);
         enc_manager
@@ -715,6 +739,7 @@ mod tests {
                 .to_string(),
             ..Default::default()
         };
+        config.save(&temp_dir).unwrap();
 
         let mut enc_manager = EncryptionManager::new(config);
         enc_manager

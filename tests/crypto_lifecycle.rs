@@ -486,6 +486,16 @@ fn init_encrypt_full_lifecycle_no_plaintext_leaks() {
     );
     fs::remove_file(repo.join(".lit/bisect.json")).unwrap();
 
+    // H17: Unindexed orphan pack file (interrupted GC) must block key rotation.
+    fs::create_dir_all(repo.join(".lit/packs")).unwrap();
+    fs::write(repo.join(".lit/packs/orphan.pack"), b"LITP\0\0\0\x01").unwrap();
+    let (ok, _, err) = run_lit(&home, &repo, &["rotate-key"], &rot_env);
+    assert!(
+        !ok && err.contains("Unindexed pack"),
+        "expected unindexed pack guard: {err}"
+    );
+    fs::remove_file(repo.join(".lit/packs/orphan.pack")).unwrap();
+
     // Rotate key including encrypted LFS object + encrypted refs + HEAD.
     let (ok, rot_json, err) = run_lit(&home, &repo, &["rotate-key"], &rot_env);
     assert!(ok, "rotate-key failed: {err}");
@@ -727,10 +737,20 @@ fn canonical_v2_domain_separation_and_legacy_v1_compat() {
     );
 
     // Legacy v1 JSON-signed commit still verifies as "v1-legacy".
-    let mut legacy = unsigned;
+    let mut legacy = unsigned.clone();
     let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
     legacy.pq_signature = Some(kp.sign(&legacy_bytes));
     assert_eq!(legacy.verify_signature_with_scheme().unwrap(), "v1-legacy");
+
+    // M13: Explicit JSON `null` metadata normalizes cleanly and verifies after reload.
+    let mut null_meta = unsigned;
+    null_meta.metadata = Some(serde_json::Value::Null);
+    null_meta.sign(&kp);
+    let encoded = Object::Commit(null_meta).to_bytes();
+    let Object::Commit(reloaded) = Object::from_bytes(&encoded).unwrap() else {
+        panic!("expected commit");
+    };
+    assert_eq!(reloaded.verify_signature_with_scheme().unwrap(), "v2");
 }
 
 #[test]

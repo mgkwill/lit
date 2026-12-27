@@ -1115,11 +1115,12 @@ pub(crate) fn validate_passphrase_strength(passphrase: &str) -> Result<(), Strin
 ///
 /// Priority: LIT_PASSPHRASE env > LIT_PASSPHRASE_FILE > interactive prompt (with confirmation).
 pub fn prompt_for_passphrase_confirmation(prompt_text: &str) -> Result<Zeroizing<String>, String> {
-    // Check LIT_PASSPHRASE env var
-    if let Ok(pass) = std::env::var("LIT_PASSPHRASE") {
+    // Check LIT_PASSPHRASE env var (wrap immediately so rejected values are zeroized on drop)
+    if let Ok(raw) = std::env::var("LIT_PASSPHRASE") {
+        let pass = Zeroizing::new(raw);
         if !pass.is_empty() {
             validate_passphrase_strength(&pass)?;
-            return Ok(Zeroizing::new(pass));
+            return Ok(pass);
         }
     }
 
@@ -1198,12 +1199,31 @@ pub(crate) fn require_rotation_complete(repo: &Path) -> Result<(), String> {
 /// Serialize rotation against object writes that originate outside the CLI
 /// write guard, such as objects arriving through a transport.
 pub(crate) fn lock_key_writes(repo: &Path, exclusive: bool) -> std::io::Result<fs::File> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(repo.join(".lit/encryption.guard"))?;
+    let lit_dir = repo.join(".lit");
+    if lit_dir.symlink_metadata()?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing symlink at .lit metadata directory",
+        ));
+    }
+    let guard_path = lit_dir.join("encryption.guard");
+    if let Ok(meta) = guard_path.symlink_metadata() {
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Encryption guard path must be a regular file",
+            ));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600);
+    }
+    let file = opts.open(&guard_path)?;
     if exclusive {
         file.lock()?;
     } else {

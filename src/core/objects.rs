@@ -68,7 +68,7 @@ fn canonical_json_bytes(value: &serde_json::Value, out: &mut Vec<u8>) {
 
 fn mark_signature_version_v2(metadata: &mut Option<serde_json::Value>) {
     match metadata {
-        None => {
+        None | Some(serde_json::Value::Null) => {
             let mut map = serde_json::Map::new();
             map.insert(
                 SIGNATURE_VERSION_KEY.to_string(),
@@ -309,12 +309,12 @@ impl Commit {
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         push_len_prefixed(&mut out, self.message.as_bytes());
         match &self.metadata {
-            Some(meta) => {
+            Some(meta) if !meta.is_null() => {
                 let mut encoded = Vec::new();
                 canonical_json_bytes(meta, &mut encoded);
                 push_opt_bytes(&mut out, Some(&encoded));
             }
-            None => push_opt_bytes(&mut out, None),
+            _ => push_opt_bytes(&mut out, None),
         }
         push_opt_bytes(&mut out, self.git_source.as_deref());
         out
@@ -427,12 +427,12 @@ impl Tag {
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         push_len_prefixed(&mut out, self.message.as_bytes());
         match &self.metadata {
-            Some(meta) => {
+            Some(meta) if !meta.is_null() => {
                 let mut encoded = Vec::new();
                 canonical_json_bytes(meta, &mut encoded);
                 push_opt_bytes(&mut out, Some(&encoded));
             }
-            None => push_opt_bytes(&mut out, None),
+            _ => push_opt_bytes(&mut out, None),
         }
         push_opt_bytes(&mut out, self.git_source.as_deref());
         out

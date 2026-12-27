@@ -80,11 +80,11 @@ enum Commands {
         sign: bool,
 
         /// Signing key name (overrides default / LIT_SIGNING_KEY)
-        #[arg(long)]
+        #[arg(long, requires = "sign")]
         key: Option<String>,
 
         /// Use a one-shot ephemeral signing key (explicit opt-in only)
-        #[arg(long)]
+        #[arg(long, requires = "sign", conflicts_with = "key")]
         ephemeral: bool,
     },
 
@@ -173,11 +173,11 @@ enum Commands {
         sign: bool,
 
         /// Signing key name (overrides default / LIT_SIGNING_KEY)
-        #[arg(long)]
+        #[arg(long, requires = "sign")]
         key: Option<String>,
 
         /// Use a one-shot ephemeral signing key (explicit opt-in only)
-        #[arg(long)]
+        #[arg(long, requires = "sign", conflicts_with = "key")]
         ephemeral: bool,
     },
 
@@ -320,11 +320,11 @@ enum Commands {
         commit: Option<String>,
 
         /// Use a one-shot ephemeral signing key (explicit opt-in only)
-        #[arg(long)]
+        #[arg(long, requires = "sign", conflicts_with = "key")]
         ephemeral: bool,
 
         /// Signing key name (overrides default / LIT_SIGNING_KEY)
-        #[arg(long)]
+        #[arg(long, requires = "sign")]
         key: Option<String>,
 
         /// Explicit operator allowed_signers path for --verify
@@ -485,11 +485,11 @@ enum Commands {
         sign: bool,
 
         /// Signing key name (overrides default / LIT_SIGNING_KEY)
-        #[arg(long)]
+        #[arg(long, requires = "sign")]
         key: Option<String>,
 
         /// Use a one-shot ephemeral signing key (explicit opt-in only)
-        #[arg(long)]
+        #[arg(long, requires = "sign", conflicts_with = "key")]
         ephemeral: bool,
     },
 
@@ -1300,6 +1300,7 @@ fn run() {
                 failed = response.failed != 0;
             }));
             if (fail_on_error || rollback_on_error) && failed {
+                crypto::encryption::clear_dek_cache();
                 process::exit(1);
             }
         }
@@ -1373,6 +1374,7 @@ fn run() {
                     valid = response.valid;
                 }));
                 if !valid {
+                    crypto::encryption::clear_dek_cache();
                     process::exit(1);
                 }
             }

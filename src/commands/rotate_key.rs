@@ -182,10 +182,35 @@ fn prepare(
     let packs = metadata.join("packs");
     let mut indexes = Vec::new();
     if packs.try_exists()? {
+        let mut pack_files = Vec::new();
         for file in fs::read_dir(&packs)? {
             let file = file?;
-            if file.path().extension().is_some_and(|value| value == "idx") {
-                indexes.push(Path::new("packs").join(file.file_name()));
+            let path = file.path();
+            if file.file_type()?.is_symlink() {
+                return Err(format!("Symlink obstructs key rotation at {}", path.display()).into());
+            }
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("idx") => {
+                    indexes.push(Path::new("packs").join(file.file_name()));
+                }
+                Some("pack") => {
+                    pack_files.push(path);
+                }
+                _ => {}
+            }
+        }
+        // Refuse unindexed pack files (e.g., from an interrupted GC) so no
+        // plaintext pack can silently escape encryption enablement or rotation.
+        for pack_path in pack_files {
+            if !pack_path.with_extension("idx").is_file() {
+                return Err(format!(
+                    "Unindexed pack file '{}' found (possibly from interrupted GC); recover or remove before rotating/enabling encryption",
+                    pack_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("pack")
+                )
+                .into());
             }
         }
     }
