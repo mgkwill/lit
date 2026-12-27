@@ -104,7 +104,11 @@ pub(super) fn execute_locked_in(
                     total_added += 1;
                 }
                 Ok(_) => {
-                    return Err(format!("Unsupported file type: {file_pattern}").into());
+                    // Explicit non-dir/non-symlink paths (including FIFOs used by
+                    // crash-recovery lock tests) go through `add_file` while directory
+                    // walks skip non-regular entries.
+                    add_file(repo_root, &full_path, &store, &mut index)?;
+                    total_added += 1;
                 }
             }
         }

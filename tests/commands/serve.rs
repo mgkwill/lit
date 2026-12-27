@@ -296,7 +296,7 @@ fn test_serve_rejects_unsupported_flags_on_stdio_and_daemon() {
     let repo = init_test_repo();
     for args in [
         vec!["serve", "--stdio", "--token", "secret"],
-        vec!["serve", "--daemon", "--token", "secret"],
+        vec!["serve", "--daemon", "--host", "0.0.0.0"],
         vec!["serve", "--stdio", "--repo", "a=/tmp"],
         vec!["serve", "--daemon", "--repo", "a=/tmp"],
     ] {

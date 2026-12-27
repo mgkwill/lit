@@ -217,7 +217,20 @@ fn test_tag_signed_creates_pq_signature() {
 
     let _cwd = super::test_helpers::CwdGuard::new(temp.path());
 
-    let result = lit::commands::tag::execute(
+    // Legacy non-CLI entrypoint must fail closed without explicit ephemeral/operator opt-in.
+    let denied = lit::commands::tag::execute(
+        Some("v3.0-denied".to_string()),
+        Some("Should fail closed".to_string()),
+        true,
+        false,
+        true,
+        false,
+        false,
+        None,
+    );
+    assert!(denied.is_err(), "Legacy implicit signing must fail closed");
+
+    let result = lit::commands::tag::execute_with_options(
         Some("v3.0-signed".to_string()),
         Some("Signed release".to_string()),
         true,  // annotate
@@ -226,6 +239,10 @@ fn test_tag_signed_creates_pq_signature() {
         false, // verify
         false, // list
         None,  // commit
+        true,  // ephemeral
+        None,
+        None,
+        false,
     );
     assert!(result.is_ok(), "Creating signed tag should succeed");
 }
