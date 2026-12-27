@@ -81,8 +81,14 @@ fn resolve_target(
         Some(rev) => read_ref(repo_root, &format!("heads/{}", rev))
             .or_else(|_| read_ref(repo_root, &format!("tags/{}", rev)))
             .or_else(|_| {
-                if rev.len() >= 16 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
-                    Ok(rev)
+                if ObjectHash::is_full_hex(&rev) {
+                    let hash = ObjectHash::from_hex(rev.clone());
+                    let store = ObjectStore::new(repo_root);
+                    match store.read_verified(&hash) {
+                        Ok(Object::Commit(_)) => Ok(rev),
+                        Ok(_) => Err(format!("Object '{}' is not a commit", rev).into()),
+                        Err(e) => Err(format!("Cannot resolve commit '{}': {}", rev, e).into()),
+                    }
                 } else {
                     Err(format!("Cannot resolve '{}' to a commit", rev).into())
                 }

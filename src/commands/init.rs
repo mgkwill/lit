@@ -41,19 +41,19 @@ pub fn execute_with_options(
     // observe a partially initialized plaintext repository.
     fs::create_dir_all(&repo_path)
         .map_err(|e| format!("Failed to create repository directory: {}", e))?;
-    let stage = tempfile::Builder::new()
-        .prefix(".lit-init-")
+    let mut stage_builder = tempfile::Builder::new();
+    stage_builder.prefix(".lit-init-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        stage_builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let stage = stage_builder
         .tempdir_in(&repo_path)
         .map_err(|e| format!("Failed to create init staging directory: {}", e))?;
     let staged_lit = stage.path().join(".lit");
     fs::create_dir(&staged_lit)
         .map_err(|e| format!("Failed to create staged .lit directory: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("Failed to set staging directory permissions: {e}"))?;
-    }
 
     // Create subdirectories inside the private stage.
     fs::create_dir_all(staged_lit.join("objects"))
@@ -123,7 +123,7 @@ pub fn execute_with_options(
     {
         fs::File::open(&staged_lit).and_then(|d| d.sync_all())?;
     }
-    super::worktree::publish_new_directory(&staged_lit, &lit_dir).map_err(|err| {
+    publish_lit_dir(&staged_lit, &lit_dir).map_err(|err| {
         if lit_dir.symlink_metadata().is_ok() {
             crate::errors::LitError::from(format!(
                 "Repository already exists at {}",
@@ -142,6 +142,25 @@ pub fn execute_with_options(
         path: lit_dir.display().to_string(),
         bare,
     })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_lit_dir(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), crate::errors::LitError> {
+    super::worktree::publish_new_directory(source, target)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn publish_lit_dir(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), crate::errors::LitError> {
+    if target.symlink_metadata().is_ok() {
+        return Err("Repository .lit directory already exists".into());
+    }
+    fs::rename(source, target).map_err(|e| format!("Failed to publish .lit directory: {e}").into())
 }
 
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), crate::errors::LitError> {

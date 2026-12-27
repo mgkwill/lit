@@ -486,7 +486,7 @@ fn init_encrypt_full_lifecycle_no_plaintext_leaks() {
     );
     fs::remove_file(repo.join(".lit/bisect.json")).unwrap();
 
-    // H17: Unindexed orphan pack file (interrupted GC) must block key rotation.
+    // H17: Unindexed orphan pack file AND unresolved GC staging dir must block key rotation.
     fs::create_dir_all(repo.join(".lit/packs")).unwrap();
     fs::write(repo.join(".lit/packs/orphan.pack"), b"LITP\0\0\0\x01").unwrap();
     let (ok, _, err) = run_lit(&home, &repo, &["rotate-key"], &rot_env);
@@ -495,6 +495,13 @@ fn init_encrypt_full_lifecycle_no_plaintext_leaks() {
         "expected unindexed pack guard: {err}"
     );
     fs::remove_file(repo.join(".lit/packs/orphan.pack")).unwrap();
+    fs::create_dir_all(repo.join(".lit/packs/.gc-staging")).unwrap();
+    let (ok, _, err) = run_lit(&home, &repo, &["rotate-key"], &rot_env);
+    assert!(
+        !ok && err.contains("staging directory"),
+        "expected GC staging dir guard: {err}"
+    );
+    fs::remove_dir_all(repo.join(".lit/packs/.gc-staging")).unwrap();
 
     // Rotate key including encrypted LFS object + encrypted refs + HEAD.
     let (ok, rot_json, err) = run_lit(&home, &repo, &["rotate-key"], &rot_env);
