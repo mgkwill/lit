@@ -1,17 +1,14 @@
-#![allow(dead_code)]
-mod commands;
-mod config;
-mod core;
-mod crypto;
-mod errors;
-mod formatter;
-mod network;
-mod ontology;
-mod response;
-mod storage;
-
 use clap::{Parser, Subcommand};
-use formatter::Format;
+use lit::commands;
+use lit::config;
+use lit::core;
+use lit::crypto;
+use lit::errors;
+use lit::formatter::{self, Format};
+use lit::network;
+use lit::ontology;
+use lit::response;
+use lit::{BisectCommands, ConfigCommands, RemoteCommands, StashCommands};
 use std::process;
 
 #[derive(Parser)]
@@ -54,6 +51,10 @@ enum Commands {
         #[arg(long)]
         bare: bool,
 
+        /// Enable AES-256-GCM at-rest encryption with a managed key
+        #[arg(long)]
+        encrypt: bool,
+
         /// Path to initialize (defaults to current directory)
         path: Option<String>,
     },
@@ -73,6 +74,18 @@ enum Commands {
         /// Author name (optional)
         #[arg(short, long)]
         author: Option<String>,
+
+        /// Sign commit with persistent ML-DSA-87 signing key
+        #[arg(long)]
+        sign: bool,
+
+        /// Signing key name (overrides default / LIT_SIGNING_KEY)
+        #[arg(long, requires = "sign")]
+        key: Option<String>,
+
+        /// Use a one-shot ephemeral signing key (explicit opt-in only)
+        #[arg(long, requires = "sign", conflicts_with = "key")]
+        ephemeral: bool,
     },
 
     /// Show the working tree status
@@ -89,28 +102,40 @@ enum Commands {
         oneline: bool,
     },
 
-    /// List, create, or delete branches
+    /// List, create, rename, or delete branches
     Branch {
-        /// Branch name to create
+        /// Branch name to create, delete, or rename
         name: Option<String>,
+
+        /// New branch name when renaming with -m
+        new_name: Option<String>,
 
         /// Delete branch
         #[arg(short, long)]
         delete: bool,
 
-        /// List all branches
+        /// List all branches (including remotes)
         #[arg(short, long)]
         all: bool,
+
+        /// Rename a branch
+        #[arg(short = 'm', long = "move", conflicts_with = "delete")]
+        rename: bool,
     },
 
     /// Switch branches or restore working tree files
     Checkout {
-        /// Branch or commit to checkout
-        target: String,
+        /// Branch, commit, or ref to checkout
+        #[arg(required_unless_present = "paths")]
+        target: Option<String>,
 
         /// Create new branch
         #[arg(short, long)]
         b: bool,
+
+        /// File paths to restore (after --)
+        #[arg(last = true)]
+        paths: Vec<String>,
     },
 
     /// Join two or more development histories together
@@ -123,9 +148,37 @@ enum Commands {
         #[arg(long, default_value = "recursive")]
         strategy: Option<String>,
 
+        /// Write conflict markers (<<<<<<<, =======, >>>>>>>) into conflicting UTF-8 text files
+        #[arg(long)]
+        markers: bool,
+
+        /// Always create a merge commit even when a fast-forward is possible
+        #[arg(long)]
+        no_ff: bool,
+
+        /// Refuse to merge unless a fast-forward is possible
+        #[arg(long, conflicts_with = "no_ff")]
+        ff_only: bool,
+
+        /// Custom merge commit message
+        #[arg(short, long)]
+        message: Option<String>,
+
         /// Abort the active merge and restore its changes
-        #[arg(long, conflicts_with_all = ["branch", "strategy"])]
+        #[arg(long, conflicts_with_all = ["branch", "strategy", "markers", "no_ff", "ff_only", "message"])]
         abort: bool,
+
+        /// Sign merge commit with persistent ML-DSA-87 signing key
+        #[arg(long)]
+        sign: bool,
+
+        /// Signing key name (overrides default / LIT_SIGNING_KEY)
+        #[arg(long, requires = "sign")]
+        key: Option<String>,
+
+        /// Use a one-shot ephemeral signing key (explicit opt-in only)
+        #[arg(long, requires = "sign", conflicts_with = "key")]
+        ephemeral: bool,
     },
 
     /// Resolve merge conflicts
@@ -141,12 +194,16 @@ enum Commands {
         #[arg(long)]
         all: bool,
 
+        /// Accept manual working-tree edits after removing conflict markers
+        #[arg(long, conflicts_with_all = ["strategy", "finish"])]
+        manual: bool,
+
         /// Finalize merge after resolving all conflicts
         #[arg(long = "continue", visible_alias = "finish")]
         finish: bool,
 
         /// Abort the active merge and restore its changes
-        #[arg(long, conflicts_with_all = ["file", "strategy", "all", "finish"])]
+        #[arg(long, conflicts_with_all = ["file", "strategy", "all", "manual", "finish"])]
         abort: bool,
     },
 
@@ -159,7 +216,7 @@ enum Commands {
     /// Manage set of tracked repositories
     Remote {
         #[command(subcommand)]
-        command: Option<RemoteCommands>,
+        command: Option<CliRemoteCommands>,
     },
 
     /// Update remote refs along with associated objects
@@ -205,7 +262,7 @@ enum Commands {
     /// Show configuration settings
     Config {
         #[command(subcommand)]
-        command: Option<ConfigCommands>,
+        command: Option<CliConfigCommands>,
     },
 
     /// Show changes between commits, working tree, and index
@@ -261,6 +318,30 @@ enum Commands {
         /// Target commit (defaults to HEAD)
         #[arg(long)]
         commit: Option<String>,
+
+        /// Use a one-shot ephemeral signing key (explicit opt-in only)
+        #[arg(long, requires = "sign", conflicts_with = "key")]
+        ephemeral: bool,
+
+        /// Signing key name (overrides default / LIT_SIGNING_KEY)
+        #[arg(long, requires = "sign")]
+        key: Option<String>,
+
+        /// Explicit operator allowed_signers path for --verify
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
+    },
+
+    /// Manage ML-DSA-87 signing keys, trust store, and encryption recipients
+    Key {
+        #[command(subcommand)]
+        command: CliKeyCommands,
+    },
+
+    /// Manage repository encryption lifecycle
+    Encrypt {
+        #[command(subcommand)]
+        command: CliEncryptCommands,
     },
 
     /// Rotate encryption passphrase
@@ -284,7 +365,7 @@ enum Commands {
     /// Stash changes temporarily
     Stash {
         #[command(subcommand)]
-        command: Option<StashCommands>,
+        command: Option<CliStashCommands>,
     },
 
     /// Reset current HEAD to a specified state
@@ -316,7 +397,8 @@ enum Commands {
     /// Rebase current branch onto another base
     Rebase {
         /// Base branch or commit
-        base: String,
+        #[arg(required_unless_present_any = ["abort", "cont"])]
+        base: Option<String>,
 
         /// Interactive rebase
         #[arg(short, long)]
@@ -331,7 +413,7 @@ enum Commands {
         abort: bool,
 
         /// Continue a paused rebase
-        #[arg(long, name = "continue")]
+        #[arg(long = "continue")]
         cont: bool,
     },
 
@@ -344,7 +426,7 @@ enum Commands {
     /// Binary search to find the commit that introduced a bug
     Bisect {
         #[command(subcommand)]
-        command: Option<BisectCommands>,
+        command: Option<CliBisectCommands>,
     },
 
     /// Show reference log history
@@ -381,7 +463,7 @@ enum Commands {
     /// Transaction operations (begin/commit/rollback)
     Tx {
         #[command(subcommand)]
-        command: TxCommands,
+        command: CliTxCommands,
     },
 
     /// Atomic add-all + commit in one step
@@ -397,6 +479,18 @@ enum Commands {
         /// Agent metadata as JSON string
         #[arg(long)]
         metadata: Option<String>,
+
+        /// Sign snapshot commit with persistent ML-DSA-87 signing key
+        #[arg(long)]
+        sign: bool,
+
+        /// Signing key name (overrides default / LIT_SIGNING_KEY)
+        #[arg(long, requires = "sign")]
+        key: Option<String>,
+
+        /// Use a one-shot ephemeral signing key (explicit opt-in only)
+        #[arg(long, requires = "sign", conflicts_with = "key")]
+        ephemeral: bool,
     },
 
     /// Search file contents, commit messages, or metadata
@@ -429,18 +523,40 @@ enum Commands {
     },
 
     /// Run full repository integrity check
-    Verify,
+    Verify {
+        /// Also verify the tamper-evident audit log
+        #[arg(long)]
+        audit: bool,
+
+        /// Explicit operator allowed_signers path for signature trust checks
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
+    },
+
+    /// Inspect and verify tamper-evident security audit logs
+    Audit {
+        #[command(subcommand)]
+        command: CliAuditCommands,
+    },
 
     // --- Phase 3: API Server & MCP ---
     /// Start the OpenLit REST API server
     Serve {
-        /// Port to listen on
-        #[arg(short, long, default_value = "3000")]
-        port: u16,
+        /// Port to listen on (defaults to 9418 with --daemon, 3000 otherwise)
+        #[arg(short, long)]
+        port: Option<u16>,
+
+        /// Host or IP address to bind (non-loopback requires --token)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
 
         /// Bearer token for authentication
         #[arg(long, env = "LIT_API_TOKEN", hide_env_values = true)]
         token: Option<String>,
+
+        /// Authorized repository mapping (name=/path), repeatable
+        #[arg(long = "repo")]
+        repos: Vec<String>,
 
         /// Use stdio transport (for SSH pipe mode)
         #[arg(long)]
@@ -449,6 +565,12 @@ enum Commands {
         /// Run as lit:// protocol daemon (TCP, port 9418 default)
         #[arg(long)]
         daemon: bool,
+    },
+
+    /// Create, verify, or apply versioned offline airgap bundles
+    Bundle {
+        #[command(subcommand)]
+        command: CliBundleCommands,
     },
 
     /// Start the MCP (Model Context Protocol) tool server
@@ -460,12 +582,24 @@ enum Commands {
         /// Use HTTP transport on specified port
         #[arg(long)]
         port: Option<u16>,
+
+        /// Bearer token for HTTP authentication
+        #[arg(long, env = "LIT_MCP_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+
+        /// Authorized repository mapping (name=/path), repeatable
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+
+        /// Allowed HTTP Origin header value, repeatable
+        #[arg(long = "allowed-origin")]
+        allowed_origins: Vec<String>,
     },
 
     /// Multi-agent swarm coordination
     Swarm {
         #[command(subcommand)]
-        command: SwarmCommands,
+        command: CliSwarmCommands,
     },
 
     // --- Phase 4: Git Interop ---
@@ -483,12 +617,24 @@ enum Commands {
 
     // --- Phase 5: Performance ---
     /// Garbage collection - pack loose objects
-    Gc,
+    Gc {
+        /// Remove provably unreachable objects after marking from all roots
+        #[arg(long)]
+        prune: bool,
+
+        /// Consolidate multiple packs into a single verified pack
+        #[arg(long)]
+        repack: bool,
+
+        /// Report reachability and potential reclamation without mutating the repository
+        #[arg(long)]
+        dry_run: bool,
+    },
 
     /// Large File Storage operations
     Lfs {
         #[command(subcommand)]
-        command: LfsCommands,
+        command: CliLfsCommands,
     },
     /// Output the OpenLit ontology for agent discovery
     Ontology,
@@ -522,10 +668,100 @@ enum WorkspaceCommands {
     },
     /// Show this workspace's pinned base and current HEAD
     Info,
+    /// List pinned workspaces under a root directory
+    List {
+        /// Directory to scan for workspaces (defaults to repo parent)
+        #[arg(long)]
+        root: Option<std::path::PathBuf>,
+    },
+    /// Safely remove a pinned workspace directory
+    Destroy {
+        /// Workspace directory path to destroy
+        path: std::path::PathBuf,
+        /// Allow removing a dirty workspace or one with commits above its base
+        #[arg(long)]
+        force: bool,
+    },
+    /// Submit a pinned workspace proposal to the mTLS task broker
+    Propose(Box<WorkspaceProposeArgs>),
+}
+
+#[derive(clap::Args)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct WorkspaceProposeArgs {
+    /// Broker HTTPS origin URL
+    #[arg(long)]
+    broker_url: String,
+    /// Optional standby broker HTTPS origin URL
+    #[arg(long)]
+    standby_url: Option<String>,
+    /// Client mTLS certificate PEM path
+    #[arg(long)]
+    cert: std::path::PathBuf,
+    /// Client mTLS private key PEM path (mode 0600 or 0400)
+    #[arg(long)]
+    key: std::path::PathBuf,
+    /// Broker CA certificate PEM path
+    #[arg(long)]
+    ca: std::path::PathBuf,
+    /// Workspace directory (defaults to current repo root)
+    #[arg(long)]
+    workspace: Option<std::path::PathBuf>,
+    /// Assigned task name
+    #[arg(long)]
+    task: String,
+    /// Assignment generation number
+    #[arg(long)]
+    generation: u64,
+    /// 32-hex assignment claim ID
+    #[arg(long)]
+    claim: String,
+    /// Full 40-hex Git base commit ID
+    #[arg(long)]
+    base: String,
+    /// Idempotency request ID
+    #[arg(long)]
+    request: String,
+    /// Private file containing the broker capability token
+    #[arg(long)]
+    capability_file: Option<std::path::PathBuf>,
+    /// Environment variable containing the broker capability token
+    #[arg(long)]
+    capability_env: Option<String>,
+    /// Read the broker capability token from stdin
+    #[arg(long)]
+    capability_stdin: bool,
+    /// Do not wait for broker publication polling
+    #[arg(long)]
+    no_wait: bool,
 }
 
 #[derive(Subcommand)]
-enum RemoteCommands {
+enum CliBundleCommands {
+    /// Create a versioned airgap bundle
+    Create {
+        /// Output bundle file path
+        file: String,
+        /// Optional ref or incremental range (base..tip)
+        range: Option<String>,
+    },
+    /// Verify bundle integrity, checksums, and prerequisites
+    Verify {
+        /// Bundle file path
+        file: String,
+    },
+    /// Unbundle objects and refs offline into the current repository
+    Unbundle {
+        /// Bundle file path
+        file: String,
+        /// Allow non-fast-forward branch or existing tag updates
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CliRemoteCommands {
     /// Add a remote
     Add {
         /// Remote name
@@ -549,7 +785,17 @@ enum RemoteCommands {
 }
 
 #[derive(Subcommand)]
-enum ConfigCommands {
+enum CliAuditCommands {
+    /// Verify the HMAC hash-chained audit log integrity
+    Verify {
+        /// Optional path to an audit log file (defaults to ~/.lit/audit.log)
+        #[arg(long)]
+        log: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CliConfigCommands {
     /// Show all configuration
     Show,
 
@@ -569,7 +815,7 @@ enum ConfigCommands {
 }
 
 #[derive(Subcommand)]
-enum StashCommands {
+enum CliStashCommands {
     /// Save changes to stash
     Push {
         /// Stash message
@@ -593,7 +839,7 @@ enum StashCommands {
 }
 
 #[derive(Subcommand)]
-enum BisectCommands {
+enum CliBisectCommands {
     /// Start bisecting
     Start,
     /// Mark current commit as good
@@ -611,7 +857,7 @@ enum BisectCommands {
 }
 
 #[derive(Subcommand)]
-enum TxCommands {
+enum CliTxCommands {
     /// Begin a new transaction
     Begin,
     /// Commit the current transaction
@@ -621,9 +867,14 @@ enum TxCommands {
 }
 
 #[derive(Subcommand)]
-enum SwarmCommands {
+enum CliSwarmCommands {
     /// Register an agent in the swarm
     Register {
+        /// Unique agent identifier
+        agent_id: String,
+    },
+    /// Unregister an agent with no active leases
+    Unregister {
         /// Unique agent identifier
         agent_id: String,
     },
@@ -655,7 +906,80 @@ enum SwarmCommands {
 }
 
 #[derive(Subcommand)]
-enum LfsCommands {
+enum CliKeyCommands {
+    /// Generate a new encrypted ML-DSA-87 signing key
+    Generate {
+        /// Key identifier (stored in ~/.lit/signing-keys/<name>.key)
+        #[arg(long, default_value = "default")]
+        name: String,
+        /// Set this key as the default signing key
+        #[arg(long)]
+        default: bool,
+    },
+    /// List local signing keys and their trust status
+    List {
+        /// Explicit operator allowed_signers path
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
+    },
+    /// Export the public half of a signing key as JSON
+    Export {
+        /// Key name (defaults to configured default key)
+        name: Option<String>,
+    },
+    /// Trust a signer public key in the operator allowed_signers store
+    Trust {
+        /// Signer identity label
+        #[arg(long)]
+        identity: String,
+        /// Trust a key from ~/.lit/signing-keys by name
+        #[arg(long)]
+        local_key: Option<String>,
+        /// Trust a raw hex-encoded ML-DSA-87 public key
+        #[arg(long)]
+        public_key: Option<String>,
+        /// Trust a public key JSON/hex file
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Explicit operator allowed_signers path
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
+    },
+    /// Revoke a signer in the operator allowed_signers store
+    Revoke {
+        /// Identity, full fingerprint, or >= 16-char fingerprint prefix
+        selector: String,
+        /// Optional revocation reason
+        #[arg(long)]
+        reason: Option<String>,
+        /// Explicit operator allowed_signers path
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
+    },
+    /// Enable encryption on an existing plaintext repository
+    EnableEncryption,
+    /// Add a wrapped-DEK recipient to the repository encryption key
+    AddRecipient {
+        /// Recipient identifier
+        recipient: String,
+    },
+    /// Remove a wrapped-DEK recipient from the repository encryption key
+    RemoveRecipient {
+        /// Recipient identifier
+        recipient: String,
+    },
+    /// List recipients configured in the repository encryption key
+    ListRecipients,
+}
+
+#[derive(Subcommand)]
+enum CliEncryptCommands {
+    /// Enable encryption on an existing plaintext repository
+    Enable,
+}
+
+#[derive(Subcommand)]
+enum CliLfsCommands {
     /// Track file patterns for LFS
     Track {
         /// Glob patterns to track (e.g., "*.bin", "*.dat")
@@ -683,9 +1007,28 @@ enum SandboxCommands {
         /// Require OS-enforced filesystem confinement and deny network access
         #[arg(long)]
         strict: bool,
+        /// Maximum wall-clock runtime in seconds (kills the process group on expiry)
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Maximum memory limit in megabytes (RLIMIT_AS on Linux, Job Object on Windows)
+        #[arg(long, value_name = "MB")]
+        max_memory: Option<u64>,
+        /// Maximum process limit (RLIMIT_NPROC on Unix, Job Object on Windows)
+        #[arg(long, value_name = "N")]
+        max_pids: Option<u64>,
         /// Command and arguments to run (after --)
         #[arg(last = true)]
         cmd: Vec<String>,
+    },
+    /// Show added, modified, and deleted files/symlinks compared to the source repo
+    Diff {
+        /// Sandbox name
+        name: String,
+    },
+    /// Safely promote verified sandbox changes back into the source repo
+    Apply {
+        /// Sandbox name
+        name: String,
     },
     /// List all sandboxes
     List,
@@ -715,6 +1058,10 @@ fn main() {
 }
 
 fn run() {
+    // Scope per-process DEK memoization to the lifetime of this command so all
+    // memoized key material is immediately zeroized on exit.
+    let _dek_scope = crypto::encryption::DekMemoScope::new();
+
     // FIPS 140-3 IG 9.6: Run power-on self-tests before any crypto operations
     let crypto_config = crypto::CryptoConfig::load();
     if crypto_config.enable_self_tests {
@@ -773,10 +1120,34 @@ fn run() {
         clear_passphrase_file: cli.passphrase_file.is_some(),
     };
 
-    // Load hierarchical config (user global -> repo-local -> env vars)
-    let _config = config::LitConfig::load(core::find_repo_root().ok().as_deref());
+    // Load hierarchical two-class config (preferences + monotonically tightened policy).
+    let (loaded_config, loaded_policy) =
+        match config::LitConfig::load_with_policy(core::find_repo_root().ok().as_deref()) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let early_format = Format::resolve(cli.json, cli.human, cli.output.as_deref());
+                let output = formatter::format_error(&e, "lit", early_format);
+                use std::io::Write;
+                let _ = std::io::stderr().write_all(&output);
+                let _ = std::io::stderr().write_all(b"\n");
+                process::exit(1);
+            }
+        };
 
-    let format = Format::resolve(cli.json, cli.human, cli.output.as_deref());
+    // Enforce unified policy airgap mode immediately across existing validators.
+    if loaded_policy.airgap_enabled {
+        network::AirgapConfig::enable_airgap_mode();
+    }
+
+    let format = Format::resolve(
+        cli.json,
+        cli.human,
+        cli.output
+            .as_deref()
+            .or(Some(loaded_config.core.default_output.as_str())),
+    );
+
+    let cmd_name = cli_command_name(&cli.command);
 
     // Helper macro to run a command, render its response, and handle errors
     // Structured error output uses LitError for machine-readable codes and suggestions
@@ -790,16 +1161,18 @@ fn run() {
                     let output = formatter::format_response(&resp, format);
                     use std::io::Write;
                     if std::io::stdout().write_all(&output).is_err() {
+                        crypto::encryption::clear_dek_cache();
                         process::exit(1);
                     }
                     println!();
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    let output = formatter::format_error(&e, e.error_code(), format);
+                    let output = formatter::format_error(&e, cmd_name, format);
                     use std::io::Write;
                     let _ = std::io::stderr().write_all(&output);
                     let _ = std::io::stderr().write_all(b"\n");
+                    crypto::encryption::clear_dek_cache();
                     process::exit(1);
                 }
             }
@@ -807,44 +1180,117 @@ fn run() {
     }
 
     match cli.command {
-        Commands::Init { bare, path } => run!(commands::init::execute(bare, path)),
+        Commands::Init {
+            bare,
+            encrypt,
+            path,
+        } => run!(commands::init::execute_with_options(bare, path, encrypt)),
         Commands::Add { files } => run!(commands::add::execute(files)),
-        Commands::Commit { message, author } => run!(commands::commit::execute(message, author)),
+        Commands::Commit {
+            message,
+            author,
+            sign,
+            key,
+            ephemeral,
+        } => {
+            // Only explicit --sign or operator-controlled auto-sign may use the operator key.
+            let want_sign = sign || commands::key::operator_auto_sign();
+            if want_sign {
+                let sign_opts = commands::key::SigningOptions {
+                    sign: true,
+                    key,
+                    ephemeral,
+                };
+                run!(commands::key::create_signed_commit(
+                    message, author, &sign_opts
+                ));
+            } else {
+                run!(commands::commit::execute(message, author));
+            }
+        }
         Commands::Status => run!(commands::status::execute()),
         Commands::Log { count, oneline } => run!(commands::log::execute(count, oneline)),
-        Commands::Branch { name, delete, all } => {
-            run!(commands::branch::execute(name, delete, all))
+        Commands::Branch {
+            name,
+            new_name,
+            delete,
+            all,
+            rename,
+        } => {
+            run!(commands::branch::execute_with_options(
+                name, new_name, delete, all, rename
+            ))
         }
-        Commands::Checkout { target, b } => run!(commands::checkout::execute(target, b)),
+        Commands::Checkout { target, b, paths } => {
+            run!(commands::checkout::execute_with_paths(target, b, paths))
+        }
         Commands::Merge {
             branch,
             strategy,
+            markers,
+            no_ff,
+            ff_only,
+            message,
             abort,
+            sign,
+            key,
+            ephemeral,
         } => {
             if abort {
                 run!(commands::merge::abort())
             } else {
-                run!(commands::merge::execute(
-                    branch.expect("branch required for merge"),
-                    strategy
-                ))
+                let want_sign = sign || commands::key::operator_auto_sign();
+                let result = (|| -> Result<response::MergeResponse, errors::LitError> {
+                    // Unlock signing key BEFORE mutating repository state.
+                    let unlocked = if want_sign {
+                        Some(commands::key::resolve_signing_keypair(
+                            key.as_deref(),
+                            ephemeral,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let resp = commands::merge::execute_with_options_and_key(
+                        branch.expect("branch required for merge"),
+                        strategy,
+                        commands::merge::MergeOptions {
+                            markers,
+                            no_ff,
+                            ff_only,
+                            message,
+                        },
+                        unlocked.as_ref().map(|(_, kp, _)| kp),
+                    )?;
+                    Ok(resp)
+                })();
+                run!(result);
             }
         }
         Commands::Resolve {
             file,
             strategy,
             all,
+            manual,
             finish,
             abort,
         } => {
             if abort {
                 run!(commands::resolve::abort())
             } else {
-                run!(commands::resolve::execute(file, strategy, all, finish))
+                run!(commands::resolve::execute_with_options(
+                    file, strategy, all, finish, manual
+                ))
             }
         }
         Commands::Show { object } => run!(commands::show::execute(object)),
-        Commands::Remote { command } => run!(commands::remote::execute(command)),
+        Commands::Remote { command } => {
+            let mapped = command.map(|c| match c {
+                CliRemoteCommands::Add { name, url } => RemoteCommands::Add { name, url },
+                CliRemoteCommands::Remove { name } => RemoteCommands::Remove { name },
+                CliRemoteCommands::List { verbose } => RemoteCommands::List { verbose },
+            });
+            run!(commands::remote::execute(mapped))
+        }
         Commands::Push {
             remote,
             branch,
@@ -853,7 +1299,14 @@ fn run() {
         Commands::Pull { remote, branch } => run!(commands::pull::execute(remote, branch)),
         Commands::Fetch { remote, branch } => run!(commands::fetch::execute(remote, branch)),
         Commands::Clone { url, directory } => run!(commands::clone::execute(url, directory)),
-        Commands::Config { command } => run!(commands::config::execute(command)),
+        Commands::Config { command } => {
+            let mapped = command.map(|c| match c {
+                CliConfigCommands::Show => ConfigCommands::Show,
+                CliConfigCommands::Get { key } => ConfigCommands::Get { key },
+                CliConfigCommands::Set { key, value } => ConfigCommands::Set { key, value },
+            });
+            run!(commands::config::execute(mapped))
+        }
         Commands::Diff {
             staged,
             stat,
@@ -870,13 +1323,86 @@ fn run() {
             verify,
             list,
             commit,
-        } => run!(commands::tag::execute(
-            name, message, annotate, delete, sign, verify, list, commit
-        )),
+            ephemeral,
+            key,
+            allowed_signers,
+        } => {
+            let want_sign = sign
+                || (commands::key::operator_auto_sign()
+                    && !verify
+                    && !delete
+                    && !list
+                    && name.is_some());
+            run!(commands::tag::execute_with_options(
+                name,
+                message,
+                annotate,
+                delete,
+                want_sign,
+                verify,
+                list,
+                commit,
+                ephemeral,
+                key,
+                allowed_signers,
+                true,
+            ))
+        }
+        Commands::Key { command } => match command {
+            CliKeyCommands::Generate { name, default } => {
+                run!(commands::key::execute_generate(name, default))
+            }
+            CliKeyCommands::List { allowed_signers } => {
+                run!(commands::key::execute_list(allowed_signers))
+            }
+            CliKeyCommands::Export { name } => run!(commands::key::execute_export(name)),
+            CliKeyCommands::Trust {
+                identity,
+                local_key,
+                public_key,
+                file,
+                allowed_signers,
+            } => run!(commands::key::execute_trust(
+                identity,
+                local_key,
+                public_key,
+                file,
+                allowed_signers,
+            )),
+            CliKeyCommands::Revoke {
+                selector,
+                reason,
+                allowed_signers,
+            } => run!(commands::key::execute_revoke(
+                selector,
+                reason,
+                allowed_signers
+            )),
+            CliKeyCommands::EnableEncryption => run!(commands::key::execute_enable_encryption()),
+            CliKeyCommands::AddRecipient { recipient } => {
+                run!(commands::key::execute_add_recipient(recipient))
+            }
+            CliKeyCommands::RemoveRecipient { recipient } => {
+                run!(commands::key::execute_remove_recipient(recipient))
+            }
+            CliKeyCommands::ListRecipients => run!(commands::key::execute_list_recipients()),
+        },
+        Commands::Encrypt { command } => match command {
+            CliEncryptCommands::Enable => run!(commands::key::execute_enable_encryption()),
+        },
         Commands::RotateKey => run!(commands::rotate_key::rotate_key()),
 
         // Phase 1.5-1.8
-        Commands::Stash { command } => run!(commands::stash::execute(command)),
+        Commands::Stash { command } => {
+            let mapped = command.map(|c| match c {
+                CliStashCommands::Push { message } => StashCommands::Push { message },
+                CliStashCommands::Pop => StashCommands::Pop,
+                CliStashCommands::Apply { index } => StashCommands::Apply { index },
+                CliStashCommands::List => StashCommands::List,
+                CliStashCommands::Drop { index } => StashCommands::Drop { index },
+            });
+            run!(commands::stash::execute(mapped))
+        }
         Commands::Reset { target, soft, hard } => {
             run!(commands::reset::execute(target, soft, hard))
         }
@@ -889,7 +1415,7 @@ fn run() {
             abort,
             cont,
         } => {
-            run!(commands::rebase::execute(
+            run!(commands::rebase::execute_with_options(
                 base,
                 interactive,
                 onto,
@@ -898,7 +1424,15 @@ fn run() {
             ))
         }
         Commands::Blame { file } => run!(commands::blame::execute(file)),
-        Commands::Bisect { command } => run!(commands::bisect::execute(command)),
+        Commands::Bisect { command } => {
+            let mapped = command.map(|c| match c {
+                CliBisectCommands::Start => BisectCommands::Start,
+                CliBisectCommands::Good { commit } => BisectCommands::Good { commit },
+                CliBisectCommands::Bad { commit } => BisectCommands::Bad { commit },
+                CliBisectCommands::Reset => BisectCommands::Reset,
+            });
+            run!(commands::bisect::execute(mapped))
+        }
         Commands::Reflog { ref_name, count } => run!(commands::reflog::execute(ref_name, count)),
 
         // Phase 2
@@ -918,18 +1452,22 @@ fn run() {
                 failed = response.failed != 0;
             }));
             if (fail_on_error || rollback_on_error) && failed {
+                crypto::encryption::clear_dek_cache();
                 process::exit(1);
             }
         }
         Commands::Tx { command } => match command {
-            TxCommands::Begin => run!(commands::transaction::execute_begin()),
-            TxCommands::Commit => run!(commands::transaction::execute_commit_tx()),
-            TxCommands::Rollback => run!(commands::transaction::execute_rollback()),
+            CliTxCommands::Begin => run!(commands::transaction::execute_begin()),
+            CliTxCommands::Commit => run!(commands::transaction::execute_commit_tx()),
+            CliTxCommands::Rollback => run!(commands::transaction::execute_rollback()),
         },
         Commands::Snapshot {
             message,
             author,
             metadata,
+            sign,
+            key,
+            ephemeral,
         } => {
             let meta = match metadata
                 .map(|s| serde_json::from_str::<serde_json::Value>(&s))
@@ -946,7 +1484,19 @@ fn run() {
                     process::exit(1);
                 }
             };
-            run!(commands::snapshot::execute(message, author, meta))
+            let want_sign = sign || commands::key::operator_auto_sign();
+            if want_sign {
+                let sign_opts = commands::key::SigningOptions {
+                    sign: true,
+                    key,
+                    ephemeral,
+                };
+                run!(commands::key::create_signed_snapshot(
+                    message, author, meta, &sign_opts
+                ));
+            } else {
+                run!(commands::snapshot::execute(message, author, meta));
+            }
         }
         Commands::Search {
             query,
@@ -962,7 +1512,25 @@ fn run() {
             ))
         }
         Commands::Watch { debounce, filter } => run!(commands::watch::execute(debounce, filter)),
-        Commands::Verify => run!(commands::verify::execute()),
+        Commands::Verify {
+            audit,
+            allowed_signers,
+        } => run!(commands::verify::execute_with_full_options(
+            audit,
+            allowed_signers.as_deref()
+        )),
+        Commands::Audit { command } => match command {
+            CliAuditCommands::Verify { log } => {
+                let mut valid = true;
+                run!(commands::audit::verify(log).inspect(|response| {
+                    valid = response.valid;
+                }));
+                if !valid {
+                    crypto::encryption::clear_dek_cache();
+                    process::exit(1);
+                }
+            }
+        },
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Commands::MigrateRepo { command } => run!(commands::migrate_repo::execute(command)),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -975,37 +1543,133 @@ fn run() {
                 run!(commands::workspace::create(&destination, &base, &branch))
             }
             WorkspaceCommands::Info => run!(commands::workspace::info()),
+            WorkspaceCommands::List { root } => run!(commands::workspace::list(root.as_deref())),
+            WorkspaceCommands::Destroy { path, force } => {
+                run!(commands::workspace::destroy(&path, force))
+            }
+            WorkspaceCommands::Propose(args) => run!(commands::workspace::propose(
+                commands::workspace::ProposeOptions {
+                    broker_url: args.broker_url,
+                    standby_url: args.standby_url,
+                    cert: args.cert,
+                    key: args.key,
+                    ca: args.ca,
+                    workspace: args.workspace,
+                    task: args.task,
+                    generation: args.generation,
+                    claim: args.claim,
+                    base: args.base,
+                    request: args.request,
+                    capability_file: args.capability_file,
+                    capability_env: args.capability_env,
+                    capability_stdin: args.capability_stdin,
+                    no_wait: args.no_wait,
+                }
+            )),
         },
 
         // Phase 3
         Commands::Serve {
             port,
+            host,
             token,
+            repos,
             stdio,
             daemon,
         } => {
             if stdio {
+                if !repos.is_empty() || token.is_some() || host != "127.0.0.1" {
+                    run!(Err::<crate::response::ServeResponse, _>(
+                        crate::errors::LitError::with_code(
+                            crate::errors::ErrorCode::InvalidInput,
+                            "--repo, --token, and --host are not supported with --stdio",
+                        )
+                    ));
+                }
                 run!(commands::serve::execute_stdio())
             } else if daemon {
-                run!(commands::serve::execute_daemon(port))
+                if !repos.is_empty() || host != "127.0.0.1" {
+                    run!(Err::<crate::response::ServeResponse, _>(
+                        crate::errors::LitError::with_code(
+                            crate::errors::ErrorCode::InvalidInput,
+                            "--repo and non-loopback --host are not supported with --daemon",
+                        )
+                    ));
+                }
+                let port = port.unwrap_or(network::lit_protocol::DEFAULT_PORT);
+                run!(commands::transport_server::execute_daemon(port, token))
             } else {
-                run!(commands::serve::execute(port, token))
+                let port = port.unwrap_or(3000);
+                run!(commands::serve::execute_with_options(
+                    port, &host, token, repos
+                ))
             }
         }
-        Commands::McpServe { stdio, port } => {
+        Commands::Bundle { command } => match command {
+            CliBundleCommands::Create { file, range } => {
+                run!(commands::bundle::execute_create(file, range))
+            }
+            CliBundleCommands::Verify { file } => {
+                let mut valid = true;
+                run!(commands::bundle::execute_verify(file).inspect(|resp| {
+                    if let response::BundleResponse::Verify { valid: v, .. } = resp {
+                        valid = *v;
+                    }
+                }));
+                if !valid {
+                    process::exit(1);
+                }
+            }
+            CliBundleCommands::Unbundle { file, force } => {
+                run!(commands::bundle::execute_unbundle(file, force))
+            }
+        },
+        Commands::McpServe {
+            stdio,
+            port,
+            token,
+            repos,
+            allowed_origins,
+        } => {
+            if stdio && port.is_some() {
+                run!(Err::<crate::response::McpServeResponse, _>(
+                    crate::errors::LitError::with_code(
+                        crate::errors::ErrorCode::InvalidInput,
+                        "Cannot combine --stdio with --port",
+                    )
+                ));
+            }
             if let Some(p) = port {
-                run!(commands::mcp_serve::execute_http(p))
+                run!(commands::mcp_serve::execute_http_with_options(
+                    p,
+                    token,
+                    repos,
+                    allowed_origins
+                ))
             } else {
-                let _ = stdio;
-                run!(commands::mcp_serve::execute_stdio(), false)
+                if token.is_some() || !allowed_origins.is_empty() {
+                    run!(Err::<crate::response::McpServeResponse, _>(
+                        crate::errors::LitError::with_code(
+                            crate::errors::ErrorCode::InvalidInput,
+                            "--token and --allowed-origin are only supported with --port",
+                        )
+                    ));
+                }
+                run!(
+                    commands::mcp_serve::execute_stdio_with_options(repos),
+                    false
+                )
             }
         }
         Commands::Swarm { command } => match command {
-            SwarmCommands::Register { agent_id } => {
+            CliSwarmCommands::Register { agent_id } => {
                 run!(commands::swarm::execute_register(agent_id))
             }
-            SwarmCommands::List => run!(commands::swarm::execute_list()),
-            SwarmCommands::LeaseAcquire {
+            CliSwarmCommands::Unregister { agent_id } => {
+                run!(commands::swarm::execute_unregister(agent_id))
+            }
+            CliSwarmCommands::List => run!(commands::swarm::execute_list()),
+            CliSwarmCommands::LeaseAcquire {
                 agent,
                 path,
                 duration,
@@ -1014,20 +1678,32 @@ fn run() {
                     agent, path, duration
                 ))
             }
-            SwarmCommands::LeaseRelease { agent, path } => {
+            CliSwarmCommands::LeaseRelease { agent, path } => {
                 run!(commands::swarm::execute_lease_release(agent, path))
             }
-            SwarmCommands::LeaseList => run!(commands::swarm::execute_lease_list()),
+            CliSwarmCommands::LeaseList => run!(commands::swarm::execute_lease_list()),
         },
         // Phase 4: Git Interop
         Commands::ImportGit { source } => run!(commands::import_git::execute(source)),
         Commands::ExportGit { destination } => run!(commands::export_git::execute(destination)),
 
         // Phase 5: Performance
-        Commands::Gc => run!(commands::gc::execute()),
+        Commands::Gc {
+            prune,
+            repack,
+            dry_run,
+        } => {
+            if prune || repack || dry_run {
+                run!(commands::gc::execute_with_options(prune, repack, dry_run))
+            } else {
+                run!(commands::gc::execute())
+            }
+        }
         Commands::Lfs { command } => match command {
-            LfsCommands::Track { patterns } => run!(commands::lfs::execute_track(patterns)),
-            LfsCommands::Migrate { threshold } => run!(commands::lfs::execute_migrate(threshold)),
+            CliLfsCommands::Track { patterns } => run!(commands::lfs::execute_track(patterns)),
+            CliLfsCommands::Migrate { threshold } => {
+                run!(commands::lfs::execute_migrate(threshold))
+            }
         },
 
         Commands::Ontology => {
@@ -1071,13 +1747,85 @@ fn run() {
         // Sandbox
         Commands::Sandbox { command } => match command {
             SandboxCommands::Init { name } => run!(commands::sandbox::execute_init(name)),
-            SandboxCommands::Run { name, strict, cmd } => {
-                run!(commands::sandbox::execute_run_with_options(
-                    name, cmd, strict
+            SandboxCommands::Run {
+                name,
+                strict,
+                timeout,
+                max_memory,
+                max_pids,
+                cmd,
+            } => {
+                run!(commands::sandbox::execute_run_with_limits(
+                    name,
+                    cmd,
+                    commands::sandbox::RunOptions {
+                        strict,
+                        timeout_secs: timeout,
+                        max_memory_mb: max_memory,
+                        max_pids,
+                    },
                 ))
             }
+            SandboxCommands::Diff { name } => run!(commands::sandbox::execute_diff(name)),
+            SandboxCommands::Apply { name } => run!(commands::sandbox::execute_apply(name)),
             SandboxCommands::List => run!(commands::sandbox::execute_list()),
             SandboxCommands::Destroy { name } => run!(commands::sandbox::execute_destroy(name)),
         },
+    }
+}
+
+fn cli_command_name(command: &Commands) -> &'static str {
+    match command {
+        Commands::Init { .. } => "init",
+        Commands::Add { .. } => "add",
+        Commands::Commit { .. } => "commit",
+        Commands::Status => "status",
+        Commands::Log { .. } => "log",
+        Commands::Branch { .. } => "branch",
+        Commands::Checkout { .. } => "checkout",
+        Commands::Merge { .. } => "merge",
+        Commands::Resolve { .. } => "resolve",
+        Commands::Show { .. } => "show",
+        Commands::Remote { .. } => "remote",
+        Commands::Push { .. } => "push",
+        Commands::Pull { .. } => "pull",
+        Commands::Fetch { .. } => "fetch",
+        Commands::Clone { .. } => "clone",
+        Commands::Config { .. } => "config",
+        Commands::Diff { .. } => "diff",
+        Commands::Tag { .. } => "tag",
+        Commands::Key { .. } => "key",
+        Commands::Encrypt { .. } => "encrypt",
+        Commands::RotateKey => "rotate-key",
+        Commands::Stash { .. } => "stash",
+        Commands::Reset { .. } => "reset",
+        Commands::Revert { .. } => "revert",
+        Commands::CherryPick { .. } => "cherry-pick",
+        Commands::Rebase { .. } => "rebase",
+        Commands::Blame { .. } => "blame",
+        Commands::Bisect { .. } => "bisect",
+        Commands::Reflog { .. } => "reflog",
+        Commands::Batch { .. } => "batch",
+        Commands::Tx { .. } => "tx",
+        Commands::Snapshot { .. } => "snapshot",
+        Commands::Search { .. } => "search",
+        Commands::Watch { .. } => "watch",
+        Commands::Verify { .. } => "verify",
+        Commands::Audit { .. } => "audit",
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Commands::MigrateRepo { .. } => "migrate-repo",
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Commands::Workspace { .. } => "workspace",
+        Commands::Serve { .. } => "serve",
+        Commands::Bundle { .. } => "bundle",
+        Commands::McpServe { .. } => "mcp-serve",
+        Commands::Swarm { .. } => "swarm",
+        Commands::ImportGit { .. } => "import-git",
+        Commands::ExportGit { .. } => "export-git",
+        Commands::Gc { .. } => "gc",
+        Commands::Lfs { .. } => "lfs",
+        Commands::Ontology => "ontology",
+        Commands::Schema { .. } => "schema",
+        Commands::Sandbox { .. } => "sandbox",
     }
 }

@@ -1,55 +1,144 @@
-use crate::core::{find_repo_root, Blob, Object, ObjectHash, TreeEntry};
+use crate::config::LitConfig;
+use crate::core::ignore::IgnoreMatcher;
+use crate::core::{Blob, Object, ObjectHash, TreeEntry};
+use crate::crypto::encryption::require_rotation_complete;
 use crate::response::StatusResponse;
+use crate::storage::binary_index::{file_stat, with_configured_pool, StatCache, StatCacheEntry};
+use crate::storage::index::IndexEntry;
 use crate::storage::{Index, ObjectStore};
-use std::collections::{HashMap, HashSet};
+use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use walkdir::WalkDir;
 
-const MAX_WALK_FILES: usize = 50_000;
-
 pub fn execute() -> Result<StatusResponse, crate::errors::LitError> {
-    let repo_root = find_repo_root()?;
-    let index = Index::load(&repo_root)?;
+    let ctx = crate::context::RepoContext::discover()?;
+    execute_in(&ctx)
+}
+
+pub fn execute_in(
+    ctx: &crate::context::RepoContext,
+) -> Result<StatusResponse, crate::errors::LitError> {
+    let repo_root = ctx.root.clone();
+    // Always enforce key-rotation completeness even when `.lit/index` is absent.
+    require_rotation_complete(&repo_root)?;
+    let config = LitConfig::load(Some(&repo_root));
+    let index_path = repo_root.join(".lit").join("index");
+    let (index, index_digest) = match fs::read(&index_path) {
+        Ok(raw) => {
+            let digest = StatCache::digest_index_bytes(&raw);
+            let idx = Index::decode(&repo_root, &raw, None)?;
+            (idx, Some(digest))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (Index::new(), None),
+        Err(e) => return Err(format!("Failed to read index: {e}").into()),
+    };
+
     let branch = crate::core::get_current_branch(&repo_root).ok();
     let head = crate::core::read_head(&repo_root).ok();
     let committed = head_entries(&repo_root, head.as_deref())?;
-    let ignore_dirs = load_ignore_dirs(&repo_root);
+    let ignore = IgnoreMatcher::load(&repo_root).with_default_status_dirs();
 
-    let mut staged = Vec::new();
-    let mut modified = Vec::new();
-    for (path, entry) in &index.entries {
-        if committed
+    // Capture the racy observation boundary BEFORE scanning any file on disk.
+    let scan_started_sec = StatCache::observe_now_sec();
+
+    let loaded_cache = index_digest
+        .as_ref()
+        .and_then(|digest| StatCache::load(&repo_root, digest));
+    let cache_was_present = loaded_cache.is_some();
+    let cache_ref = loaded_cache.as_ref();
+
+    let entries: Vec<(&String, &IndexEntry)> = index.entries.iter().collect();
+    let inspect_entry = |&(path, entry): &(&String, &IndexEntry)| -> Result<
+        (bool, bool, Option<StatCacheEntry>),
+        crate::errors::LitError,
+    > {
+        let is_staged = committed
             .get(path)
-            .is_none_or(|old| old.hash.as_str() != entry.hash || old.mode != entry.mode)
-        {
-            staged.push(path.clone());
-        }
+            .is_none_or(|old| old.hash.as_str() != entry.hash || old.mode != entry.mode);
         let path_on_disk = repo_root.join(path);
-        let changed = if entry.mode == "120000" {
-            super::worktree::working_bytes(&path_on_disk, &entry.mode)
+
+        let (changed, updated_cache) = if entry.mode == "120000" {
+            let changed = super::worktree::working_bytes(&path_on_disk, &entry.mode)
                 .map(|bytes| Object::Blob(Blob::new(bytes)).hash().as_str() != entry.hash)
-                .unwrap_or(true)
+                .unwrap_or(true);
+            (changed, None)
         } else {
-            match fs::metadata(&path_on_disk) {
-                Ok(meta) if meta.is_file() => {
-                    let blob = Object::Blob(Blob::new(
-                        fs::read(&path_on_disk).map_err(|e| e.to_string())?,
-                    ));
-                    blob.hash().as_str() != entry.hash || mode_changed(&meta, &entry.mode)
+            match file_stat(&path_on_disk) {
+                Ok(stat) if !stat.is_symlink && is_regular_file(&path_on_disk) => {
+                    if let Some(cached_hash) = cache_ref.and_then(|c| c.lookup_hash(path, &stat)) {
+                        let changed =
+                            cached_hash != entry.hash || stat_mode_changed(&stat, &entry.mode);
+                        (changed, None)
+                    } else {
+                        let bytes = fs::read(&path_on_disk).map_err(|e| e.to_string())?;
+                        let post_stat = file_stat(&path_on_disk).ok();
+                        let hash = Object::Blob(Blob::new(bytes)).hash().as_str().to_owned();
+                        let changed = hash != entry.hash || stat_mode_changed(&stat, &entry.mode);
+                        // Only cache if pre-read and post-read metadata match identically.
+                        let new_entry = post_stat.filter(|post| *post == stat).map(|_| {
+                            StatCacheEntry::from_stat(path.clone(), hash, &stat, scan_started_sec)
+                        });
+                        (changed, new_entry)
+                    }
                 }
-                Ok(_) => true,
+                Ok(_) => (true, None),
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                    true
+                    (true, None)
                 }
                 Err(e) => return Err(format!("Failed to inspect {path}: {e}").into()),
             }
         };
-        if changed {
+        Ok((is_staged, changed, updated_cache))
+    };
+
+    let results = with_configured_pool(&config.performance, |parallel| {
+        if parallel {
+            entries
+                .par_iter()
+                .map(inspect_entry)
+                .collect::<Result<Vec<_>, _>>()
+        } else {
+            entries
+                .iter()
+                .map(inspect_entry)
+                .collect::<Result<Vec<_>, _>>()
+        }
+    })?;
+
+    let mut staged = Vec::new();
+    let mut modified = Vec::new();
+    let mut cache_updates = Vec::new();
+    for ((path, _), (is_staged, is_modified, update)) in entries.into_iter().zip(results) {
+        if is_staged {
+            staged.push(path.clone());
+        }
+        if is_modified {
             modified.push(path.clone());
         }
+        if let Some(entry) = update {
+            cache_updates.push(entry);
+        }
     }
+
+    if let Some(digest) = index_digest {
+        let needs_prune = loaded_cache
+            .as_ref()
+            .is_some_and(|c| c.entries.keys().any(|k| !index.entries.contains_key(k)));
+        if !cache_was_present || !cache_updates.is_empty() || needs_prune {
+            let mut next_cache = loaded_cache.unwrap_or_else(|| StatCache::new(digest));
+            next_cache
+                .entries
+                .retain(|k, _| index.entries.contains_key(k));
+            for entry in cache_updates {
+                next_cache.entries.insert(entry.path.clone(), entry);
+            }
+            next_cache.save_best_effort(&repo_root);
+        }
+    }
+
     staged.extend(
         committed
             .into_keys()
@@ -58,11 +147,24 @@ pub fn execute() -> Result<StatusResponse, crate::errors::LitError> {
 
     let mut untracked = Vec::new();
     let mut scan_complete = true;
-    let mut visited = 0;
-    for entry in WalkDir::new(&repo_root)
-        .into_iter()
-        .filter_entry(|entry| entry.depth() == 0 || !should_skip_entry(entry, &ignore_dirs))
-    {
+    for entry in WalkDir::new(&repo_root).into_iter().filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(&repo_root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .to_string();
+        #[cfg(windows)]
+        let rel = rel.replace('\\', "/");
+        if entry.file_type().is_dir() {
+            !ignore.should_prune_dir(&rel)
+        } else {
+            true
+        }
+    }) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
@@ -71,17 +173,14 @@ pub fn execute() -> Result<StatusResponse, crate::errors::LitError> {
             }
         };
         if entry.file_type().is_file() || entry.file_type().is_symlink() {
-            visited += 1;
-            if visited > MAX_WALK_FILES {
-                scan_complete = false;
-                break;
-            }
             let path = entry
                 .path()
                 .strip_prefix(&repo_root)
                 .expect("walk starts at repo root");
-            let path = path.to_string_lossy().replace('\\', "/");
-            if !index.entries.contains_key(&path) {
+            let path = path.to_string_lossy().to_string();
+            #[cfg(windows)]
+            let path = path.replace('\\', "/");
+            if !index.entries.contains_key(&path) && !ignore.is_ignored(&path, false) {
                 untracked.push(path);
             }
         }
@@ -122,94 +221,13 @@ pub(crate) fn head_entries(
 }
 
 pub(crate) fn regular_file_mode(meta: &fs::Metadata) -> &'static str {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o100 != 0 {
-            return "100755";
-        }
-    }
-    let _ = meta;
-    "100644"
+    crate::storage::binary_index::regular_file_mode(meta)
 }
 
-fn mode_changed(meta: &fs::Metadata, indexed: &str) -> bool {
-    cfg!(unix) && matches!(indexed, "100644" | "100755") && regular_file_mode(meta) != indexed
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
-/// Load directory names to ignore from built-in defaults + .litignore file.
-fn load_ignore_dirs(repo_root: &Path) -> HashSet<String> {
-    let mut dirs: HashSet<String> = [
-        // VCS / build
-        "target",
-        "node_modules",
-        "venv",
-        "__pycache__",
-        "dist",
-        "out",
-        "bin",
-        "obj",
-        // Toolchain caches
-        ".cargo",
-        ".rustup",
-        ".npm",
-        ".nvm",
-        ".pyenv",
-        ".conda",
-        ".local",
-        ".cache",
-        ".thumbnails",
-        // OS user-profile directories (home-dir-as-repo safety)
-        "AppData",
-        "Application Data",
-        "Library",
-        "Caches",
-        // Cloud sync
-        "OneDrive",
-        "Dropbox",
-        "Google Drive",
-        // Windows user folders
-        "Documents",
-        "Downloads",
-        "Desktop",
-        "Music",
-        "Pictures",
-        "Videos",
-        "Contacts",
-        "Favorites",
-        "Links",
-        "Saved Games",
-        "Searches",
-        "3D Objects",
-        "scoop",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-
-    // Read .litignore (one directory name per line, # for comments)
-    let ignore_path = repo_root.join(".litignore");
-    if let Ok(content) = fs::read_to_string(&ignore_path) {
-        for line in content.lines() {
-            let line = line.trim().trim_end_matches('/');
-            if !line.is_empty() && !line.starts_with('#') {
-                dirs.insert(line.to_string());
-            }
-        }
-    }
-
-    dirs
-}
-
-/// Decide whether a walkdir entry should be pruned.
-fn should_skip_entry(entry: &walkdir::DirEntry, ignore_dirs: &HashSet<String>) -> bool {
-    let name = entry.file_name().to_string_lossy();
-
-    // Always skip hidden (dot-prefixed)
-    if name.starts_with('.') {
-        return true;
-    }
-
-    // Skip directories by name
-    entry.file_type().is_dir() && ignore_dirs.contains(name.as_ref())
+fn stat_mode_changed(stat: &crate::storage::binary_index::FileStat, indexed: &str) -> bool {
+    cfg!(unix) && matches!(indexed, "100644" | "100755") && stat.mode != indexed
 }

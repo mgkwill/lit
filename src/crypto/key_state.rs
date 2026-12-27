@@ -18,8 +18,8 @@ pub(super) struct KeyState {
 
 impl KeyState {
     pub(super) fn new(id: &[u8; 32]) -> Result<Self, String> {
-        let home =
-            dirs::home_dir().ok_or("Cannot locate home directory for encryption key state")?;
+        let home = super::signatures::resolve_home_dir()
+            .map_err(|_| "Cannot locate home directory for encryption key state")?;
         Ok(Self {
             directory: home.join(".lit/key-state"),
             id: hex::encode(id),
@@ -221,6 +221,14 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
 fn persist(path: &Path, data: &impl Serialize) -> Result<(), String> {
     let directory = path.parent().ok_or("Key state path has no parent")?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(state_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(state_error)?;
+    }
     serde_json::to_writer(&mut temporary, data).map_err(state_error)?;
     temporary.flush().map_err(state_error)?;
     temporary.as_file().sync_all().map_err(state_error)?;
@@ -231,7 +239,33 @@ fn persist(path: &Path, data: &impl Serialize) -> Result<(), String> {
 pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS allows opening a directory handle on Windows.
+        // NTFS journals directory metadata updates automatically and rejects
+        // FlushFileBuffers on non-privileged directory handles with AccessDenied.
+        // NOTE (DACL hardening): `%USERPROFILE%\.lit\key-state` relies on the
+        // per-user profile ACL on Windows; shared-profile deployments should
+        // additionally restrict this directory to the owning SID via icacls /
+        // SetNamedSecurityInfoW (outside the minimal `Win32_Storage_FileSystem`
+        // crate feature currently enabled in Cargo.toml).
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(dir) => match dir.sync_all() {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(e) => return Err(e),
+            },
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
     Ok(())
 }

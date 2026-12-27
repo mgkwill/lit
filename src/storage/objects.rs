@@ -12,6 +12,13 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+enum LooseRead {
+    Found(Vec<u8>),
+    Missing,
+    #[cfg(windows)]
+    DeletePending(String),
+}
+
 /// Object storage - handles reading/writing objects to disk with optional encryption
 pub struct ObjectStore {
     repo: PathBuf,
@@ -73,19 +80,16 @@ impl ObjectStore {
     fn object_path(&self, hash: &ObjectHash) -> PathBuf {
         let hash_str = hash.as_str();
         let (dir, file) = hash_str.split_at(4);
-        self.objects_dir.join(dir).join(file)
+        crate::core::refs::win_long_path(&self.objects_dir.join(dir).join(file))
     }
 
     /// Write an object to storage
     pub fn write(&self, object: &Object) -> Result<ObjectHash, String> {
-        let _key_guard = if self.encryption_enabled()? {
-            Some(
-                lock_key_writes(&self.repo, false)
-                    .map_err(|e| format!("Lock encryption key: {e}"))?,
-            )
-        } else {
-            None
-        };
+        // Always hold the shared key-write guard before inspecting encryption
+        // config so a concurrent `enable-encryption` migration cannot finish
+        // while a plaintext object is still being written.
+        let _key_guard =
+            lock_key_writes(&self.repo, false).map_err(|e| format!("Lock encryption key: {e}"))?;
         let hash = object.hash();
         let path = self.object_path(&hash);
 
@@ -114,27 +118,33 @@ impl ObjectStore {
 
     /// Loose objects take precedence over packs.
     pub fn read(&self, hash: &ObjectHash) -> Result<Object, String> {
-        if let Some(bytes) = self.loose_bytes(hash)? {
-            return Object::from_bytes(&bytes);
+        match self.loose_bytes(hash)? {
+            LooseRead::Found(bytes) => Object::from_bytes(&bytes),
+            LooseRead::Missing => self.read_packed(hash),
+            #[cfg(windows)]
+            LooseRead::DeletePending(err) => self.read_packed(hash).map_err(|_| err),
         }
-        self.read_packed(hash)
     }
 
     pub(crate) fn read_verified(&self, hash: &ObjectHash) -> Result<Object, String> {
-        if let Some(bytes) = self.loose_bytes(hash)? {
-            return Object::from_bytes(&verify_bytes(hash, bytes)?);
+        match self.loose_bytes(hash)? {
+            LooseRead::Found(bytes) => Object::from_bytes(&verify_bytes(hash, bytes)?),
+            LooseRead::Missing => self.read_packed(hash),
+            #[cfg(windows)]
+            LooseRead::DeletePending(err) => self.read_packed(hash).map_err(|_| err),
         }
-        self.read_packed(hash)
     }
 
     pub(crate) fn verified_loose_bytes(&self, hash: &ObjectHash) -> Result<Vec<u8>, String> {
-        let bytes = self
-            .loose_bytes(hash)?
-            .ok_or_else(|| format!("Loose object {} not found", hash.short()))?;
-        verify_bytes(hash, bytes)
+        match self.loose_bytes(hash)? {
+            LooseRead::Found(bytes) => verify_bytes(hash, bytes),
+            LooseRead::Missing => Err(format!("Loose object {} not found", hash.short())),
+            #[cfg(windows)]
+            LooseRead::DeletePending(err) => Err(err),
+        }
     }
 
-    fn loose_bytes(&self, hash: &ObjectHash) -> Result<Option<Vec<u8>>, String> {
+    fn loose_bytes(&self, hash: &ObjectHash) -> Result<LooseRead, String> {
         require_rotation_complete(&self.repo)?;
         if !ObjectHash::is_full_hex(hash.as_str()) {
             return Err("Invalid full object ID".into());
@@ -142,11 +152,20 @@ impl ObjectStore {
         let encrypted_data = match fs::read(self.object_path(hash)) {
             Ok(bytes) => bytes,
             // The object may have been packed since the caller enumerated it.
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(LooseRead::Missing),
+            // On Windows NTFS, opening a loose object marked delete-pending by concurrent GC
+            // returns ERROR_ACCESS_DENIED (PermissionDenied). Allow callers to fall back to a
+            // published pack if present, while preserving the original error otherwise.
+            #[cfg(windows)]
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return Ok(LooseRead::DeletePending(format!(
+                    "Failed to read loose object: {e}"
+                )));
+            }
             Err(e) => return Err(format!("Failed to read loose object: {e}")),
         };
         let compressed = self.with_cipher(false, |cipher| cipher.decrypt(&encrypted_data))?;
-        Ok(Some(decompress_loose(&compressed)?))
+        Ok(LooseRead::Found(decompress_loose(&compressed)?))
     }
 
     pub(crate) fn validate_compressed(hash: &ObjectHash, compressed: &[u8]) -> Result<(), String> {
@@ -177,28 +196,47 @@ impl ObjectStore {
     }
 
     fn read_packed(&self, hash: &ObjectHash) -> Result<Object, String> {
-        let catalog = self.catalog_for(hash)?;
-        if let Some(locations) = catalog.objects.get(hash) {
-            let mut error = None;
-            for location in locations {
-                match self.read_pack_copy(hash, location) {
-                    Ok(object) => return Ok(object),
-                    Err(failure) => {
-                        error.get_or_insert(failure);
+        let mut refreshed = false;
+        loop {
+            let catalog = if refreshed {
+                self.refresh_catalog()?
+            } else {
+                self.catalog_for(hash)?
+            };
+            if let Some(locations) = catalog.objects.get(hash) {
+                let mut error = None;
+                for location in locations {
+                    match self.read_pack_copy(hash, location) {
+                        Ok(object) => return Ok(object),
+                        Err(failure) => {
+                            error.get_or_insert(failure);
+                        }
                     }
                 }
+                if let Some(error) = error {
+                    // A persistent ObjectStore may hold a cached catalog pointing at a
+                    // pack file retired by concurrent `gc --repack`. Refresh once and retry.
+                    if !refreshed {
+                        refreshed = true;
+                        continue;
+                    }
+                    return Err(error);
+                }
             }
-            if let Some(error) = error {
-                return Err(error);
+            if let Some(error) = catalog.errors.first() {
+                // A cold scan can race with `gc --repack` retiring an old index between
+                // `read_dir` and opening the index file. Refresh once and retry.
+                if !refreshed {
+                    refreshed = true;
+                    continue;
+                }
+                return Err(format!(
+                    "Cannot locate object {} in native packs: {error}",
+                    hash.short()
+                ));
             }
+            return Err(format!("Object {} not found", hash.short()));
         }
-        if let Some(error) = catalog.errors.first() {
-            return Err(format!(
-                "Cannot locate object {} in native packs: {error}",
-                hash.short()
-            ));
-        }
-        Err(format!("Object {} not found", hash.short()))
     }
 
     fn read_pack_copy(&self, hash: &ObjectHash, location: &Location) -> Result<Object, String> {
@@ -239,9 +277,11 @@ impl ObjectStore {
         let loose = self.list_loose()?;
         let catalog = self.refresh_catalog()?;
         for hash in &loose {
-            let result = self.loose_bytes(hash).and_then(|bytes| match bytes {
-                Some(bytes) => Object::from_bytes(&verify_bytes(hash, bytes)?),
-                None => self.read_packed(hash),
+            let result = self.loose_bytes(hash).and_then(|res| match res {
+                LooseRead::Found(bytes) => Object::from_bytes(&verify_bytes(hash, bytes)?),
+                LooseRead::Missing => self.read_packed(hash),
+                #[cfg(windows)]
+                LooseRead::DeletePending(err) => self.read_packed(hash).map_err(|_| err),
             });
             visit(hash, result);
         }

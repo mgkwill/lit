@@ -4,18 +4,33 @@ Only queued jobs may start. A process interrupted in 'running' never replays a
 GitHub mutation, even if the interruption preceded the first provider call.
 """
 import base64
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import hmac
 import json
-import re
 import math
-import time
+import os
 from pathlib import Path
+import re
+import secrets
+import stat
+import tempfile
+import threading
+import time
 import github_queue_coordinator as queue
 import task_ownership as ownership
 
 
 REGULAR_MODES = ('100644', '100755')
+ARTIFACT_KINDS = ('lit_bundle', 'patchset')
+MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+MAX_ARTIFACT_STORE_BYTES = 256 * 1024 * 1024
+MAX_ARTIFACT_COUNT = 256
+ARTIFACT_TTL_SECONDS = 24 * 3600
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_SHA1_RE = re.compile(r'^[0-9a-f]{40}$')
+_CLAIM_RE = re.compile(r'^[0-9a-f]{32}$')
 
 
 class Rejected(RuntimeError):
@@ -24,23 +39,42 @@ class Rejected(RuntimeError):
         super().__init__(code)
 
 
-def initialize(db):
-    db.execute('''CREATE TABLE IF NOT EXISTS publication_jobs(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, claim TEXT UNIQUE NOT NULL,
-        owner TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
-        phase TEXT NOT NULL, error TEXT, next_at REAL NOT NULL DEFAULT 0)''')
-    db.execute("""CREATE TABLE IF NOT EXISTS registration_jobs(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, claim TEXT UNIQUE NOT NULL,
-        owner TEXT NOT NULL, spec TEXT NOT NULL, phase TEXT NOT NULL, error TEXT)""")
-    db.execute('''CREATE TABLE IF NOT EXISTS publication_heads(
-        claim TEXT PRIMARY KEY, head TEXT NOT NULL)''')
+def _has_valid_receipt(row, expected_digest):
+    if not row or row['phase'] != 'published' or row['digest'] != expected_digest:
+        return False
+    raw = row['receipt']
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and bool(parsed)
+
+
+def classify_inflight(db):
     # Published receipts are authoritative; everything else running at restart
-    # is uncertain. Queued jobs have no external intent and remain executable.
+    # or shutdown drain is uncertain. Queued jobs have no external intent and
+    # remain executable. Keep artifact_manifests synchronized on terminal transitions.
     with db:
-        db.execute("""UPDATE publication_jobs SET phase=CASE WHEN EXISTS(
-            SELECT 1 FROM publications p WHERE p.claim=publication_jobs.claim
-            AND p.phase='published' AND p.digest=publication_jobs.digest) THEN 'done' ELSE 'unknown' END,
-            error='publication_outcome_unknown' WHERE phase='running'""")
+        rows = db.execute("SELECT id, claim, digest FROM publication_jobs WHERE phase='running'").fetchall()
+        for row in rows:
+            pub = db.execute("SELECT phase, digest, receipt FROM publications WHERE claim=?", (row['claim'],)).fetchone()
+            if _has_valid_receipt(pub, row['digest']):
+                db.execute("UPDATE publication_jobs SET phase='done', error=NULL WHERE id=?", (row['id'],))
+                db.execute("UPDATE artifact_manifests SET phase='done' WHERE claim=? AND phase='bound'", (row['claim'],))
+            else:
+                db.execute(
+                    "UPDATE publication_jobs SET phase='unknown', error='publication_outcome_unknown' WHERE id=?",
+                    (row['id'],),
+                )
+    return len(rows)
+
+
+def initialize(db):
+    import broker_db
+    broker_db.initialize_admission(db)
+    classify_inflight(db)
 
 
 def request(body):
@@ -120,9 +154,9 @@ def status(db,principal,claim_id):
     job=db.execute('SELECT * FROM publication_jobs WHERE claim=?',(claim_id,)).fetchone()
     if not job:raise Rejected('publication_not_found',404)
     if job['phase']=='done':
-        published=db.execute("SELECT receipt FROM publications WHERE claim=? AND phase='published' AND digest=?",(claim_id,job['digest'])).fetchone()
-        if not published:raise Rejected('publication_outcome_unknown')
-        return 200,json.loads(published[0])
+        published=db.execute("SELECT phase, digest, receipt FROM publications WHERE claim=?",(claim_id,)).fetchone()
+        if not _has_valid_receipt(published, job['digest']):raise Rejected('publication_outcome_unknown')
+        return 200,json.loads(published['receipt'])
     if job['phase'] in ('unknown','rejected'):
         raise Rejected(job['error'] or 'publication_outcome_unknown')
     return 202,{'operation':claim_id,'state':job['phase'],'retryable':False,
@@ -183,12 +217,32 @@ def run_one(server,publish):
             if owner not in server.owners:raise Rejected('identity_revoked')
             claim=active(db,{'owner':owner},job['claim'])
             body=json.loads(job['payload'])|{'capability':ownership.token(db,claim['claim'])}
-            publish(server,{'owner':owner},body,db=db)
+            is_v4 = body.get('api_version') == 4
+            if is_v4:
+                v4_publisher = getattr(server, 'v4_publisher', None)
+                if not callable(v4_publisher):
+                    raise Rejected('v4_publisher_unconfigured', 501, False)
+                v4_publisher(server, {'owner': owner}, body, db=db)
+                pub = db.execute(
+                    "SELECT phase, digest, receipt FROM publications WHERE claim=?",
+                    (job['claim'],),
+                ).fetchone()
+                if not _has_valid_receipt(pub, job['digest']):
+                    raise RuntimeError('v4 publisher did not record a durable publication receipt')
+                with db:
+                    db.execute(
+                        "UPDATE artifact_manifests SET phase='done' WHERE claim=? AND phase='bound'",
+                        (job['claim'],),
+                    )
+            else:
+                publish(server,{'owner':owner},body,db=db)
         except Exception as error:
-            previous=db.execute('SELECT phase,digest FROM publications WHERE claim=?',(job['claim'],)).fetchone()
+            previous=db.execute('SELECT phase,digest,receipt FROM publications WHERE claim=?',(job['claim'],)).fetchone()
             if previous:
-                phase='done' if previous['phase']=='published' and previous['digest']==job['digest'] else 'unknown'
-                code=None if phase=='done' else 'publication_outcome_unknown'
+                if _has_valid_receipt(previous, job['digest']):
+                    phase='done';code=None
+                else:
+                    phase='unknown';code='publication_outcome_unknown'
             elif isinstance(error,Rejected):
                 phase='rejected';code=error.code
             else:
@@ -196,10 +250,21 @@ def run_one(server,publish):
                 phase='queued';code='publication_precondition_unavailable'
                 try:active(db,{'owner':owner},job['claim'])
                 except Rejected as revoked:phase='rejected';code=revoked.code
-            with db:db.execute('UPDATE publication_jobs SET phase=?,error=?,next_at=? WHERE id=?',
-                              (phase,code,time.time()+5,job['id']))
+            with db:
+                db.execute('UPDATE publication_jobs SET phase=?,error=?,next_at=? WHERE id=?',
+                           (phase,code,time.time()+5,job['id']))
+                if phase in ('done', 'rejected'):
+                    db.execute(
+                        "UPDATE artifact_manifests SET phase=? WHERE claim=? AND phase='bound'",
+                        (phase, job['claim']),
+                    )
         else:
-            with db:db.execute("UPDATE publication_jobs SET phase='done',error=NULL,payload='{}' WHERE id=?",(job['id'],))
+            with db:
+                db.execute("UPDATE publication_jobs SET phase='done',error=NULL,payload='{}' WHERE id=?",(job['id'],))
+                db.execute(
+                    "UPDATE artifact_manifests SET phase='done' WHERE claim=? AND phase='bound'",
+                    (job['claim'],),
+                )
         return True
 
 
@@ -316,5 +381,508 @@ def run_registration(server):
                            (code, job['id']))
                 save_turn(db, cursor, owner)
         else:
-            queue.output(event='registration_completed', number=spec['number'])
+            queue.output(event='registration_completed', number=spec['number'], ts=queue.utc_timestamp())
         return True
+
+
+# ─── v4 Content-Addressed Artifact Storage & Proposals ───────────────────────
+
+def _ensure_private_dir(path):
+    path = Path(path)
+    if os.path.lexists(path):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise Rejected('artifact_store_blocked', 503)
+        if info.st_mode & 0o077:
+            os.chmod(path, 0o700)
+    else:
+        path.mkdir(mode=0o700, parents=False, exist_ok=True)
+        os.chmod(path, 0o700)
+    return path
+
+
+def _artifact_object_path(state_dir, sha256_digest, *, create_dirs=False):
+    if not isinstance(sha256_digest, str) or not _SHA256_RE.fullmatch(sha256_digest):
+        raise Rejected('invalid_artifact_digest', 400)
+    root = Path(state_dir) / 'artifacts'
+    sha_dir = root / 'sha256'
+    fanout = sha_dir / sha256_digest[:2]
+    target = fanout / sha256_digest
+    if create_dirs:
+        _ensure_private_dir(root)
+        _ensure_private_dir(sha_dir)
+        _ensure_private_dir(fanout)
+    else:
+        for directory in (root, sha_dir, fanout):
+            if not os.path.lexists(directory):
+                raise Rejected('artifact_not_found', 404)
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                raise Rejected('artifact_store_blocked', 503)
+    if os.path.lexists(target) and not stat.S_ISREG(target.lstat().st_mode):
+        raise Rejected('artifact_store_blocked', 503)
+    return target
+
+
+def _open_dir_nofollow(path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(path, flags)
+    except FileNotFoundError:
+        raise Rejected('artifact_not_found', 404) from None
+    except OSError:
+        raise Rejected('artifact_store_blocked', 503) from None
+
+
+def _validate_artifact_rel_path(path):
+    if not isinstance(path, str) or len(path) > 1024 or '\\' in path or '\0' in path:
+        raise Rejected('invalid_publication_path', 400)
+    parts = [p.casefold().rstrip(' .') for p in path.split('/')]
+    if (any(p in ('', '.git', 'git~1') for p in parts)
+            or parts == ['.github'] or parts[:2] == ['.github', 'workflows']):
+        raise Rejected('invalid_publication_path', 400)
+
+
+def _validate_patchset_semantics(payload, expected_commit_count):
+    try:
+        decoded = json.loads(payload.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise Rejected('invalid_artifact_payload', 400) from error
+    if not isinstance(decoded, dict) or not isinstance(decoded.get('commits'), list):
+        raise Rejected('invalid_artifact_payload', 400)
+    commits = decoded['commits']
+    if not commits or len(commits) != expected_commit_count:
+        raise Rejected('artifact_commit_count_mismatch', 400)
+    paths = set()
+    for commit in commits:
+        if not isinstance(commit, dict) or not isinstance(commit.get('files'), list):
+            raise Rejected('invalid_artifact_payload', 400)
+        for entry in commit['files']:
+            if not isinstance(entry, dict) or not isinstance(entry.get('path'), str):
+                raise Rejected('invalid_artifact_payload', 400)
+            _validate_artifact_rel_path(entry['path'])
+            validate_file(entry)
+            paths.add(entry['path'])
+    return len(paths)
+
+
+def _fsync_dir(directory):
+    fd = _open_dir_nofollow(directory)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _artifact_store_usage(state_dir):
+    root = Path(state_dir) / 'artifacts'
+    if not os.path.lexists(root):
+        return 0, 0, []
+    root_fd = _open_dir_nofollow(root)
+    os.close(root_fd)
+    sha_dir = root / 'sha256'
+    if not os.path.lexists(sha_dir):
+        return 0, 0, []
+    sha_fd = _open_dir_nofollow(sha_dir)
+    os.close(sha_fd)
+    total = 0
+    files = []
+    for fanout in sha_dir.iterdir():
+        info = fanout.lstat()
+        if not stat.S_ISDIR(info.st_mode) or len(fanout.name) != 2:
+            continue
+        for entry in fanout.iterdir():
+            einfo = entry.lstat()
+            if not stat.S_ISREG(einfo.st_mode) or not _SHA256_RE.fullmatch(entry.name):
+                continue
+            total += einfo.st_size
+            files.append((einfo.st_mtime, entry.name, einfo.st_size, entry))
+    return total, len(files), files
+
+
+def expire_unbound_artifacts(db, *, ttl_seconds=ARTIFACT_TTL_SECONDS, now=None):
+    """Mark TTL-expired unbound uploaded artifact manifests as expired."""
+    now = time.time() if now is None else now
+    cursor = db.execute(
+        "UPDATE artifact_manifests SET phase='expired' WHERE phase='uploaded' AND claim IS NULL AND ? - created_at >= ?",
+        (now, ttl_seconds),
+    )
+    return cursor.rowcount
+
+
+_ARTIFACT_LOCKS_GUARD = threading.Lock()
+_ARTIFACT_THREAD_LOCKS = {}
+
+
+@contextmanager
+def artifact_store_lock(state_dir):
+    """Serialize artifact pruning, unlink, and registration across threads and processes."""
+    root = Path(state_dir).resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _ARTIFACT_LOCKS_GUARD:
+        tlock = _ARTIFACT_THREAD_LOCKS.get(root)
+        if tlock is None:
+            tlock = threading.Lock()
+            _ARTIFACT_THREAD_LOCKS[root] = tlock
+    with tlock:
+        lock_path = root / 'artifacts.lock'
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _unlink_unreferenced_artifacts_locked(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
+                                          max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                                          max_count=MAX_ARTIFACT_COUNT, now=None):
+    """Unlink expired/over-budget artifact files NOT pinned by committed manifests (lock held)."""
+    if db.in_transaction:
+        raise RuntimeError('unlink_unreferenced_artifacts must run after transaction commit')
+    now = time.time() if now is None else now
+    pinned = set()
+    rows = db.execute(
+        "SELECT sha256 FROM artifact_manifests WHERE phase NOT IN ('expired', 'pruned', 'rejected', 'done')"
+    )
+    for row in rows:
+        pinned.add(row['sha256'])
+    total, count, files = _artifact_store_usage(state_dir)
+    removed = 0
+    for mtime, digest, size, path in sorted(files, key=lambda item: item[0]):
+        if digest in pinned:
+            continue
+        expired = (now - mtime) >= ttl_seconds
+        over_budget = total > max_store_bytes or count > max_count
+        if expired or over_budget:
+            try:
+                _open_and_unlink_nofollow(path)
+                total -= size
+                count -= 1
+                removed += 1
+            except FileNotFoundError:
+                pass
+    return {'removed': removed, 'remaining_bytes': total, 'remaining_count': count}
+
+
+def unlink_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
+                                  max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                                  max_count=MAX_ARTIFACT_COUNT, now=None):
+    """Unlink expired/over-budget artifact files NOT pinned by committed manifests."""
+    with artifact_store_lock(state_dir):
+        return _unlink_unreferenced_artifacts_locked(
+            db, state_dir, ttl_seconds=ttl_seconds,
+            max_store_bytes=max_store_bytes, max_count=max_count, now=now,
+        )
+
+
+def _prune_unreferenced_artifacts_locked(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
+                                         max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                                         max_count=MAX_ARTIFACT_COUNT, now=None):
+    """Commit DB expiry first, then unlink unreferenced artifact files (lock held)."""
+    if db.in_transaction:
+        raise RuntimeError('prune_unreferenced_artifacts must not run inside an open transaction')
+    now = time.time() if now is None else now
+    with db:
+        expire_unbound_artifacts(db, ttl_seconds=ttl_seconds, now=now)
+    return _unlink_unreferenced_artifacts_locked(
+        db, state_dir, ttl_seconds=ttl_seconds,
+        max_store_bytes=max_store_bytes, max_count=max_count, now=now,
+    )
+
+
+def prune_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
+                                 max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                                 max_count=MAX_ARTIFACT_COUNT, now=None):
+    """Commit DB expiry first, then unlink unreferenced artifact files outside any transaction."""
+    if db.in_transaction:
+        raise RuntimeError('prune_unreferenced_artifacts must not run inside an open transaction')
+    with artifact_store_lock(state_dir):
+        return _prune_unreferenced_artifacts_locked(
+            db, state_dir, ttl_seconds=ttl_seconds,
+            max_store_bytes=max_store_bytes, max_count=max_count, now=now,
+        )
+
+
+def _open_and_unlink_nofollow(path):
+    parent_fd = _open_dir_nofollow(path.parent)
+    try:
+        os.unlink(path.name, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _store_artifact_locked(state_dir, data, *, kind, expected_sha256=None, db=None,
+                           max_bytes=MAX_ARTIFACT_BYTES,
+                           max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                           max_count=MAX_ARTIFACT_COUNT):
+    if kind not in ARTIFACT_KINDS:
+        raise Rejected('invalid_artifact_kind', 400)
+    if not isinstance(data, (bytes, bytearray)) or not 0 < len(data) <= max_bytes:
+        raise Rejected('invalid_artifact_size', 413 if isinstance(data, (bytes, bytearray)) and len(data) > max_bytes else 400)
+    payload = bytes(data)
+    digest = hashlib.sha256(payload).hexdigest()
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or not _SHA256_RE.fullmatch(expected_sha256):
+            raise Rejected('invalid_artifact_digest', 400)
+        if not hmac.compare_digest(digest, expected_sha256):
+            raise Rejected('artifact_digest_mismatch', 400)
+
+    target = _artifact_object_path(state_dir, digest, create_dirs=True)
+    if os.path.lexists(target):
+        existing = read_artifact(state_dir, digest, max_bytes=max_bytes)
+        if len(existing) != len(payload) or not hmac.compare_digest(existing, payload):
+            raise Rejected('artifact_hash_collision', 409)
+        return {'sha256': digest, 'size_bytes': len(payload), 'deduplicated': True}
+
+    if db is not None:
+        _prune_unreferenced_artifacts_locked(
+            db, state_dir, max_store_bytes=max_store_bytes, max_count=max_count
+        )
+    used_bytes, used_count, _ = _artifact_store_usage(state_dir)
+    if used_bytes + len(payload) > max_store_bytes or used_count + 1 > max_count:
+        raise Rejected('artifact_store_full', 507, retryable=True)
+
+    fanout = target.parent
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=fanout, prefix='.tmp-', delete=False) as stream:
+            tmp_path = Path(stream.name)
+            os.fchmod(stream.fileno(), 0o400)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+        _fsync_dir(fanout)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return {'sha256': digest, 'size_bytes': len(payload), 'deduplicated': False}
+
+
+def store_artifact(state_dir, data, *, kind, expected_sha256=None, db=None,
+                   max_bytes=MAX_ARTIFACT_BYTES,
+                   max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                   max_count=MAX_ARTIFACT_COUNT):
+    with artifact_store_lock(state_dir):
+        return _store_artifact_locked(
+            state_dir, data, kind=kind, expected_sha256=expected_sha256, db=db,
+            max_bytes=max_bytes, max_store_bytes=max_store_bytes, max_count=max_count,
+        )
+
+
+def read_artifact(state_dir, sha256_digest, *, max_bytes=MAX_ARTIFACT_BYTES):
+    target = _artifact_object_path(state_dir, sha256_digest, create_dirs=False)
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise Rejected('artifact_not_found', 404) from None
+    except OSError:
+        raise Rejected('artifact_store_blocked', 503) from None
+    try:
+        with os.fdopen(fd, 'rb') as stream:
+            data = stream.read(max_bytes + 1)
+    except OSError:
+        raise Rejected('artifact_unreadable', 503) from None
+    if len(data) > max_bytes:
+        raise Rejected('invalid_artifact_size', 413)
+    actual = hashlib.sha256(data).hexdigest()
+    if not hmac.compare_digest(actual, sha256_digest):
+        raise Rejected('artifact_corrupt', 500)
+    return data
+
+
+def register_artifact_manifest(db, state_dir, owner, data, *, kind,
+                               expected_sha256=None, commit_count=1,
+                               metadata=None, max_bytes=MAX_ARTIFACT_BYTES,
+                               max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                               max_count=MAX_ARTIFACT_COUNT):
+    if type(commit_count) is not int or not 1 <= commit_count <= 1024:
+        raise Rejected('invalid_commit_count', 400)
+    if kind == 'patchset':
+        _validate_patchset_semantics(data, commit_count)
+    meta = metadata if metadata is not None else {}
+    if not isinstance(meta, dict):
+        raise Rejected('invalid_artifact_metadata', 400)
+    meta_encoded = queue.encoded(meta)
+    if len(meta_encoded) > 4096:
+        raise Rejected('invalid_artifact_metadata', 400)
+    # Serialize expiry, post-commit unlink, and registration under `artifact_store_lock`
+    # so concurrent pruning can never unlink bytes belonging to a fresh registration.
+    with artifact_store_lock(state_dir):
+        if not db.in_transaction:
+            _prune_unreferenced_artifacts_locked(
+                db, state_dir, max_store_bytes=max_store_bytes, max_count=max_count
+            )
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            stored = _store_artifact_locked(
+                state_dir, data, kind=kind, expected_sha256=expected_sha256, db=None,
+                max_bytes=max_bytes, max_store_bytes=max_store_bytes, max_count=max_count,
+            )
+            digest = stored['sha256']
+            size_bytes = stored['size_bytes']
+            existing = db.execute(
+                'SELECT artifact_id, owner, kind, sha256, size_bytes, commit_count, phase, claim '
+                'FROM artifact_manifests WHERE owner=? AND sha256=?',
+                (owner, digest),
+            ).fetchone()
+            if existing:
+                if existing['kind'] != kind:
+                    raise Rejected('artifact_kind_conflict', 409)
+                if existing['phase'] == 'expired':
+                    db.execute(
+                        "UPDATE artifact_manifests SET phase='uploaded', created_at=?, commit_count=?, metadata=? WHERE artifact_id=?",
+                        (time.time(), commit_count, meta_encoded, existing['artifact_id']),
+                    )
+                    db.commit()
+                    return {
+                        'artifact_id': existing['artifact_id'],
+                        'sha256': existing['sha256'],
+                        'size_bytes': existing['size_bytes'],
+                        'kind': kind,
+                        'commit_count': commit_count,
+                        'phase': 'uploaded',
+                        'deduplicated': False,
+                    }
+                db.commit()
+                return {
+                    'artifact_id': existing['artifact_id'],
+                    'sha256': existing['sha256'],
+                    'size_bytes': existing['size_bytes'],
+                    'kind': existing['kind'],
+                    'commit_count': existing['commit_count'],
+                    'phase': existing['phase'],
+                    'deduplicated': True,
+                }
+            artifact_id = secrets.token_hex(16)
+            db.execute(
+                'INSERT INTO artifact_manifests(artifact_id, owner, kind, sha256, size_bytes, '
+                'commit_count, metadata, phase, created_at, claim) VALUES (?,?,?,?,?,?,?,?,?,NULL)',
+                (artifact_id, owner, kind, digest, size_bytes, commit_count, meta_encoded, 'uploaded', time.time()),
+            )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return {
+        'artifact_id': artifact_id,
+        'sha256': digest,
+        'size_bytes': size_bytes,
+        'kind': kind,
+        'commit_count': commit_count,
+        'phase': 'uploaded',
+        'deduplicated': stored['deduplicated'],
+    }
+
+
+def validate_v4_proposal(body):
+    required = {
+        'task', 'generation', 'claim', 'base', 'capability', 'request',
+        'kind', 'artifact_sha256', 'commit_count', 'head', 'files_count',
+    }
+    optional = {'metadata'}
+    if (not isinstance(body, dict) or not required <= set(body.keys())
+            or not set(body.keys()) <= (required | optional)):
+        raise Rejected('invalid_v4_publication', 400)
+    if (any(not isinstance(body[k], str) for k in ('task', 'claim', 'base', 'capability', 'request', 'kind', 'artifact_sha256', 'head'))
+            or type(body['generation']) is not int or body['generation'] <= 0
+            or not _CLAIM_RE.fullmatch(body['claim'])
+            or not _SHA1_RE.fullmatch(body['base'])
+            or not _SHA1_RE.fullmatch(body['head'])
+            or not _SHA256_RE.fullmatch(body['artifact_sha256'])
+            or body['kind'] not in ARTIFACT_KINDS
+            or type(body['commit_count']) is not int or not 1 <= body['commit_count'] <= 1024
+            or type(body['files_count']) is not int or not 1 <= body['files_count'] <= 4096
+            or not 0 < len(body['task']) <= 256
+            or not 0 < len(body['request']) <= 256):
+        raise Rejected('invalid_v4_publication', 400)
+    meta = body.get('metadata', {})
+    if not isinstance(meta, dict) or len(queue.encoded(meta)) > 4096:
+        raise Rejected('invalid_v4_publication', 400)
+    public = {k: v for k, v in body.items() if k != 'capability'} | {'api_version': 4}
+    return public, hashlib.sha256(queue.encoded(public).encode()).hexdigest()
+
+
+def submit_v4_proposal(server, principal, body):
+    """Admit a v4 proposal referencing a content-addressed artifact stored outside SQLite."""
+    if getattr(server, 'replica', None) is not None:
+        # Fail closed rather than accepting artifact references that the replica
+        # cannot recover on failover (replica replicates SQLite only today).
+        raise Rejected('artifact_replication_unsupported', 503, retryable=False)
+    if not callable(getattr(server, 'v4_publisher', None)):
+        # Never enqueue unexecutable v4 jobs that consume v3's shared admission budget.
+        raise Rejected('v4_publisher_unconfigured', 501, retryable=False)
+    payload, digest = validate_v4_proposal(body)
+    root = Path(server.config['state'])
+    max_bytes = int(server.config.get('max_artifact_bytes', MAX_ARTIFACT_BYTES))
+    with queue.database(root) as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            row = active(db, principal, body['claim'], body['capability'])
+            if any(row[k] != body[k] for k in ('task', 'generation', 'base')):
+                raise Rejected('assignment_mismatch')
+            # Handle idempotent replay of an already-admitted or completed job before checking manifest phase.
+            existing_job = db.execute('SELECT * FROM publication_jobs WHERE claim=?', (row['claim'],)).fetchone()
+            if existing_job:
+                if existing_job['digest'] != digest:
+                    raise Rejected('publication_request_conflict')
+                db.commit()
+                return status(db, principal, row['claim'])
+            manifest = db.execute(
+                'SELECT * FROM artifact_manifests WHERE owner=? AND sha256=?',
+                (principal['owner'], body['artifact_sha256']),
+            ).fetchone()
+            if not manifest:
+                raise Rejected('artifact_not_found', 404)
+            if manifest['kind'] != body['kind']:
+                raise Rejected('artifact_kind_conflict', 409)
+            if manifest['phase'] not in ('uploaded', 'bound'):
+                raise Rejected('artifact_unavailable', 409)
+            if manifest['commit_count'] != body['commit_count']:
+                raise Rejected('artifact_commit_count_mismatch', 400)
+            if manifest['claim'] is not None and manifest['claim'] != row['claim']:
+                raise Rejected('artifact_already_bound', 409)
+            # Confirm the immutable content-addressed object exists and matches SHA-256.
+            artifact_bytes = read_artifact(root, body['artifact_sha256'], max_bytes=max_bytes)
+            if len(artifact_bytes) != manifest['size_bytes']:
+                raise Rejected('artifact_corrupt', 500)
+            if body['kind'] == 'patchset':
+                computed_files = _validate_patchset_semantics(artifact_bytes, manifest['commit_count'])
+                if body['files_count'] != computed_files:
+                    raise Rejected('artifact_files_count_mismatch', 400)
+            if row['proposal'] is not None:
+                raise Rejected('attempt_already_bound')
+            total = db.execute("SELECT count(*) FROM publication_jobs WHERE phase IN ('queued','running')").fetchone()[0]
+            own = db.execute("SELECT count(*) FROM publication_jobs WHERE owner=? AND phase IN ('queued','running')",
+                             (principal['owner'],)).fetchone()[0]
+            if total >= server.config.get('admission_limit', 128) or own >= server.config.get('admission_per_owner', 4):
+                raise Rejected('admission_full', 429, True)
+            db.execute(
+                "UPDATE artifact_manifests SET phase='bound', claim=? WHERE artifact_id=?",
+                (row['claim'], manifest['artifact_id']),
+            )
+            db.execute(
+                'INSERT INTO publication_jobs(claim,owner,digest,payload,phase,error) VALUES (?,?,?,?,?,?)',
+                (row['claim'], row['owner'], digest, queue.encoded(payload), 'queued', None),
+            )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        return 202, {
+            'api_version': 4,
+            'operation': row['claim'],
+            'state': 'queued',
+            'artifact_id': manifest['artifact_id'],
+            'artifact_sha256': manifest['sha256'],
+            'size_bytes': manifest['size_bytes'],
+            'commit_count': body['commit_count'],
+            'files_count': body['files_count'],
+            'status_path': '/publication?claim=' + row['claim'],
+            'poll_after_seconds': poll_delay(db, publication=True),
+            'retryable': False,
+        }

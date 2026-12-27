@@ -99,6 +99,17 @@ class QuorumTests(unittest.TestCase):
     def github(self,token):
         outer=self
         class GitHub:
+            def api(self, path, payload=None, writer=False):
+                if path == 'graphql' and isinstance(payload, dict) and payload.get('operationName') == 'VerifyQueueTarget':
+                    return {'data': {'node': {
+                        'id': payload['variables']['id'], 'headRefOid': 'b'*40,
+                        'headRefName': 'agents/broker/attempt/' + '2'*32,
+                        'baseRefName': 'main',
+                        'repository': {'nameWithOwner': BINDING['repo']},
+                        'headRepository': {'nameWithOwner': BINDING['repo']},
+                    }}}
+                return {'ok': True}
+
             def mutate(self,kind,node,head):
                 if token in outer.revoked:
                     raise queue.ApiError(401)
@@ -315,6 +326,33 @@ class QuorumTests(unittest.TestCase):
         recipient.touch(mode=0o600)
         return {'manifest':BINDING,'vault':str(vault),'recipient':str(recipient),'openssl':'/fixture/openssl',
                 'cluster_id':self.store.cluster_id}
+
+    def test_quorum_checkpoint_rejects_missing_or_mismatched_previous_snapshot(self):
+        import zlib
+        original = self.checkpoint.read_bytes()
+        with closing(sqlite3.connect(self.checkpoint)) as db, db:
+            db.execute("INSERT INTO metadata VALUES ('quorum-next','1')")
+        newer = self.checkpoint.read_bytes()
+        # Missing previous snapshot must fail closed on both fresh updates and retries.
+        saved_snap = self.store.values.pop('snapshot')
+        with self.assertRaises(replica.Rejected):
+            self.old.request('primary', '/checkpoint', newer, 7, 4)
+        with self.assertRaises(replica.Rejected):
+            self.old.request('primary', '/checkpoint', original, 7, 3)
+        with self.assertRaises(replica.Rejected):
+            self.old.request('primary', '/checkpoint', original, 7, 4)
+        # Digest-mismatched previous snapshot must fail closed on both fresh updates and retries.
+        self.store.values['snapshot'] = Record(saved_snap.revision, zlib.compress(b'corrupted-not-sqlite', level=1))
+        with self.assertRaises(replica.Rejected):
+            self.old.request('primary', '/checkpoint', newer, 7, 4)
+        with self.assertRaises(replica.Rejected):
+            self.old.request('primary', '/checkpoint', original, 7, 3)
+        with self.assertRaises(replica.Rejected):
+            self.old.request('primary', '/checkpoint', original, 7, 4)
+        # Restore valid snapshot and verify legitimate forward checkpoint succeeds.
+        self.store.values['snapshot'] = saved_snap
+        head = self.old.request('primary', '/checkpoint', newer, 7, 4)
+        self.assertEqual(head['revision'], 5)
 
 
 class GatewayClientTests(unittest.TestCase):

@@ -444,3 +444,376 @@ fn test_network_validator_accepts_only_lit_protocol() {
     let result = validator.validate_url("lit://192.168.1.1/repo");
     assert!(result.is_ok(), "lit:// with private IP should be accepted");
 }
+
+#[test]
+fn test_network_validator_port_ipv6_and_loopback() {
+    let cfg = lit::network::NetworkConfig {
+        allowed_networks: vec!["192.168.0.0/16".to_string(), "fd00::/8".to_string()],
+        allowed_hosts: vec![],
+        allow_loopback: true,
+        audit_log: false,
+        audit_log_path: None,
+    };
+    let validator = lit::network::NetworkValidator::from_config(cfg);
+    assert!(validator
+        .validate_url("lit://192.168.1.10:9418/repo.lit")
+        .is_ok());
+    assert!(validator.validate_url("lit://[::1]:9418/repo.lit").is_ok());
+    assert!(validator
+        .validate_url("lit://[fd00::1234]:9418/repo.lit")
+        .is_ok());
+    assert!(validator
+        .validate_url("lit://[::ffff:8.8.8.8]/repo.lit")
+        .is_err());
+
+    let no_loopback = lit::network::NetworkValidator::from_config(lit::network::NetworkConfig {
+        allowed_networks: vec!["192.168.0.0/16".to_string()],
+        allowed_hosts: vec![],
+        allow_loopback: false,
+        audit_log: false,
+        audit_log_path: None,
+    });
+    assert!(no_loopback
+        .validate_url("lit://127.0.0.1:9418/repo.lit")
+        .is_err());
+    assert!(no_loopback
+        .validate_url("lit://[::1]:9418/repo.lit")
+        .is_err());
+}
+
+#[test]
+fn test_scp_and_persisted_airgap_blocked_with_zero_network_or_subprocess() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Spin up a local listener to prove zero TCP connections happen when blocked.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok(_) => {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+    });
+
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let home = TempDir::new().unwrap();
+    fs::create_dir_all(home.path().join(".lit")).unwrap();
+    // Persist airgap.enabled = true in ~/.lit/airgap.toml (NO --airgapped CLI flag).
+    fs::write(
+        home.path().join(".lit/airgap.toml"),
+        "enabled = true\naudit_log = false\n",
+    )
+    .unwrap();
+
+    // Also install trap binaries for `ssh` and `git` that record any invocation.
+    let trap_dir = TempDir::new().unwrap();
+    let trap_log = trap_dir.path().join("invoked.log");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for bin in ["ssh", "git"] {
+            let script = trap_dir.path().join(bin);
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho {bin} >> '{}'\nexit 99\n",
+                    trap_log.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }
+    }
+
+    let http_url = format!("http://127.0.0.1:{port}/repo.lit");
+    let scp_url = "git@github.com:org/repo.git".to_string();
+    let scp_at_url = "user@host:a@b/repo.git".to_string();
+
+    // Pre-populate remotes for fetch/pull/push checks.
+    let remotes_json = format!(
+        r#"{{"remotes":{{"http":{{"url":"{http_url}"}},"scp":{{"url":"{scp_url}"}},"scp_at":{{"url":"{scp_at_url}"}}}}}}"#
+    );
+    fs::write(repo.path().join(".lit/remotes"), remotes_json).unwrap();
+
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_lit"))
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("PATH", trap_dir.path())
+            .env("LIT_OUTPUT", "json")
+            .output()
+            .unwrap()
+    };
+
+    let clone_dir = TempDir::new().unwrap();
+    for (cwd, args) in [
+        (
+            repo.path(),
+            vec!["remote", "add", "blocked-http", &http_url],
+        ),
+        (repo.path(), vec!["remote", "add", "blocked-scp", &scp_url]),
+        (
+            repo.path(),
+            vec!["remote", "add", "blocked-scp-at", &scp_at_url],
+        ),
+        (clone_dir.path(), vec!["clone", &http_url, "c1"]),
+        (clone_dir.path(), vec!["clone", &scp_url, "c2"]),
+        (clone_dir.path(), vec!["clone", &scp_at_url, "c3"]),
+        (repo.path(), vec!["fetch", "http"]),
+        (repo.path(), vec!["fetch", "scp"]),
+        (repo.path(), vec!["fetch", "scp_at"]),
+        (repo.path(), vec!["push", "http", "main"]),
+        (repo.path(), vec!["push", "scp", "main"]),
+        (repo.path(), vec!["push", "scp_at", "main"]),
+    ] {
+        let out = run(cwd, &args);
+        assert!(
+            !out.status.success(),
+            "Expected failure for {:?}, stdout={}, stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("AIRGAP"),
+            "Expected AIRGAP denial for {:?}, got: {}",
+            args,
+            stderr
+        );
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "Zero TCP hits expected");
+    assert!(!trap_log.exists(), "Zero ssh/git subprocesses expected");
+}
+
+#[test]
+fn test_cli_audit_verify_detects_tamper_delete_reorder_and_legacy() {
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    fs::create_dir_all(home.path().join(".lit")).unwrap();
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_lit"))
+            .args(args)
+            .current_dir(repo.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("LIT_OUTPUT", "json")
+            .output()
+            .unwrap()
+    };
+
+    // 1. Missing log is distinctly reported and valid.
+    let missing = run(&["audit", "verify"]);
+    assert!(missing.status.success(), "{:?}", missing.stderr);
+    let missing_json: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(missing_json["log_state"], "missing");
+    assert_eq!(missing_json["valid"], true);
+
+    // 2. Write a legacy unsigned airgap_audit.log and confirm boundary reporting.
+    fs::write(
+        home.path().join(".lit/airgap_audit.log"),
+        "2026-01-01T00:00:00Z | AIRGAP TRANSPORT | FileProtocol | /tmp/old\n",
+    )
+    .unwrap();
+    let with_legacy = run(&["audit", "verify"]);
+    assert!(with_legacy.status.success());
+    let legacy_json: serde_json::Value = serde_json::from_slice(&with_legacy.stdout).unwrap();
+    assert_eq!(legacy_json["legacy_unsigned"]["entries"], 1);
+
+    // 3. Empty log is distinctly reported.
+    let log_path = home.path().join(".lit/audit.log");
+    let key_path = home.path().join(".lit/audit.key");
+    fs::write(&log_path, "").unwrap();
+    let empty = run(&["audit", "verify"]);
+    assert!(empty.status.success());
+    let empty_json: serde_json::Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert_eq!(empty_json["log_state"], "empty");
+
+    // 4. Populate 3 chained entries and verify.
+    let audit = lit::network::audit::AuditLog::with_key_path(&log_path, &key_path).unwrap();
+    audit
+        .log_structured("TEST", "first", Some("lit://192.168.1.1/a"))
+        .unwrap();
+    audit
+        .log_structured("TEST", "second", Some("lit://192.168.1.1/b"))
+        .unwrap();
+    audit
+        .log_structured("TEST", "third", Some("lit://192.168.1.1/c"))
+        .unwrap();
+
+    let ok = run(&["audit", "verify"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(ok_json["log_state"], "present");
+    assert_eq!(ok_json["valid"], true);
+    assert_eq!(ok_json["valid_entries"], 3);
+
+    // `lit verify --audit` succeeds and includes the audit_log check.
+    let verify_ok = run(&["verify", "--audit"]);
+    assert!(verify_ok.status.success());
+    let verify_json: serde_json::Value = serde_json::from_slice(&verify_ok.stdout).unwrap();
+    assert!(verify_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["check"] == "audit_log" && c["status"] == "ok"));
+
+    let orig = fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = orig.lines().collect();
+
+    // 5. Tamper.
+    fs::write(&log_path, orig.replace("second", "tampered")).unwrap();
+    let tamper = run(&["audit", "verify"]);
+    assert!(!tamper.status.success());
+    let tamper_json: serde_json::Value = serde_json::from_slice(&tamper.stdout).unwrap();
+    assert_eq!(tamper_json["valid"], false);
+
+    // 6. Deletion (middle line).
+    fs::write(&log_path, format!("{}\n{}\n", lines[0], lines[2])).unwrap();
+    let del = run(&["audit", "verify"]);
+    assert!(!del.status.success());
+    let del_json: serde_json::Value = serde_json::from_slice(&del.stdout).unwrap();
+    assert_eq!(del_json["valid"], false);
+
+    // 7. Reordering.
+    fs::write(
+        &log_path,
+        format!("{}\n{}\n{}\n", lines[0], lines[2], lines[1]),
+    )
+    .unwrap();
+    let reorder = run(&["audit", "verify"]);
+    assert!(!reorder.status.success());
+    let reorder_json: serde_json::Value = serde_json::from_slice(&reorder.stdout).unwrap();
+    assert_eq!(reorder_json["valid"], false);
+
+    // `lit verify --audit` reports audit failure.
+    let verify_bad = run(&["verify", "--audit"]);
+    let verify_bad_json: serde_json::Value = serde_json::from_slice(&verify_bad.stdout).unwrap();
+    assert_eq!(verify_bad_json["valid"], false);
+    assert!(verify_bad_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["check"] == "audit_log" && c["status"] == "error"));
+
+    // 8. Inaccessible path must fail (never report missing/valid).
+    let file_blocker = home.path().join("blocker_file");
+    fs::write(&file_blocker, "x").unwrap();
+    let impossible_log = file_blocker.join("audit.log");
+    let inaccessible = run(&["audit", "verify", "--log", impossible_log.to_str().unwrap()]);
+    assert!(
+        !inaccessible.status.success(),
+        "Inaccessible audit path must fail"
+    );
+
+    // 9. Custom airgap audit_log_path must be verified by default `lit audit verify`.
+    let custom_home = TempDir::new().unwrap();
+    fs::create_dir_all(custom_home.path().join(".lit")).unwrap();
+    let custom_log = custom_home.path().join("custom-airgap.log");
+    let custom_key = custom_home.path().join(".lit/audit.key");
+    let custom_audit =
+        lit::network::audit::AuditLog::with_key_path(&custom_log, &custom_key).unwrap();
+    custom_audit.log("TEST", "custom ok").unwrap();
+    let escaped_path = toml::Value::String(custom_log.display().to_string()).to_string();
+    fs::write(
+        custom_home.path().join(".lit/airgap.toml"),
+        format!("enabled = false\naudit_log = true\naudit_log_path = {escaped_path}\n"),
+    )
+    .unwrap();
+    // Confirm valid verification points at the custom log BEFORE tampering.
+    let custom_ok = std::process::Command::new(env!("CARGO_BIN_EXE_lit"))
+        .args(["audit", "verify"])
+        .current_dir(repo.path())
+        .env("HOME", custom_home.path())
+        .env("USERPROFILE", custom_home.path())
+        .env("LIT_OUTPUT", "json")
+        .output()
+        .unwrap();
+    assert!(
+        custom_ok.status.success(),
+        "Expected valid custom audit verify: {}",
+        String::from_utf8_lossy(&custom_ok.stderr)
+    );
+    let custom_ok_json: serde_json::Value = serde_json::from_slice(&custom_ok.stdout).unwrap();
+    assert_eq!(custom_ok_json["valid"], true);
+    assert_eq!(
+        custom_ok_json["log_path"].as_str().unwrap(),
+        custom_log.display().to_string()
+    );
+    // Tamper with custom log; default `lit audit verify` must inspect it and fail.
+    fs::write(
+        &custom_log,
+        fs::read_to_string(&custom_log)
+            .unwrap()
+            .replace("custom ok", "custom tampered"),
+    )
+    .unwrap();
+    let custom_verify = std::process::Command::new(env!("CARGO_BIN_EXE_lit"))
+        .args(["audit", "verify"])
+        .current_dir(repo.path())
+        .env("HOME", custom_home.path())
+        .env("USERPROFILE", custom_home.path())
+        .env("LIT_OUTPUT", "json")
+        .output()
+        .unwrap();
+    assert!(
+        !custom_verify.status.success(),
+        "Default audit verify must catch tampering in custom configured airgap audit_log_path"
+    );
+    let custom_bad_json: serde_json::Value = serde_json::from_slice(&custom_verify.stdout).unwrap();
+    assert_eq!(custom_bad_json["valid"], false);
+    assert_eq!(
+        custom_bad_json["log_path"].as_str().unwrap(),
+        custom_log.display().to_string()
+    );
+
+    // 10. Existing default history alongside a custom airgap path must fail closed (H-B).
+    let default_log_in_custom_home = custom_home.path().join(".lit/audit.log");
+    let def_audit =
+        lit::network::audit::AuditLog::with_key_path(&default_log_in_custom_home, &custom_key)
+            .unwrap();
+    def_audit.log("TEST", "pre-fix history").unwrap();
+    let ambiguous = std::process::Command::new(env!("CARGO_BIN_EXE_lit"))
+        .args(["audit", "verify"])
+        .current_dir(repo.path())
+        .env("HOME", custom_home.path())
+        .env("USERPROFILE", custom_home.path())
+        .env("LIT_OUTPUT", "json")
+        .output()
+        .unwrap();
+    assert!(
+        !ambiguous.status.success(),
+        "Ambiguous default + custom audit history must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr).contains("Ambiguous audit history"),
+        "Expected ambiguous history error, got: {}",
+        String::from_utf8_lossy(&ambiguous.stderr)
+    );
+}

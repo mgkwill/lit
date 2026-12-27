@@ -1,8 +1,10 @@
 pub mod add;
+pub mod audit;
 pub mod batch;
 pub mod bisect;
 pub mod blame;
 pub mod branch;
+pub mod bundle;
 pub mod checkout;
 pub mod cherry_pick;
 pub mod clone;
@@ -16,6 +18,7 @@ mod git_interop;
 mod git_remote;
 pub mod import_git;
 pub mod init;
+pub mod key;
 pub mod lfs;
 pub mod log;
 pub mod mcp_serve;
@@ -42,6 +45,7 @@ pub mod status;
 pub mod swarm;
 pub mod tag;
 pub mod transaction;
+pub mod transport_server;
 pub mod verify;
 pub mod watch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

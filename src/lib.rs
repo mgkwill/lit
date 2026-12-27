@@ -25,6 +25,8 @@
 pub mod commands;
 /// Hierarchical configuration (repo-local → user global → env vars)
 pub mod config;
+/// Explicit CWD-free repository execution context
+pub mod context;
 /// Core VCS primitives: objects (blob, tree, commit, tag), refs, and repo discovery
 pub mod core;
 /// Post-quantum cryptographic operations: hashing, signing, encryption, key management

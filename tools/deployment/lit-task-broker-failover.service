@@ -1,0 +1,34 @@
+[Unit]
+Description=Lit broker failover watcher
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=lit-task-broker-failover
+Group=lit-task-broker-failover
+WorkingDirectory=/var/lib/lit-task-broker-failover
+ExecStart=/usr/bin/python3 -B /opt/lit-task-broker/task_broker_failover.py watch --config /etc/lit-task-broker-failover/config.json
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/lit-task-broker-failover
+LimitNOFILE=128
+MemoryMax=512M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

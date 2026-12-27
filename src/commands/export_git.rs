@@ -42,7 +42,8 @@ pub fn execute(destination: String) -> Result<ExportGitResponse, LitError> {
             refs.insert(name, reference.hash);
         }
     }
-    let head_file = match fs::read_to_string(repo_root.join(".lit/HEAD")) {
+    let head_file = match crate::core::refs::read_ref_file(&repo_root, &repo_root.join(".lit/HEAD"))
+    {
         Ok(value) => value,
         Err(e) if e.kind() == ErrorKind::NotFound => "ref: refs/heads/main".to_owned(),
         Err(e) => return Err(format!("Read Lit HEAD: {e}").into()),
@@ -106,7 +107,7 @@ pub(super) fn write_objects(
     let map = translate(
         roots,
         |id| {
-            let object = store.read(&ObjectHash::from_hex(id.to_owned()))?;
+            let object = store.read_verified(&ObjectHash::from_hex(id.to_owned()))?;
             let dependencies = dependencies(&object)
                 .into_iter()
                 .map(ToString::to_string)
@@ -114,6 +115,41 @@ pub(super) fn write_objects(
             Ok((object, dependencies))
         },
         |object, map| writer.convert(&object, map),
+    )?;
+    Ok((map, writer.written.len()))
+}
+
+/// Incremental object export into a persistent bare Git mirror cache.
+/// Reuses Git objects already verified to exist in `output` via `.lit/git-export-map`
+/// without rewriting unchanged history.
+pub(super) fn write_objects_incremental(
+    root: &Path,
+    output: &Path,
+    roots: Vec<String>,
+    known_lit_to_git: &HashMap<String, String>,
+) -> Result<(HashMap<String, String>, usize), LitError> {
+    let store = ObjectStore::new(root);
+    let mut writer = ObjectWriter {
+        destination: output,
+        written: HashSet::new(),
+    };
+    let map = translate(
+        roots,
+        |id| {
+            if let Some(oid) = known_lit_to_git.get(id) {
+                return Ok((Err(oid.clone()), Vec::new()));
+            }
+            let object = store.read_verified(&ObjectHash::from_hex(id.to_owned()))?;
+            let dependencies = dependencies(&object)
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+            Ok((Ok(object), dependencies))
+        },
+        |entry, map| match entry {
+            Err(existing_oid) => Ok(existing_oid),
+            Ok(object) => writer.convert(&object, map),
+        },
     )?;
     Ok((map, writer.written.len()))
 }
@@ -168,8 +204,6 @@ impl ObjectWriter<'_> {
                     dependency.clone(),
                 );
             }
-            // Only reuse the bytes if they describe this exact Lit object and
-            // the exported dependencies still have their original identities.
             if git_object
                 .to_lit(&reverse)
                 .is_ok_and(|imported| imported.hash() == object.hash())
@@ -244,14 +278,29 @@ impl ObjectWriter<'_> {
         let oid = git_oid(kind, content);
         if self.written.insert(oid.clone()) {
             let dir = self.destination.join("objects").join(&oid[..2]);
-            fs::create_dir_all(&dir).map_err(|e| format!("Create Git object directory: {e}"))?;
-            let file = fs::File::create(dir.join(&oid[2..]))
-                .map_err(|e| format!("Create Git object {oid}: {e}"))?;
-            let mut encoder = flate2::write::ZlibEncoder::new(file, flate2::Compression::default());
-            write!(encoder, "{kind} {}\0", content.len())
-                .and_then(|_| encoder.write_all(content))
-                .and_then(|_| encoder.finish())
-                .map_err(|e| format!("Write Git object {oid}: {e}"))?;
+            let object_path = dir.join(&oid[2..]);
+            if !object_path.exists() {
+                fs::create_dir_all(&dir)
+                    .map_err(|e| format!("Create Git object directory: {e}"))?;
+                let mut tmp = tempfile::NamedTempFile::new_in(&dir)
+                    .map_err(|e| format!("Stage Git object {oid}: {e}"))?;
+                {
+                    let mut encoder =
+                        flate2::write::ZlibEncoder::new(&mut tmp, flate2::Compression::default());
+                    write!(encoder, "{kind} {}\0", content.len())
+                        .and_then(|_| encoder.write_all(content))
+                        .and_then(|_| encoder.finish())
+                        .map_err(|e| format!("Write Git object {oid}: {e}"))?;
+                }
+                tmp.as_file()
+                    .sync_all()
+                    .map_err(|e| format!("Sync Git object {oid}: {e}"))?;
+                if let Err(err) = tmp.persist_noclobber(&object_path) {
+                    if err.error.kind() != ErrorKind::AlreadyExists {
+                        return Err(format!("Persist Git object {oid}: {}", err.error).into());
+                    }
+                }
+            }
         }
         Ok(oid)
     }

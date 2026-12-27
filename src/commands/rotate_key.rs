@@ -1,8 +1,8 @@
 //! Re-encrypt repository data under a new, repository-local key.
 use crate::core::refs;
 use crate::crypto::encryption::{
-    clear_passphrase_cache, lock_key_writes, prompt_for_new_passphrase, prompt_for_passphrase,
-    EncryptionConfig, EncryptionKey, EncryptionManager, ROTATION_DIR,
+    clear_dek_cache, clear_passphrase_cache, lock_key_writes, prompt_for_new_passphrase,
+    prompt_for_passphrase, EncryptionConfig, EncryptionKey, EncryptionManager, ROTATION_DIR,
 };
 use crate::errors::LitError;
 use crate::response::RotateKeyResponse;
@@ -19,6 +19,8 @@ struct Rotation {
     files: Vec<Replacement>,
     objects_rotated: usize,
     refs_rotated: usize,
+    #[serde(default)]
+    lfs_objects_rotated: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,6 +52,8 @@ pub(super) fn at(
         Err(error) => return Err(error.into()),
     }
     super::merge::require_inactive(repo)?;
+    super::rebase::require_inactive(repo)?;
+    require_bisect_inactive(repo)?;
     if repo.join(".lit/transaction.json").try_exists()? {
         return Err("Finish the active transaction before rotating the key.".into());
     }
@@ -75,6 +79,116 @@ pub(super) fn at(
     finish(repo, &journal, &new_passphrase, |_| Ok(()))
 }
 
+/// Enable encryption on an existing plaintext repository using the same
+/// two-phase crash-safe staging and installation pipeline as `rotate-key`.
+pub(super) fn enable_encryption_at(
+    repo: &Path,
+    passphrase: &str,
+) -> Result<RotateKeyResponse, LitError> {
+    let _guard = super::transaction::lock_repository(repo)?;
+    let journal = repo.join(ROTATION_DIR);
+    if journal.symlink_metadata().is_ok() {
+        return Err(
+            "Key rotation is already in progress. Run 'lit rotate-key' to finish it.".into(),
+        );
+    }
+    super::merge::require_inactive(repo)?;
+    super::rebase::require_inactive(repo)?;
+    require_bisect_inactive(repo)?;
+    if repo.join(".lit/transaction.json").try_exists()? {
+        return Err("Finish the active transaction before enabling encryption.".into());
+    }
+
+    let current = EncryptionConfig::load(repo)?;
+    if current.enabled {
+        return Err("Encryption is already enabled for this repository".into());
+    }
+    let _key_guard = lock_key_writes(repo, true)?;
+    let old = EncryptionManager::new(current);
+    let new_config = EncryptionConfig {
+        enabled: true,
+        fips_mode: true,
+        ..EncryptionConfig::default()
+    };
+    let key = EncryptionKey::from_passphrase(passphrase, &EncryptionKey::generate_salt())?;
+    prepare(repo, new_config, &old, &key, passphrase, None)?;
+    finish(repo, &journal, passphrase, |_| Ok(()))
+}
+
+fn require_bisect_inactive(repo: &Path) -> Result<(), LitError> {
+    match repo.join(".lit/bisect.json").symlink_metadata() {
+        Ok(_) => Err(
+            "A bisect session is in progress. Run 'lit bisect reset' before rotating the key."
+                .into(),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn validate_packs_dir(metadata: &Path) -> Result<Vec<PathBuf>, LitError> {
+    let packs = metadata.join("packs");
+    let mut indexes = Vec::new();
+    match packs.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "Expected .lit/packs to be a real directory (found symlink or non-directory at {})",
+                packs.display()
+            )
+            .into());
+        }
+        Ok(_) => {
+            let mut pack_files = Vec::new();
+            for file in fs::read_dir(&packs)? {
+                let file = file?;
+                let path = file.path();
+                let ftype = file.file_type()?;
+                if ftype.is_symlink() {
+                    return Err(
+                        format!("Symlink obstructs key rotation at {}", path.display()).into(),
+                    );
+                }
+                if ftype.is_dir() {
+                    // Interrupted GC leaves staged `objects.pack` inside a temp subdir.
+                    return Err(format!(
+                        "Unresolved pack staging directory '{}' found in .lit/packs (possibly from interrupted GC); recover or remove before rotating/enabling encryption",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("staging")
+                    )
+                    .into());
+                }
+                match path.extension().and_then(|e| e.to_str()) {
+                    Some("idx") => {
+                        indexes.push(Path::new("packs").join(file.file_name()));
+                    }
+                    Some("pack") => {
+                        pack_files.push(path);
+                    }
+                    _ => {}
+                }
+            }
+            // Refuse unindexed pack files so no plaintext pack can silently escape encryption.
+            for pack_path in pack_files {
+                if !pack_path.with_extension("idx").is_file() {
+                    return Err(format!(
+                        "Unindexed pack file '{}' found (possibly from interrupted GC); recover or remove before rotating/enabling encryption",
+                        pack_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("pack")
+                    )
+                    .into());
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    indexes.sort();
+    Ok(indexes)
+}
+
 fn prepare(
     repo: &Path,
     mut config: EncryptionConfig,
@@ -86,13 +200,23 @@ fn prepare(
     let metadata = repo.join(".lit");
     let workspace = tempfile::tempdir_in(&metadata)?;
     let stage = workspace.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(stage, fs::Permissions::from_mode(0o700))?;
+    }
     let files = stage.join("files");
     fs::create_dir(&files)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&files, fs::Permissions::from_mode(0o700))?;
+    }
     config.key_file = format!(".lit/keys/{}.key", uuid::Uuid::new_v4());
     let key_relative = Path::new(&config.key_file)
         .strip_prefix(".lit")
         .map_err(|e| e.to_string())?;
-    let replacement_key = files.join(key_relative);
+    let replacement_key = refs::win_long_path(&files.join(key_relative));
     fs::create_dir_all(replacement_key.parent().ok_or("Missing key directory")?)?;
     key.save(
         replacement_key
@@ -112,23 +236,13 @@ fn prepare(
         }
         let path = Path::new("objects").join(&id[..4]).join(&id[4..]);
         let source = checked_path(&metadata, &path)?;
-        let bytes = old.decrypt(&fs::read(source)?)?;
+        let bytes = old.decrypt(&fs::read(refs::win_long_path(&source))?)?;
         ObjectStore::validate_compressed(&hash, &bytes)?;
         stage_bytes(&files.join(&path), &new.encrypt(&bytes)?)?;
         paths.push(path);
         objects_rotated += 1;
     }
-    let packs = metadata.join("packs");
-    let mut indexes = Vec::new();
-    if packs.try_exists()? {
-        for file in fs::read_dir(&packs)? {
-            let file = file?;
-            if file.path().extension().is_some_and(|value| value == "idx") {
-                indexes.push(Path::new("packs").join(file.file_name()));
-            }
-        }
-    }
-    indexes.sort();
+    let indexes = validate_packs_dir(&metadata)?;
     for index in indexes {
         let old_index = checked_path(&metadata, &index)?;
         let new_index = files.join(&index);
@@ -175,7 +289,7 @@ fn prepare(
     }
     for path in references {
         let source = checked_path(&metadata, &path)?;
-        let bytes = match fs::read(source) {
+        let bytes = match fs::read(refs::win_long_path(&source)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound && path == Path::new("HEAD") => {
                 continue
@@ -187,9 +301,12 @@ fn prepare(
             paths.push(path);
             refs_rotated += 1;
         } else {
-            // Native text refs retain their existing on-disk representation.
-            std::str::from_utf8(&bytes)
+            // Upgrade plaintext refs and HEAD to encrypted storage during rotation.
+            let text = std::str::from_utf8(&bytes)
                 .map_err(|e| format!("Invalid reference {}: {e}", path.display()))?;
+            stage_bytes(&files.join(&path), &new.encrypt(text.as_bytes())?)?;
+            paths.push(path);
+            refs_rotated += 1;
         }
     }
     if let Some(packed) = packed_refs {
@@ -203,6 +320,112 @@ fn prepare(
             stage_bytes(&staged, &new.encrypt(format!("{target}\n").as_bytes())?)?;
             paths.push(path);
             refs_rotated += 1;
+        }
+    }
+
+    // Rotate (or initially encrypt) all reflog files so history messages and OIDs
+    // never remain in plaintext inside an encrypted repository.
+    let reflog_root = metadata.join("reflog");
+    match reflog_root.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "Expected .lit/reflog to be a real directory at {}",
+                reflog_root.display()
+            )
+            .into());
+        }
+        Ok(_) => {
+            for entry in fs::read_dir(&reflog_root)? {
+                let entry = entry?;
+                let path = entry.path();
+                let ftype = entry.file_type()?;
+                if ftype.is_symlink() || !ftype.is_file() {
+                    return Err(format!(
+                        "Non-regular entry obstructs key rotation at {}",
+                        path.display()
+                    )
+                    .into());
+                }
+                let rel = Path::new("reflog").join(entry.file_name());
+                let source = checked_path(&metadata, &rel)?;
+                let raw = fs::read(source)?;
+                let plaintext = if refs::is_encrypted_ref(&raw) {
+                    old.decrypt(&raw)?
+                } else {
+                    let text = std::str::from_utf8(&raw)
+                        .map_err(|e| format!("Invalid reflog {}: {e}", rel.display()))?;
+                    text.as_bytes().to_vec()
+                };
+                stage_bytes(&files.join(&rel), &new.encrypt(&plaintext)?)?;
+                paths.push(rel);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // Rotate (or initially encrypt) all LFS object payloads with integrity checks.
+    let mut lfs_objects_rotated = 0;
+    let lfs_root = metadata.join("lfs").join("objects");
+    if lfs_root.try_exists()? {
+        for entry in walkdir::WalkDir::new(&lfs_root)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            if entry.file_type().is_symlink() {
+                return Err(format!(
+                    "Symlink obstructs key rotation at {}",
+                    entry.path().display()
+                )
+                .into());
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(&metadata)
+                .map_err(|e| e.to_string())?
+                .to_owned();
+            let shard = entry
+                .path()
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .ok_or("Invalid LFS shard directory during key rotation")?;
+            let rest = entry
+                .file_name()
+                .to_str()
+                .ok_or("Invalid LFS object name during key rotation")?;
+            let oid = format!("{shard}{rest}");
+            super::lfs::validate_lfs_oid(&oid)?;
+            let source = checked_path(&metadata, &rel)?;
+            let raw = fs::read(refs::win_long_path(&source))?;
+            let plaintext = match old.decrypt(&raw) {
+                Ok(bytes) => {
+                    if crate::core::ObjectHash::from_bytes(&bytes).as_str() != oid {
+                        return Err(format!(
+                            "LFS object integrity mismatch during rotation: {oid}"
+                        )
+                        .into());
+                    }
+                    bytes
+                }
+                Err(decrypt_err) => {
+                    // Baseline encrypted repositories stored LFS payloads in plaintext.
+                    // Allow migration if and only if the raw bytes match the content-addressed OID.
+                    if old.is_enabled() && crate::core::ObjectHash::from_bytes(&raw).as_str() == oid
+                    {
+                        raw
+                    } else {
+                        return Err(decrypt_err.into());
+                    }
+                }
+            };
+            stage_bytes(&files.join(&rel), &new.encrypt(&plaintext)?)?;
+            paths.push(rel);
+            lfs_objects_rotated += 1;
         }
     }
 
@@ -225,13 +448,21 @@ fn prepare(
         files,
         objects_rotated,
         refs_rotated,
+        lfs_objects_rotated,
     };
     let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
     stage_bytes(&stage.join("manifest"), &new.encrypt(&bytes)?)?;
     // The staged verifier allows authenticated recovery after the config changes.
-    fs::copy(&replacement_key, stage.join("replacement.key"))?;
+    let stage_verifier = refs::win_long_path(&stage.join("replacement.key"));
+    fs::copy(&replacement_key, &stage_verifier)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stage_verifier, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&replacement_key, fs::Permissions::from_mode(0o600))?;
+    }
     // Windows requires write access when flushing a file handle.
-    for path in [stage.join("replacement.key"), replacement_key] {
+    for path in [stage_verifier, replacement_key] {
         fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
     }
     for entry in walkdir::WalkDir::new(stage).contents_first(true) {
@@ -273,6 +504,7 @@ fn finish(
         return Err("Key rotation manifest must publish its config last".into());
     }
     let metadata = repo.join(".lit");
+    validate_packs_dir(&metadata)?;
     let files = journal.join("files");
     let mut replacements = Vec::new();
     for file in &manifest.files {
@@ -292,13 +524,41 @@ fn finish(
         after_replacement(&destination)?;
     }
 
+    // Retire disposable plaintext caches BEFORE retiring the recovery journal so
+    // any failure or unexpected file type fails closed with recovery still intact.
+    let index_cache = metadata.join("index.cache");
+    match index_cache.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_file() => {
+            fs::remove_file(&index_cache)?;
+        }
+        Ok(_) => {
+            return Err("Cannot retire .lit/index.cache: unexpected file type".into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let git_cache = metadata.join("git-cache");
+    match git_cache.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_dir() => {
+            fs::remove_dir_all(&git_cache)?;
+        }
+        Ok(_) => {
+            return Err("Cannot retire .lit/git-cache: unexpected file type".into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    super::gc::sync_directory(&metadata)?;
+
     let retired = tempfile::tempdir_in(&metadata)?;
     fs::rename(journal, retired.path().join("completed"))?;
     super::gc::sync_directory(&metadata)?;
     clear_passphrase_cache();
+    clear_dek_cache();
     Ok(RotateKeyResponse {
         objects_rotated: manifest.objects_rotated,
         refs_rotated: manifest.refs_rotated,
+        lfs_objects_rotated: manifest.lfs_objects_rotated,
     })
 }
 
@@ -325,32 +585,54 @@ fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf, LitError> {
 }
 
 fn file_digest(path: &Path) -> Result<String, LitError> {
-    let mut file = File::open(path)?;
+    let mut file = File::open(refs::win_long_path(path))?;
     let mut digest = Sha256::new();
     io::copy(&mut file, &mut digest)?;
     Ok(hex::encode(digest.finalize()))
 }
 
 fn stage_bytes(path: &Path, bytes: &[u8]) -> Result<(), LitError> {
+    let path = refs::win_long_path(path);
     let parent = path
         .parent()
         .ok_or("Missing key rotation staging directory")?;
     fs::create_dir_all(parent)?;
-    let mut file = File::create(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
 }
 
 fn install_file(source: &Path, destination: &Path) -> Result<(), LitError> {
+    let source = refs::win_long_path(source);
+    let destination = refs::win_long_path(destination);
     let parent = destination
         .parent()
         .ok_or("Missing key rotation destination")?;
     fs::create_dir_all(parent)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    io::copy(&mut File::open(source)?, &mut staged)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    io::copy(&mut File::open(&source)?, &mut staged)?;
     staged.as_file().sync_all()?;
-    staged.persist(destination).map_err(|e| e.error)?;
+    staged.persist(&destination).map_err(|e| e.error)?;
     super::gc::sync_directory(parent)?;
     Ok(())
 }
@@ -423,6 +705,35 @@ mod tests {
             .internal_message()
             .contains("checkpoint is damaged"));
         fs::write(index, valid).unwrap();
+        let gc_staging = repo.join(".lit/packs/.gc-staging");
+        fs::create_dir_all(&gc_staging).unwrap();
+        assert!(finish(repo, &journal, new_pass, |_| Ok(()))
+            .unwrap_err()
+            .internal_message()
+            .contains("staging directory"));
+        fs::remove_dir_all(&gc_staging).unwrap();
+        // H3: Symlinked .lit/index.cache must fail closed WITH recovery journal still intact.
+        #[cfg(unix)]
+        {
+            let target = root.path().join("outside-cache");
+            fs::write(&target, b"keep").unwrap();
+            let cache_link = repo.join(".lit/index.cache");
+            std::os::unix::fs::symlink(&target, &cache_link).unwrap();
+            let err = finish(repo, &journal, new_pass, |_| Ok(()))
+                .unwrap_err()
+                .internal_message()
+                .to_string();
+            assert!(
+                err.contains("index.cache"),
+                "expected index.cache failure, got: {err}"
+            );
+            assert!(
+                journal.exists(),
+                "H3: recovery journal must remain intact when cache retirement fails"
+            );
+            fs::remove_file(&cache_link).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+        }
         assert_eq!(
             finish(repo, &journal, new_pass, |_| Ok(()))
                 .unwrap()

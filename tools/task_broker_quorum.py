@@ -141,15 +141,17 @@ class EtcdStore:
         return self.transaction(compare,operations).get('succeeded') is True
 
 
-def revoke_installation_token(token):
-    """Fence a writer at GitHub, including one that can still reach GitHub."""
+def revoke_installation_token(token, api_base_url='https://api.github.com'):
+    """Fence a writer at the configured GitHub/GHES origin."""
+    import forge_adapter
+    forge_adapter.validate_github_api_url(api_base_url)
     opener = build_opener(queue.NoRedirect())
     headers = {'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json',
                'User-Agent':'lit-broker-quorum'}
 
     def status(path, method):
         try:
-            with opener.open(Request('https://api.github.com/'+path,headers=headers,method=method),
+            with opener.open(Request(forge_adapter.github_rest_url(api_base_url,path),headers=headers,method=method),
                              timeout=10) as response:
                 return response.status
         except HTTPError as error:
@@ -173,23 +175,31 @@ def snapshot_bytes(compressed):
 
 class QuorumAuthority(Authority):
     def __init__(self, root, manifest, store, new_writer, reader, broker_reader,
-                 github, revoke=revoke_installation_token, writer_timeout=75):
+                 github, revoke=None, writer_timeout=75, api_base_url='https://api.github.com'):
+        import forge_adapter
         self.root = root
         self.manifest = manifest
+        forge_adapter.validate_target_branch(manifest.get('target_branch', 'main'))
+        effective_api = manifest.get('api_base_url', api_base_url)
+        self.api_base_url = forge_adapter.validate_github_api_url(effective_api)
         self.store = store
         self.new_writer = new_writer
         self.reader = reader
         self.broker_reader = broker_reader
         self.github = github
-        self.revoke = revoke
+        self.revoke = revoke if revoke is not None else (
+            lambda token: revoke_installation_token(token, api_base_url=self.api_base_url)
+        )
         self.writer_timeout = writer_timeout
 
     def commit(self, compare, changes):
         if not self.store.change(compare,changes):
             raise ReplicaUnavailable('quorum state changed during the request')
 
-    def checkpoint(self, data):
-        self.validate(data)
+    def checkpoint(self, data, previous_data=None):
+        status = self.validate(data, previous_data=previous_data)
+        if status == 'identical':
+            return None
         result = zlib.compress(data,level=1)
         if len(result)>MAX_COMPRESSED:
             raise Rejected('checkpoint exceeds quorum storage limit')
@@ -248,13 +258,15 @@ class QuorumAuthority(Authority):
         self.commit(linear,{'writer':queue.encoded({'token':token,'started':time.time()}).encode()})
         # Read back the exact turn before sending. If that read is lost, the
         # durable reservation survives until fencing, and no write starts.
-        records = self.store.read('head','writer')
+        records = self.store.read('head','snapshot','writer')
         ticket = records.get('writer')
         if (records.get('head')!=linear['head'] or ticket is None
                 or json.loads(ticket.data)['token']!=token):
             raise ReplicaUnavailable('provider turn was fenced before submission')
+        snap = records.get('snapshot')
+        snap_raw = snapshot_bytes(snap.data) if snap is not None else b''
         try:
-            return self.provider(json.loads(data),github=self.github(token))
+            return self.provider(json.loads(data),github=self.github(token),snapshot_raw=snap_raw)
         finally:
             # This token is never reused for another provider turn. A lost
             # acknowledgement remains an unknown provider outcome to the broker.
@@ -271,7 +283,7 @@ class QuorumAuthority(Authority):
         if route=='/backup':
             raise Rejected('backup identity required')
         names = ['head'] if route=='/head' else ['head','writer']
-        if route in ('/bootstrap','/snapshot'):
+        if route in ('/bootstrap','/snapshot','/checkpoint'):
             names.append('snapshot')
         records = self.store.read(*names)
         if route=='/bootstrap':
@@ -290,6 +302,12 @@ class QuorumAuthority(Authority):
         if actor!=row['holder'] or epoch!=row['epoch']:
             raise Rejected('actor is fenced')
         if route=='/checkpoint':
+            prev_record = records.get('snapshot')
+            if prev_record is None:
+                raise Rejected('quorum previous snapshot is missing')
+            previous_data = snapshot_bytes(prev_record.data)
+            if digest(previous_data) != row['sha256']:
+                raise Rejected('quorum previous snapshot digest differs')
             checksum = digest(data)
             if revision==row['revision']-1 and checksum==row['sha256']:
                 return self.head(row)
@@ -297,8 +315,12 @@ class QuorumAuthority(Authority):
                 raise Rejected('checkpoint revision differs')
             if checksum!=row['sha256']:
                 self.require_free_writer(linear)
+                linear['snapshot'] = prev_record
+                compressed = self.checkpoint(data, previous_data=previous_data)
+                if compressed is None:
+                    return self.head(row) | {'unchanged': True}
                 row.update(revision=row['revision']+1,sha256=checksum)
-                self.commit(linear,{'head':queue.encoded(row).encode(),'snapshot':self.checkpoint(data)})
+                self.commit(linear,{'head':queue.encoded(row).encode(),'snapshot':compressed})
             return self.head(row)
         if revision!=row['revision']:
             raise Rejected('provider or snapshot revision differs')

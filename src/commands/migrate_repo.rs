@@ -110,7 +110,7 @@ fn migrate(source: &Path, destination: &Path) -> Result<Response, LitError> {
     let intent = serde_json::to_vec(&receipt).map_err(|error| LitError::io(error.to_string()))?;
     let stage = parent.join(format!(".lit-migration-{}", path_digest(&destination)));
     separate(&source, &stage)?;
-    prepare_stage(&stage, &intent)?;
+    prepare_stage(&source, &stage, &intent)?;
     let copy = stage.join("repository");
 
     // A previous process can leave a partial copy. Rebuild it from the pinned
@@ -165,7 +165,16 @@ fn rollback(original: &Path, migrated: &Path, archive: &Path) -> Result<Response
     }
     let receipt = repository_format::read(&migrated)?
         .ok_or_else(|| LitError::repository("Migrated repository has no migration receipt"))?;
-    if fingerprint(&original)? != receipt {
+    let current = fingerprint(&original)?;
+    // Preserve compatibility with pre-Wave-3B v1 receipts that hashed a
+    // pre-existing regular `.lit/index.cache` file.
+    let matches_legacy = current != receipt
+        && original
+            .join(".lit/index.cache")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        && fingerprint_with_cache(&original, true)? == receipt;
+    if current != receipt && !matches_legacy {
         return Err(LitError::repository(
             "Original repository differs from the migration snapshot",
         ));
@@ -255,14 +264,18 @@ fn path_digest(path: &Path) -> String {
 }
 
 fn fingerprint(source: &Path) -> Result<Receipt, LitError> {
+    fingerprint_with_cache(source, false)
+}
+
+fn fingerprint_with_cache(source: &Path, include_index_cache: bool) -> Result<Receipt, LitError> {
     Ok(Receipt {
         version: repository_format::VERSION,
         original_path_sha256: path_digest(source),
-        source_sha256: snapshot(source, None)?,
+        source_sha256: snapshot_inner(source, None, include_index_cache)?,
     })
 }
 
-fn prepare_stage(stage: &Path, intent: &[u8]) -> Result<(), LitError> {
+fn prepare_stage(source: &Path, stage: &Path, intent: &[u8]) -> Result<(), LitError> {
     let meta = match stage.symlink_metadata() {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -286,11 +299,26 @@ fn prepare_stage(stage: &Path, intent: &[u8]) -> Result<(), LitError> {
         ));
     }
 
+    // Read bounded intent file and only compute the legacy cache-inclusive
+    // fingerprint lazily when an existing stage disagrees with the new intent.
+    let max_len = intent.len().saturating_add(1024);
     let mut saved = Vec::new();
     open_regular(&stage.join("intent.json"))?
-        .take(intent.len() as u64 + 1)
+        .take(max_len as u64)
         .read_to_end(&mut saved)?;
-    if saved != intent {
+    let matches_legacy = if saved != intent
+        && source
+            .join(".lit/index.cache")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    {
+        serde_json::to_vec(&fingerprint_with_cache(source, true)?)
+            .map_err(|error| LitError::io(error.to_string()))?
+            == saved
+    } else {
+        false
+    };
+    if saved != intent && !matches_legacy {
         return Err(LitError::repository(format!(
             "Staged migration has a different source snapshot. Preserve the staged data at {}.",
             stage.display()
@@ -521,6 +549,14 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 fn snapshot(root: &Path, destination: Option<&Path>) -> Result<String, LitError> {
+    snapshot_inner(root, destination, false)
+}
+
+fn snapshot_inner(
+    root: &Path,
+    destination: Option<&Path>,
+    include_index_cache: bool,
+) -> Result<String, LitError> {
     let mut hasher = Sha256::new();
     hasher.update(b"lit-repository-snapshot-v1\0");
     let mut dirs = Vec::new();
@@ -531,11 +567,18 @@ fn snapshot(root: &Path, destination: Option<&Path>) -> Result<String, LitError>
         let entry = entry.map_err(|error| LitError::io(error.to_string()))?;
         let path = entry.path();
         let name = path.strip_prefix(root).expect("entry below snapshot root");
+        let kind = entry.file_type();
+        // Ignore the disposable stat cache ONLY when it is a regular file so
+        // read-only `status`/`diff` on the source repo does not invalidate the
+        // rollback receipt. Symlinks, directories, or special files at this
+        // path are still hashed/rejected.
+        if !include_index_cache && kind.is_file() && name == Path::new(".lit/index.cache") {
+            continue;
+        }
         let mode = path.symlink_metadata()?.permissions().mode() & 0o777;
         let output = destination.map(|directory| directory.join(name));
         field(&mut hasher, name.as_os_str().as_bytes());
         hasher.update(mode.to_be_bytes());
-        let kind = entry.file_type();
         if kind.is_dir() {
             hasher.update(b"d");
             if let Some(output) = output {
@@ -587,4 +630,43 @@ fn snapshot(root: &Path, destination: Option<&Path>) -> Result<String, LitError>
         directory.sync_all()?;
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_ignores_regular_index_cache_only() {
+        let root = tempfile::tempdir().unwrap();
+        let lit_dir = root.path().join(".lit");
+        fs::create_dir_all(&lit_dir).unwrap();
+        fs::write(root.path().join("hello.txt"), "hi").unwrap();
+
+        let base = snapshot(root.path(), None).unwrap();
+
+        // Regular disposable `.lit/index.cache` must not change snapshot hash.
+        fs::write(lit_dir.join("index.cache"), b"cache-v1").unwrap();
+        assert_eq!(snapshot(root.path(), None).unwrap(), base);
+        fs::write(lit_dir.join("index.cache"), b"cache-v2-modified").unwrap();
+        assert_eq!(snapshot(root.path(), None).unwrap(), base);
+
+        // Copying must also skip the disposable `.lit/index.cache`.
+        let copy = tempfile::tempdir().unwrap();
+        let dest = copy.path().join("dst");
+        snapshot(root.path(), Some(&dest)).unwrap();
+        assert!(!dest.join(".lit/index.cache").exists());
+
+        // Symlink at `.lit/index.cache` MUST be rejected rather than ignored.
+        fs::remove_file(lit_dir.join("index.cache")).unwrap();
+        symlink(root.path().join("hello.txt"), lit_dir.join("index.cache")).unwrap();
+        assert!(snapshot(root.path(), None).is_err());
+
+        // Legacy receipt compatibility: snapshot_inner(..., true) differs from base
+        // when a regular `.lit/index.cache` is present, allowing pre-Wave-3B receipts.
+        fs::remove_file(lit_dir.join("index.cache")).unwrap();
+        fs::write(lit_dir.join("index.cache"), b"legacy-cache").unwrap();
+        assert_ne!(snapshot_inner(root.path(), None, true).unwrap(), base);
+        assert_eq!(snapshot_inner(root.path(), None, false).unwrap(), base);
+    }
 }

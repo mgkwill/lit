@@ -775,6 +775,14 @@ pub enum TagResponse {
         valid: bool,
         algorithm: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature_status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheme: Option<String>,
     },
 }
 
@@ -797,10 +805,16 @@ impl CommandResponse for TagResponse {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RotateKeyResponse {
     pub objects_rotated: usize,
     pub refs_rotated: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub lfs_objects_rotated: usize,
 }
 
 impl CommandResponse for RotateKeyResponse {
@@ -808,10 +822,122 @@ impl CommandResponse for RotateKeyResponse {
         "rotate-key"
     }
     fn human_readable(&self) -> String {
-        format!(
-            "Passphrase rotation complete!\n  {} objects re-encrypted\n  {} refs re-encrypted\n  Old passphrase is no longer valid.\n",
-            self.objects_rotated, self.refs_rotated
-        )
+        if self.lfs_objects_rotated > 0 {
+            format!(
+                "Passphrase rotation complete!\n  {} objects re-encrypted\n  {} refs re-encrypted\n  {} LFS objects re-encrypted\n  Old passphrase is no longer valid.\n",
+                self.objects_rotated, self.refs_rotated, self.lfs_objects_rotated
+            )
+        } else {
+            format!(
+                "Passphrase rotation complete!\n  {} objects re-encrypted\n  {} refs re-encrypted\n  Old passphrase is no longer valid.\n",
+                self.objects_rotated, self.refs_rotated
+            )
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeyInfoEntry {
+    pub name: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub public_key_hex: String,
+    pub created_at: String,
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_status: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action")]
+pub enum KeyResponse {
+    #[serde(rename = "generate")]
+    Generate { key: KeyInfoEntry, message: String },
+    #[serde(rename = "list")]
+    List { keys: Vec<KeyInfoEntry> },
+    #[serde(rename = "export")]
+    Export { key: KeyInfoEntry },
+    #[serde(rename = "trust")]
+    Trust {
+        identity: String,
+        fingerprint: String,
+        algorithm: String,
+        allowed_signers: String,
+        message: String,
+    },
+    #[serde(rename = "revoke")]
+    Revoke {
+        fingerprint: String,
+        allowed_signers: String,
+        reason: Option<String>,
+        message: String,
+    },
+    #[serde(rename = "enable_encryption")]
+    EnableEncryption {
+        key_file: String,
+        objects_encrypted: usize,
+        refs_encrypted: usize,
+        lfs_objects_encrypted: usize,
+        message: String,
+    },
+    #[serde(rename = "add_recipient")]
+    AddRecipient {
+        recipient: String,
+        recipients: Vec<String>,
+        message: String,
+    },
+    #[serde(rename = "remove_recipient")]
+    RemoveRecipient {
+        recipient: String,
+        recipients: Vec<String>,
+        message: String,
+    },
+    #[serde(rename = "list_recipients")]
+    ListRecipients { recipients: Vec<String> },
+}
+
+impl CommandResponse for KeyResponse {
+    fn command_name(&self) -> &'static str {
+        "key"
+    }
+    fn human_readable(&self) -> String {
+        match self {
+            KeyResponse::Generate { message, .. }
+            | KeyResponse::Trust { message, .. }
+            | KeyResponse::Revoke { message, .. }
+            | KeyResponse::EnableEncryption { message, .. }
+            | KeyResponse::AddRecipient { message, .. }
+            | KeyResponse::RemoveRecipient { message, .. } => format!("{message}\n"),
+            KeyResponse::List { keys } => {
+                if keys.is_empty() {
+                    return "No signing keys configured\n".to_string();
+                }
+                let mut out = String::new();
+                for k in keys {
+                    let marker = if k.is_default { "* " } else { "  " };
+                    let trust = k.trust_status.as_deref().unwrap_or("unknown");
+                    out.push_str(&format!(
+                        "{}{} {} {} ({})\n",
+                        marker,
+                        k.name,
+                        k.algorithm,
+                        &k.fingerprint[..16.min(k.fingerprint.len())],
+                        trust
+                    ));
+                }
+                out
+            }
+            KeyResponse::Export { key } => {
+                serde_json::to_string_pretty(key).unwrap_or_default() + "\n"
+            }
+            KeyResponse::ListRecipients { recipients } => {
+                if recipients.is_empty() {
+                    "No recipients\n".to_string()
+                } else {
+                    recipients.iter().map(|r| format!("{r}\n")).collect()
+                }
+            }
+        }
     }
 }
 
@@ -1251,12 +1377,71 @@ pub struct VerifyResult {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct AuditInvalidEntry {
+    pub line: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LegacyAuditSummary {
+    pub path: String,
+    pub entries: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuditVerifyResponse {
+    pub valid: bool,
+    pub log_path: String,
+    pub log_state: String,
+    pub total_entries: usize,
+    pub valid_entries: usize,
+    pub invalid_entries: Vec<AuditInvalidEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_unsigned: Option<LegacyAuditSummary>,
+    pub message: String,
+}
+
+impl CommandResponse for AuditVerifyResponse {
+    fn command_name(&self) -> &'static str {
+        "audit"
+    }
+    fn human_readable(&self) -> String {
+        let mut out = format!("{}\n", self.message);
+        for item in &self.invalid_entries {
+            out.push_str(&format!("  [!] line {}: {}\n", item.line, item.reason));
+        }
+        if let Some(ref legacy) = self.legacy_unsigned {
+            out.push_str(&format!("  [legacy] {}: {}\n", legacy.path, legacy.message));
+        }
+        out.push_str(&format!(
+            "  state: {}, {}/{} entries valid ({})\n",
+            self.log_state, self.valid_entries, self.total_entries, self.log_path
+        ));
+        out
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct SignatureSummary {
+    pub valid_trusted: usize,
+    pub valid_untrusted: usize,
+    pub revoked: usize,
+    pub unsigned: usize,
+    pub invalid: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct VerifyResponse {
     pub valid: bool,
     pub checks: Vec<VerifyResult>,
     pub objects_checked: usize,
     pub refs_checked: usize,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditVerifyResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signatures: Option<SignatureSummary>,
 }
 
 impl CommandResponse for VerifyResponse {
@@ -1514,5 +1699,54 @@ impl CommandResponse for SandboxResponse {
             }
         }
         out
+    }
+}
+
+// ============================================================================
+// Bundle Response
+// ============================================================================
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action")]
+pub enum BundleResponse {
+    #[serde(rename = "create")]
+    Create {
+        path: String,
+        version: u32,
+        refs: Vec<String>,
+        prerequisites: Vec<String>,
+        object_count: usize,
+        message: String,
+    },
+    #[serde(rename = "verify")]
+    Verify {
+        path: String,
+        valid: bool,
+        version: u32,
+        refs: Vec<String>,
+        prerequisites: Vec<String>,
+        missing_prerequisites: Vec<String>,
+        object_count: usize,
+        message: String,
+    },
+    #[serde(rename = "unbundle")]
+    Unbundle {
+        path: String,
+        refs_updated: Vec<String>,
+        objects_imported: usize,
+        message: String,
+    },
+}
+
+impl CommandResponse for BundleResponse {
+    fn command_name(&self) -> &'static str {
+        "bundle"
+    }
+    fn human_readable(&self) -> String {
+        match self {
+            BundleResponse::Create { message, .. }
+            | BundleResponse::Verify { message, .. }
+            | BundleResponse::Unbundle { message, .. } => format!("{message}\n"),
+        }
     }
 }

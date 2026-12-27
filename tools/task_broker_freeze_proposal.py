@@ -32,15 +32,21 @@ def main():
         with opener.open(Request(args.url+'/status'),timeout=20) as response:status=json.load(response)
         if not any(p['phase']=='published' and p['receipt']==receipt for p in status['publications']):
             raise ValueError('receipt not proven by the authenticated broker')
+        api_url=config.get('api_base_url','https://api.github.com')
+        parsed_api=urlsplit(api_url)
+        if parsed_api.port not in (None, 443):
+            raise ValueError('--gh does not preserve non-default GHES ports')
+        gh_host='github.com' if parsed_api.hostname=='api.github.com' else parsed_api.hostname
         def gh(path,payload=None):
-            command=[args.gh,'api',path]
+            command=[args.gh,'api','--hostname',gh_host,path]
             if payload is not None:command+=['-X','PUT','--input','-']
             result=subprocess.run(command,input=None if payload is None else json.dumps(payload).encode(),capture_output=True,timeout=30)
             if result.returncode:raise RuntimeError('GitHub freeze policy request failed')
             return json.loads(result.stdout)
         repo=config['repo'];pr=gh(f"repos/{repo}/pulls/{receipt['number']}")
+        target_branch=config.get('target_branch','main')
         if (pr['head']['sha']!=receipt['head'] or pr['head']['ref']!=receipt['branch']
-                or pr['user']['login']!=config['broker_author'] or pr['base']['ref']!='main'
+                or pr['user']['login']!=config['broker_author'] or pr['base']['ref']!=target_branch
                 or pr['base']['repo']['full_name']!=repo or pr['state']!='open' or pr['merged']):
             raise ValueError('proposal identity differs')
         rule=gh(f"repos/{repo}/rulesets/{config['freeze_ruleset']}")

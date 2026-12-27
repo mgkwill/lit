@@ -1,147 +1,145 @@
-use crate::core::{
-    find_repo_root, get_current_branch, read_head, write_ref, Commit, Object, ObjectHash, Tree,
-};
+use super::merge::{entries as tree_entries, get_commit_tree, read_tree};
+use super::worktree::{transition_tree, RefPublication};
+use crate::core::merge::{merge_trees, FileMergeStatus, MergeStrategy};
+use crate::core::refs::HeadState;
+use crate::core::revparse::resolve_commit;
+use crate::core::{find_repo_root, read_head_state, Commit, Object, ObjectHash};
+use crate::errors::LitError;
 use crate::response::RevertResponse;
 use crate::storage::ObjectStore;
+use std::collections::BTreeSet;
 
-pub fn execute(target: String) -> Result<RevertResponse, crate::errors::LitError> {
+pub fn execute(target: String) -> Result<RevertResponse, LitError> {
     let repo_root = find_repo_root()?;
     let _guard = super::transaction::lock_writes(&repo_root)?;
     super::merge::require_inactive(&repo_root)?;
+    super::rebase::require_inactive(&repo_root)?;
     let store = ObjectStore::new(&repo_root);
 
-    // Resolve target to commit
-    let commit_hash = crate::commands::reset::execute_resolve(&repo_root, &target)?;
-    let hash_obj = ObjectHash::from_hex(commit_hash.clone());
-
-    let commit = match store.read(&hash_obj)? {
+    let commit_hash = resolve_commit(&repo_root, &target)?;
+    let commit = match store.read(&commit_hash)? {
         Object::Commit(c) => c,
         _ => return Err(format!("'{}' is not a commit", target).into()),
     };
 
-    // Get the parent of the commit to revert
     let parent_hash = commit
         .parents
         .first()
         .ok_or("Cannot revert a root commit")?;
+    let parent_tree = get_commit_tree(&store, parent_hash)?;
+    let commit_tree = read_tree(&store, &commit.tree)?;
 
-    let parent_commit = match store.read(parent_hash)? {
-        Object::Commit(c) => c,
-        _ => return Err("Parent is not a commit".into()),
+    let head_state = read_head_state(&repo_root)?;
+    let (active_branch, head_hash) = match &head_state {
+        HeadState::Attached { branch, target } => {
+            (Some(branch.as_str()), ObjectHash::from_hex(target.clone()))
+        }
+        HeadState::Detached { target } => {
+            super::transaction::require_inactive(&repo_root, "reverting on a detached HEAD")?;
+            (None, ObjectHash::from_hex(target.clone()))
+        }
+        HeadState::Unborn { branch } => {
+            return Err(format!("Branch '{branch}' does not have any commits yet").into());
+        }
     };
 
-    // Get current HEAD tree
-    let head_hash = read_head(&repo_root)?;
-    let head_obj = ObjectHash::from_hex(head_hash.clone());
-    let head_commit = match store.read(&head_obj)? {
+    super::reflog::validate_head_reflog(&repo_root, active_branch)?;
+
+    let head_commit = match store.read(&head_hash)? {
         Object::Commit(c) => c,
         _ => return Err("HEAD is not a commit".into()),
     };
+    let head_tree = read_tree(&store, &head_commit.tree)?;
 
-    // Build the inverse: for each file changed in commit, restore to parent state
-    let commit_tree = load_tree_files(&store, &commit.tree)?;
-    let parent_tree = load_tree_files(&store, &parent_commit.tree)?;
-    let head_tree = load_tree_files(&store, &head_commit.tree)?;
+    // Inverse 3-way merge: base = commit, ours = HEAD, theirs = commit's parent.
+    let merge_result = merge_trees(
+        &store,
+        Some(&commit_tree),
+        &head_tree,
+        &parent_tree,
+        MergeStrategy::Recursive,
+    )?;
 
-    let mut new_tree = Tree::new();
-    let mut reverted_files = Vec::new();
-
-    // Start with HEAD tree, apply inverse changes
-    for (path, (hash, mode)) in &head_tree {
-        let commit_version = commit_tree.get(path);
-        let parent_version = parent_tree.get(path);
-
-        match (commit_version, parent_version) {
-            // File was added in the commit â†’ remove it in revert
-            (Some(_), None) => {
-                reverted_files.push(path.clone());
-                continue; // Don't add to new tree
-            }
-            // File was modified in the commit â†’ restore parent version
-            (Some(cv), Some(pv)) if cv.0 != pv.0 => {
-                reverted_files.push(path.clone());
-                new_tree.add_entry(
-                    pv.1.clone(),
-                    path.clone(),
-                    ObjectHash::from_hex(pv.0.clone()),
-                    "blob".to_string(),
-                );
-            }
-            // File not changed by the commit â†’ keep current
-            _ => {
-                new_tree.add_entry(
-                    mode.clone(),
-                    path.clone(),
-                    ObjectHash::from_hex(hash.clone()),
-                    "blob".to_string(),
-                );
-            }
-        }
+    if merge_result.has_conflicts {
+        let conflicts: Vec<String> = merge_result
+            .file_results
+            .iter()
+            .filter(|r| r.status == FileMergeStatus::Conflict)
+            .map(|r| r.path.clone())
+            .collect();
+        return Err(format!(
+            "Revert of {} conflicted in: {}",
+            commit_hash.short(),
+            conflicts.join(", ")
+        )
+        .into());
     }
 
-    // Files deleted in the commit â†’ restore them
-    for (path, (hash, mode)) in &parent_tree {
-        if !commit_tree.contains_key(path) && !head_tree.contains_key(path) {
-            reverted_files.push(path.clone());
-            new_tree.add_entry(
-                mode.clone(),
-                path.clone(),
-                ObjectHash::from_hex(hash.clone()),
-                "blob".to_string(),
-            );
-        }
-    }
+    let new_tree_hash = merge_result
+        .tree
+        .ok_or("Revert merge failed to produce a tree")?;
 
-    let tree_hash = store.write(&Object::Tree(new_tree))?;
+    let old_entries = tree_entries(&store, &head_tree)?;
+    let new_entries = tree_entries(&store, &read_tree(&store, &new_tree_hash)?)?;
+    let all: BTreeSet<&String> = old_entries.keys().chain(new_entries.keys()).collect();
+    let changed_files = all
+        .into_iter()
+        .filter(
+            |path| match (old_entries.get(*path), new_entries.get(*path)) {
+                (Some(a), Some(b)) => a.hash != b.hash || a.mode != b.mode,
+                (None, None) => false,
+                _ => true,
+            },
+        )
+        .count();
 
     let author = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "Unknown".to_string());
+    let message = format!("Revert \"{}\"", commit.message);
 
     let revert_commit = Commit::new(
-        tree_hash,
-        vec![ObjectHash::from_hex(head_hash)],
+        new_tree_hash.clone(),
+        vec![head_hash.clone()],
         author,
-        format!("Revert \"{}\"", commit.message),
+        message.clone(),
     );
-
     let revert_hash = store.write(&Object::Commit(revert_commit))?;
 
-    // Update branch ref
-    let branch = get_current_branch(&repo_root).unwrap_or_else(|_| "main".to_string());
-    write_ref(
+    let publication = match active_branch {
+        Some(branch) => RefPublication::Branch {
+            name: branch,
+            hash: revert_hash.as_str(),
+        },
+        None => RefPublication::Detached {
+            hash: revert_hash.as_str(),
+        },
+    };
+    transition_tree(
         &repo_root,
-        &format!("heads/{}", branch),
+        &store,
+        &head_commit.tree,
+        &new_tree_hash,
+        publication,
+    )?;
+
+    super::reflog::record_head_move(
+        &repo_root,
+        active_branch,
+        head_hash.as_str(),
         revert_hash.as_str(),
+        "revert",
+        &message,
     )?;
 
     Ok(RevertResponse {
-        reverted_commit: commit_hash[..16.min(commit_hash.len())].to_string(),
+        reverted_commit: commit_hash.short(),
         new_commit: revert_hash.short(),
-        files_changed: reverted_files.len(),
+        files_changed: changed_files,
         message: format!(
             "Reverted commit {} in {}",
-            &commit_hash[..16.min(commit_hash.len())],
+            commit_hash.short(),
             revert_hash.short()
         ),
     })
-}
-
-fn load_tree_files(
-    store: &ObjectStore,
-    tree_hash: &ObjectHash,
-) -> Result<std::collections::HashMap<String, (String, String)>, String> {
-    let tree = match store.read(tree_hash)? {
-        Object::Tree(t) => t,
-        _ => return Err("Not a tree".into()),
-    };
-
-    let mut files = std::collections::HashMap::new();
-    for entry in &tree.entries {
-        files.insert(
-            entry.name.clone(),
-            (entry.hash.to_string(), entry.mode.clone()),
-        );
-    }
-    Ok(files)
 }

@@ -1,0 +1,37 @@
+# Winget singleton manifest template for OpenLit.
+# Populate placeholders only after verifying the archive's Minisign signature
+# against keys/openlit.pub and confirming SHA256SUMS matches.
+PackageIdentifier: OpenLit.Lit
+PackageVersion: "{{VERSION}}"
+PackageLocale: en-US
+Publisher: OpenLit Contributors
+PublisherUrl: https://github.com/mgkwill/Lit
+PublisherSupportUrl: https://github.com/mgkwill/Lit/issues
+PackageName: OpenLit
+PackageUrl: https://github.com/mgkwill/Lit
+License: MIT
+LicenseUrl: https://github.com/mgkwill/Lit/blob/main/LICENSE
+ShortDescription: Version control for people and coding agents, with JSON output and Git interoperability.
+Description: |-
+  OpenLit is an MIT-licensed version control CLI (executable: lit.exe) built for
+  both human developers and coding agents, with structured JSON output and Git
+  interoperability. Preserve LICENSE, NOTICE.md, and THIRD_PARTY_NOTICES.txt
+  alongside the installed binary. Verify the release archive with Minisign
+  against keys/openlit.pub before distribution.
+Tags:
+  - vcs
+  - version-control
+  - git
+  - cli
+  - agents
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: lit.exe
+        PortableCommandAlias: lit
+    InstallerUrl: "{{RELEASE_BASE_URL}}/openlit-{{VERSION}}-x86_64-pc-windows-msvc.zip"
+    InstallerSha256: "{{SHA256_WINDOWS_X86_64}}"
+ManifestType: singleton
+ManifestVersion: 1.6.0

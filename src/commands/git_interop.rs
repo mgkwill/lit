@@ -23,27 +23,47 @@ pub(super) fn git(directory: &Path) -> Command {
     ] {
         command.env_remove(variable);
     }
+    crate::config::scrub_secret_env(&mut command);
     command
 }
 
 pub(super) fn checked_output(command: &mut Command) -> Result<Output, LitError> {
     let output = command.stdin(Stdio::null()).output().map_err(|error| {
-        format!("Could not run Git. Install git and make it available on PATH: {error}")
+        LitError::structured(
+            crate::errors::ErrorCode::IoError,
+            "Could not run Git. Install git and make it available on PATH.",
+            format!("Could not run Git: {error}"),
+            false,
+        )
     })?;
     if !output.status.success() {
-        return Err(format!(
-            "Git {} failed: {}",
-            command
-                .get_args()
-                .skip(1)
-                .map(|arg| arg.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
+        let subcommand = extract_git_subcommand(command);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(LitError::structured(
+            crate::errors::ErrorCode::GeneralError,
+            format!("Git {subcommand} failed"),
+            format!("Git {subcommand} failed: {stderr}"),
+            false,
+        ));
     }
     Ok(output)
+}
+
+fn extract_git_subcommand(command: &Command) -> String {
+    let mut args = command.get_args();
+    while let Some(arg) = args.next() {
+        let s = arg.to_string_lossy();
+        if s == "-c" || s == "-C" || s == "--git-dir" || s == "--work-tree" || s == "--namespace" {
+            // Skip flag value pair
+            let _ = args.next();
+            continue;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        return s.into_owned();
+    }
+    "command".to_string()
 }
 
 pub(super) fn text(bytes: &[u8]) -> Result<&str, LitError> {

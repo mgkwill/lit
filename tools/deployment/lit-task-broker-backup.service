@@ -1,0 +1,30 @@
+[Unit]
+Description=Lit encrypted quorum backup job
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=lit-task-broker-backup
+Group=lit-task-broker-backup
+WorkingDirectory=/var/lib/lit-task-broker-backup
+ExecStart=/usr/bin/python3 -B /opt/lit-task-broker/task_broker_quorum_backup_job.py --config /etc/lit-task-broker-backup/config.json
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/lit-task-broker-backup
+LimitNOFILE=128
+# MAX_SNAPSHOT is 128 MiB; sealing reads and encrypts the full archive in memory.
+MemoryMax=768M
+TasksMax=32

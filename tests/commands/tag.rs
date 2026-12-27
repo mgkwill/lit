@@ -217,7 +217,20 @@ fn test_tag_signed_creates_pq_signature() {
 
     let _cwd = super::test_helpers::CwdGuard::new(temp.path());
 
-    let result = lit::commands::tag::execute(
+    // Legacy non-CLI entrypoint must fail closed without explicit ephemeral/operator opt-in.
+    let denied = lit::commands::tag::execute(
+        Some("v3.0-denied".to_string()),
+        Some("Should fail closed".to_string()),
+        true,
+        false,
+        true,
+        false,
+        false,
+        None,
+    );
+    assert!(denied.is_err(), "Legacy implicit signing must fail closed");
+
+    let result = lit::commands::tag::execute_with_options(
         Some("v3.0-signed".to_string()),
         Some("Signed release".to_string()),
         true,  // annotate
@@ -226,6 +239,59 @@ fn test_tag_signed_creates_pq_signature() {
         false, // verify
         false, // list
         None,  // commit
+        true,  // ephemeral
+        None,
+        None,
+        false,
     );
     assert!(result.is_ok(), "Creating signed tag should succeed");
+}
+
+#[test]
+fn test_tag_rejects_path_traversal_and_special_names() {
+    let temp = init_test_repo();
+    create_commit(temp.path(), "test.txt", "hello", "Initial commit");
+    let sentinel = temp.path().join(".lit/sentinel.txt");
+    fs::write(&sentinel, "do-not-delete").unwrap();
+
+    let _cwd = super::test_helpers::CwdGuard::new(temp.path());
+
+    for bad in [
+        "../sentinel.txt",
+        "../../escape",
+        "foo/../bar",
+        "foo//bar",
+        "foo.lock",
+        "bad~1",
+        "bad^1",
+        "bad:ref",
+        "bad@{0}",
+        ".hidden",
+        "trailing.",
+        "-flag",
+    ] {
+        let create = lit::commands::tag::execute(
+            Some(bad.to_string()),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert!(create.is_err(), "tag create must reject '{bad}'");
+        let delete = lit::commands::tag::execute(
+            Some(bad.to_string()),
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert!(delete.is_err(), "tag delete must reject '{bad}'");
+    }
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do-not-delete");
 }

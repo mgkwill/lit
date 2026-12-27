@@ -1,27 +1,75 @@
 """Mutually authenticated TLS boundary for the scheduler-owned queue authority."""
 import argparse
-from types import SimpleNamespace
-import re
-import sqlite3
-import tempfile
-import threading
-import time
-import github_queue_coordinator as queue
-import task_ownership as ownership
-from github_app_credentials import InstallationToken
+from contextlib import ExitStack, closing, nullcontext
+from dataclasses import dataclass
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socketserver import TCPServer
 import json
 import math
 from pathlib import Path
+import re
+import signal
+from socketserver import TCPServer
+import sqlite3
 import ssl
 import stat
 import sys
-from contextlib import ExitStack, nullcontext
-from urllib.parse import urlsplit, parse_qs, urlencode
+import tempfile
+import threading
+import time
+from types import MappingProxyType, SimpleNamespace
+from urllib.parse import parse_qs, urlencode, urlsplit
+
 import broker_admission as admission
+import broker_db
+import broker_observability as obs
+import forge_adapter
+from github_app_credentials import InstallationToken
+import github_queue_coordinator as queue
+import task_ownership as ownership
+
+
+PRINCIPAL_OWNER_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:\[\]-]{0,127}')
+FINGERPRINT_RE = re.compile(r'[0-9a-f]{64}')
+ALLOWED_ROLES = frozenset(('scheduler', 'worker', 'policy_observer'))
+IMMUTABLE_CONFIG_KEYS = (
+    'state',
+    'manifest',
+    'broker_app_id',
+    'broker_author',
+    'publication_ruleset',
+    'worker_installations',
+)
+
+
+@dataclass(frozen=True)
+class AuthState:
+    principals: object  # MappingProxyType[str, MappingProxyType[str, object]]
+    owners: frozenset
+
+
+def validate_principals(principals):
+    if not isinstance(principals, dict):
+        raise ValueError('principals must be an object')
+    for fingerprint, principal in principals.items():
+        if (not isinstance(fingerprint, str) or not FINGERPRINT_RE.fullmatch(fingerprint)
+                or not isinstance(principal, dict)
+                or principal.get('role') not in ALLOWED_ROLES
+                or (principal['role'] == 'worker' and (
+                    not isinstance(principal.get('owner'), str)
+                    or not PRINCIPAL_OWNER_RE.fullmatch(principal['owner'])))):
+            raise ValueError('invalid principal')
+
+
+def build_auth_state(principals):
+    validate_principals(principals)
+    frozen = {
+        fp: MappingProxyType({'role': p['role'], 'owner': p.get('owner')})
+        for fp, p in principals.items()
+    }
+    owners = frozenset(p['owner'] for p in frozen.values() if p['role'] == 'worker')
+    return AuthState(principals=MappingProxyType(frozen), owners=owners)
 
 
 def private_file(path):
@@ -36,39 +84,168 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
 
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._active_lock = threading.Lock()
+        self._active_cond = threading.Condition(self._active_lock)
+        self._active_count = 0
+        self.tls = None
+        self.slots = None
+        self.handshake_slots = None
+        self.handshake_timeout = 5.0
+        self.request_timeout = 30.0
+        self.stopping = None
+        self.metrics = None
+        self.auth = None
+        self.auth_lock = threading.Lock()
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+
+    @property
+    def owners(self):
+        auth = self.auth
+        return auth.owners if auth is not None else frozenset()
+
     def server_bind(self):
         # The configured listening address is sufficient for server metadata.
         # Reverse DNS must not delay readiness or the independent writer fence.
         TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 
+    def get_request(self):
+        # Accept raw TCP only; TLS handshake runs off the accept thread inside
+        # process_request_thread so a stalled client cannot block /health.
+        return self.socket.accept()
+
+    def _begin_connection(self):
+        with self._active_lock:
+            self._active_count += 1
+        if self.metrics is not None:
+            self.metrics.inc_connections()
+
+    def _end_connection(self):
+        if self.metrics is not None:
+            self.metrics.dec_connections()
+        with self._active_cond:
+            if self._active_count > 0:
+                self._active_count -= 1
+            if self._active_count == 0:
+                self._active_cond.notify_all()
+
+    def drain_connections(self, timeout=10.0):
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._active_cond:
+            while self._active_count > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._active_cond.wait(timeout=remaining)
+        return True
+
     def process_request(self, request, client_address):
-        if not self.slots.acquire(blocking=False):
-            request.close()
+        if self.stopping is not None and self.stopping.is_set():
+            try:
+                request.close()
+            except OSError:
+                pass
             return
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        self._begin_connection()
         try:
             super().process_request(request, client_address)
         except BaseException:
+            self._end_connection()
             self.slots.release()
             raise
 
     def process_request_thread(self, request, client_address):
+        tls_socket = None
+        handshake_done = False
         try:
-            super().process_request_thread(request, client_address)
+            if self.stopping is not None and self.stopping.is_set():
+                return
+            target = request
+            if self.tls is not None:
+                hslots = self.handshake_slots
+                acquired = False
+                if hslots is not None:
+                    acquired = hslots.acquire(blocking=False)
+                    if not acquired:
+                        if self.metrics is not None:
+                            self.metrics.inc_tls_failure()
+                        obs.log_event('tls_handshake_rejected', reason='handshake_limit')
+                        return
+                try:
+                    request.settimeout(self.handshake_timeout)
+                    tls_socket = self.tls.wrap_socket(request, server_side=True)
+                    tls_socket.settimeout(self.request_timeout)
+                    target = tls_socket
+                    handshake_done = True
+                finally:
+                    if acquired:
+                        hslots.release()
+            else:
+                handshake_done = True
+            self.finish_request(target, client_address)
+            self.shutdown_request(target)
+        except (ssl.SSLError, TimeoutError, OSError) as error:
+            if not handshake_done:
+                if self.metrics is not None:
+                    self.metrics.inc_tls_failure()
+                obs.log_event('tls_handshake_failed', error=type(error).__name__)
+            else:
+                obs.log_event('connection_failed', error=type(error).__name__)
+            self.shutdown_request(tls_socket if tls_socket is not None else request)
+        except Exception:
+            self.handle_error(tls_socket if tls_socket is not None else request, client_address)
+            self.shutdown_request(tls_socket if tls_socket is not None else request)
         finally:
+            if tls_socket is not None and tls_socket is not request:
+                try:
+                    tls_socket.close()
+                except OSError:
+                    pass
+            try:
+                request.close()
+            except OSError:
+                pass
+            self._end_connection()
             self.slots.release()
 
-    def get_request(self):
-        connection, address = self.socket.accept()
-        connection.settimeout(5)
-        try:
-            return self.tls.wrap_socket(connection, server_side=True), address
-        except BaseException:
-            connection.close()
-            raise
-
     def handle_error(self, request, client_address):
-        print(json.dumps({'event':'request_failed'}),flush=True)
+        obs.log_event('request_failed')
+
+
+def collect_metrics(server):
+    state = Path(server.config['state'])
+    queue_depths = None
+    mutation_revision = None
+    schema_version = None
+    try:
+        with closing(broker_db.connect(state, readonly=True)) as db:
+            mutation_revision = broker_db.read_mutation_revision(db)
+            schema_version = broker_db.read_schema_version(db)
+            queue_depths = {
+                'publication_queued': db.execute("SELECT count(*) FROM publication_jobs WHERE phase='queued'").fetchone()[0],
+                'publication_running': db.execute("SELECT count(*) FROM publication_jobs WHERE phase='running'").fetchone()[0],
+                'publication_unknown': db.execute("SELECT count(*) FROM publication_jobs WHERE phase='unknown'").fetchone()[0],
+                'registration_queued': db.execute("SELECT count(*) FROM registration_jobs WHERE phase='queued'").fetchone()[0],
+                'proposals_active': db.execute(
+                    "SELECT count(*) FROM proposals WHERE phase NOT IN ('merged','held_conflict','superseded','closed','ownership_retired')"
+                ).fetchone()[0],
+            }
+    except (OSError, sqlite3.Error):
+        pass
+    replica_stats = server.replica.stats() if server.replica else None
+    return server.metrics.render(
+        queue_depths=queue_depths,
+        mutation_revision=mutation_revision,
+        schema_version=schema_version,
+        replica_stats=replica_stats,
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -76,49 +253,96 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, code, data):
+        self._response_status = code
         replica = self.server.replica
         if replica and code in (200,202):
             if self.path!='/policy':
                 replica.sync()
             replica.confirm()
-        if 'error' in data:data={'retryable':False,**data}
+        if 'error' in data:
+            self._error_code = data['error']
+            data={'retryable':False,**data}
         body=json.dumps(data).encode()
         self.send_response(code)
         self.send_header('Content-Type','application/json')
         self.send_header('Content-Length',str(len(body)))
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Request-ID', getattr(self, '_request_id', ''))
         if data.get('retryable') or code==202:
             self.send_header('Retry-After',str(data.get('poll_after_seconds',1)))
         self.end_headers()
         self.wfile.write(body)
 
+    def reply_metrics(self, text):
+        self._response_status = 200
+        body = text.encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Request-ID', getattr(self, '_request_id', ''))
+        self.end_headers()
+        self.wfile.write(body)
+
     def dispatch(self):
-        if not self.server.replica:
-            return self.dispatch_request()
-        with self.server.replica_lock:
-            try:
-                self.server.replica.confirm()
+        started = time.monotonic()
+        self._request_id = obs.normalize_request_id(self.headers.get('X-Request-ID'))
+        self._response_status = None
+        self._error_code = None
+        self._role = 'anonymous'
+        route = urlsplit(self.path).path
+        try:
+            if not self.server.replica:
+                self._auth = self.server.auth
                 return self.dispatch_request()
-            except OSError:
-                return self.reply(503,{'error':'authority_unavailable','retryable':True})
+            with self.server.replica_lock:
+                try:
+                    self.server.replica.confirm()
+                    self._auth = self.server.auth
+                    return self.dispatch_request()
+                except OSError:
+                    return self.reply(503,{'error':'authority_unavailable','retryable':True})
+        finally:
+            elapsed = time.monotonic() - started
+            status = self._response_status if self._response_status is not None else 500
+            if self.server.metrics is not None:
+                self.server.metrics.record_request(self.command, route, status, elapsed, self._error_code)
+            obs.log_event(
+                'http_request',
+                request_id=self._request_id,
+                method=self.command,
+                route=obs.normalize_route(route),
+                status=status,
+                role=self._role,
+                duration_ms=round(elapsed * 1000.0, 3),
+                error=self._error_code,
+            )
 
     def dispatch_request(self):
         certificate=self.connection.getpeercert(binary_form=True)
-        principal=self.server.config['principals'].get(hashlib.sha256(certificate).hexdigest())
+        auth=self._auth
+        principal=auth.principals.get(hashlib.sha256(certificate).hexdigest())
         if not principal or self.headers.get('Origin'):
             return self.reply(403,{'error':'forbidden'})
         role=principal['role']
+        self._role=role
         route=urlsplit(self.path).path
         if ((self.path in ('/assign','/dependencies','/path-hints','/status','/recover-removed','/reconcile-publication') and role != 'scheduler')
                 or (self.path == '/policy' and role != 'policy_observer')
+                or (route == '/metrics' and role not in ('scheduler', 'policy_observer'))
                 or (route in ('/claims','/repository-token','/register','/propose',
-                              '/publication','/registration') and role!='worker')):
+                              '/publication','/registration','/v4/propose') and role!='worker')
+                or (route == '/v4/artifacts' and self.command == 'POST' and role != 'worker')
+                or (route == '/v4/artifacts' and self.command == 'GET' and role not in ('worker', 'scheduler'))):
             return self.reply(403,{'error':'forbidden'})
         try:
             config=self.server.config
             state=Path(config['state'])
             if self.command == 'GET':
+                if route == '/metrics':
+                    return self.reply_metrics(collect_metrics(self.server))
                 with queue.database(state) as db:
                     if route in ('/publication','/registration'):
                         query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
@@ -148,10 +372,62 @@ class Handler(BaseHTTPRequestHandler):
                             'path_hints':ownership.path_hints(db),
                             'dependency_plans':[ownership.dependency_plan_status(db,r['task']) for r in
                                 db.execute('SELECT DISTINCT task FROM task_dependencies ORDER BY task')]})
+                    if route == '/v4/artifacts':
+                        if self.server.replica is not None:
+                            raise admission.Rejected('artifact_replication_unsupported',503,False)
+                        query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
+                        if set(query)!={'sha256'} or len(query['sha256'])!=1 or not re.fullmatch(r'[0-9a-f]{64}',query['sha256'][0]):
+                            raise admission.Rejected('invalid_artifact_digest',400)
+                        digest=query['sha256'][0]
+                        if role == 'worker':
+                            row=db.execute('SELECT * FROM artifact_manifests WHERE owner=? AND sha256=?',(principal['owner'],digest)).fetchone()
+                        else:
+                            row=db.execute('SELECT * FROM artifact_manifests WHERE sha256=? ORDER BY created_at DESC LIMIT 1',(digest,)).fetchone()
+                        if not row:
+                            raise admission.Rejected('artifact_not_found',404)
+                        # Verify integrity on read without exposing raw host paths.
+                        admission.read_artifact(state,digest,max_bytes=int(config.get('max_artifact_bytes',admission.MAX_ARTIFACT_BYTES)))
+                        return self.reply(200,{
+                            'artifact_id':row['artifact_id'],'sha256':row['sha256'],
+                            'size_bytes':row['size_bytes'],'kind':row['kind'],
+                            'commit_count':row['commit_count'],'phase':row['phase'],
+                            'claim':row['claim'],'metadata':json.loads(row['metadata']),
+                        })
                     if self.path == '/health':
+                        v4_live = callable(getattr(self.server, 'v4_publisher', None))
                         return self.reply(200,{'service':'lit-task-broker','last_cycle':self.server.last_cycle,
-                                               'last_error':self.server.last_error,'api_version':3})
-            if self.command != 'POST' or self.path not in ('/assign','/dependencies','/path-hints','/register','/policy','/recover-removed','/reconcile-publication','/propose'):
+                                               'last_error':self.server.last_error,'api_version':3,
+                                               'supported_api_versions':[3,4] if v4_live else [3],
+                                               'v4_proposal_enabled':v4_live})
+            if self.command == 'POST' and route == '/v4/artifacts':
+                if self.server.replica is not None:
+                    raise admission.Rejected('artifact_replication_unsupported',503,False)
+                if not callable(getattr(self.server, 'v4_publisher', None)):
+                    raise admission.Rejected('v4_publisher_unconfigured',501,False)
+                lengths=self.headers.get_all('Content-Length',[])
+                max_bytes=int(config.get('max_artifact_bytes',admission.MAX_ARTIFACT_BYTES))
+                if (len(lengths)!=1 or not lengths[0].isdigit() or not 0<int(lengths[0])<=max_bytes
+                        or self.headers.get('Transfer-Encoding')
+                        or self.headers.get('Content-Type')!='application/octet-stream'):
+                    return self.reply(400,{'error':'invalid_artifact_body'})
+                kind=self.headers.get('X-Lit-Artifact-Kind','')
+                expected_sha=self.headers.get('X-Lit-Artifact-Sha256') or None
+                commit_header=self.headers.get('X-Lit-Commit-Count','1')
+                if not commit_header.isdigit():
+                    return self.reply(400,{'error':'invalid_commit_count'})
+                raw_data=self.rfile.read(int(lengths[0]))
+                if len(raw_data)!=int(lengths[0]):
+                    return self.reply(400,{'error':'truncated_artifact_body'})
+                with queue.database(state) as db:
+                    manifest=admission.register_artifact_manifest(
+                        db,state,principal['owner'],raw_data,kind=kind,
+                        expected_sha256=expected_sha,commit_count=int(commit_header),
+                        max_bytes=max_bytes,
+                        max_store_bytes=int(config.get('max_artifact_store_bytes',admission.MAX_ARTIFACT_STORE_BYTES)),
+                        max_count=int(config.get('max_artifact_count',admission.MAX_ARTIFACT_COUNT)),
+                    )
+                return self.reply(201,manifest)
+            if self.command != 'POST' or self.path not in ('/assign','/dependencies','/path-hints','/register','/policy','/recover-removed','/reconcile-publication','/propose','/v4/propose'):
                 return self.reply(404,{'error':'unknown_route'})
             lengths=self.headers.get_all('Content-Length',[])
             if (len(lengths)!=1 or not lengths[0].isdigit() or not 0<int(lengths[0])<=65536
@@ -183,6 +459,10 @@ class Handler(BaseHTTPRequestHandler):
                 if role!='worker':return self.reply(403,{'error':'worker_identity_required'})
                 code,result=admission.submit(self.server,principal,body)
                 return self.reply(code,result)
+            if self.path == '/v4/propose':
+                if role!='worker':return self.reply(403,{'error':'worker_identity_required'})
+                code,result=admission.submit_v4_proposal(self.server,principal,body)
+                return self.reply(code,result)
             if self.path == '/recover-removed':
                 if (set(body)!={'number','event'} or type(body['number']) is not int or body['number']<=0
                         or not isinstance(body['event'],str) or not 0<len(body['event'])<=512):
@@ -192,7 +472,7 @@ class Handler(BaseHTTPRequestHandler):
                 if (set(body)!={'claim'} or not isinstance(body['claim'],str)
                         or not re.fullmatch(r'[0-9a-f]{32}',body['claim'])):
                     return self.reply(400,{'error':'invalid_publication_claim'})
-                return self.reply(200,reconcile_publication(self.server,state,body['claim']))
+                return self.reply(200,reconcile_publication(self.server,state,body['claim'],auth=auth))
             if self.path == '/policy':
                 if set(body)!={'observed_at','rules','workers'} or not isinstance(body['observed_at'],(int,float)) or not math.isfinite(body['observed_at']):
                     raise ValueError('invalid observation')
@@ -215,7 +495,7 @@ class Handler(BaseHTTPRequestHandler):
                         or type(body['expect']) is not int or body['expect']<0
                         or not isinstance(body['request'],str) or not 0<len(body['request'])<=256
                         or not isinstance(body['base'],str) or not re.fullmatch(r'[0-9a-f]{40}',body['base'])
-                        or body['owner'] not in self.server.owners):
+                        or body['owner'] not in auth.owners):
                     return self.reply(400,{'error':'invalid_assignment'})
                 return self.reply(200,assign_task(self.server,state,body))
             code,result=admission.submit_registration(self.server,principal,body)
@@ -415,8 +695,9 @@ def propose(server,principal,body,db=None):
         with db:
             db.execute('INSERT INTO publication_heads VALUES (?,?)',(claim['claim'],expected_head))
         branch='agents/broker/attempt/'+claim['claim']
+        target_branch=queue.manifest_target_branch(server.config['manifest'])
         github.api(f'{git_api}/refs',{'ref':'refs/heads/'+branch,'sha':expected_head},writer=True)
-        pr=github.api(f'repos/{repo}/pulls',{'head':branch,'base':'main',
+        pr=github.api(f'repos/{repo}/pulls',{'head':branch,'base':target_branch,
             'title':'Task '+claim['task']+' attempt '+str(claim['generation']),
             'body':'Broker publication for a TLS-authenticated task owner. Admission requires a frozen ref and active claim.'},writer=True)
         if (pr['head']['sha']!=expected_head or pr['head']['ref']!=branch
@@ -433,14 +714,15 @@ def publication_receipt(claim, head, branch, author, number):
         k:claim[k] for k in ('task','generation','claim','base')}
 
 
-def reconcile_publication(server, state, claim_id):
+def reconcile_publication(server, state, claim_id, auth=None):
+    effective_auth = auth if auth is not None else server.auth
     with queue.database(state) as db:
         initial=db.execute('SELECT task FROM claims WHERE claim=?',(claim_id,)).fetchone()
         if not initial:
             raise admission.Rejected('publication_not_found',404)
         with ownership.fence(state,initial['task']):
             claim=db.execute('SELECT * FROM claims WHERE claim=?',(claim_id,)).fetchone()
-            if claim['phase']!='active' or claim['owner'] not in server.owners:
+            if claim['phase']!='active' or claim['owner'] not in effective_auth.owners:
                 raise admission.Rejected('assignment_revoked')
             publication=db.execute('SELECT * FROM publications WHERE claim=?',(claim_id,)).fetchone()
             job=db.execute('SELECT * FROM publication_jobs WHERE claim=?',(claim_id,)).fetchone()
@@ -471,7 +753,8 @@ def reconcile_publication(server, state, claim_id):
 def observed_publication(server, repo, branch, head, author):
     unavailable='publication_proof_unavailable'
     github=repository_reader(server,unavailable)
-    query=urlencode({'head':repo.split('/')[0]+':'+branch,'base':'main','state':'all','per_page':2})
+    target_branch=queue.manifest_target_branch(server.config['manifest'])
+    query=urlencode({'head':repo.split('/')[0]+':'+branch,'base':target_branch,'state':'all','per_page':2})
     try:
         pulls=github.api(f'repos/{repo}/pulls?{query}')
         ref=github.api(f'repos/{repo}/git/ref/heads/{branch}')
@@ -488,7 +771,7 @@ def observed_publication(server, repo, branch, head, author):
             or pr['state']!='open' or pr['merged_at'] is not None
             or pr['head']['ref']!=branch or pr['head']['sha']!=head
             or (pr['head']['repo'] or {}).get('full_name')!=repo
-            or pr['base']['ref']!='main' or (pr['base']['repo'] or {}).get('full_name')!=repo
+            or pr['base']['ref']!=target_branch or (pr['base']['repo'] or {}).get('full_name')!=repo
             or pr['user']['type']!='Bot' or pr['user']['login']!=author
             or type(pr['number']) is not int or pr['number']<=0):
         raise admission.Rejected('publication_not_observed')
@@ -519,7 +802,8 @@ def recover_removed(server,number,event_id):
             queue.policies(github,manifest,queue.required_frozen_specs(db))
             pr=github.snapshot(manifest['repo'],number)['pullRequest']
             events=pr.get('queueEvents',{}).get('nodes',[])
-            if (not queue.identity(manifest['repo'],spec,pr) or pr['closed'] or pr['merged']
+            target_branch=queue.manifest_target_branch(manifest)
+            if (not queue.identity(manifest['repo'],spec,pr,target_branch) or pr['closed'] or pr['merged']
                     or pr['mergeQueueEntry'] or len(events)!=1):
                 raise ValueError('proposal is not safely recoverable')
             event=events[0]
@@ -537,7 +821,8 @@ def recover_removed(server,number,event_id):
 
 class PolicyGitHub(queue.GitHub):
     def __init__(self,server,url,token):
-        super().__init__(url,token=token,observer_token='')
+        target_branch=queue.manifest_target_branch(server.config.get('manifest') or {})
+        super().__init__(url,token=token,observer_token='',target_branch=target_branch)
         self.server=server
 
     def observation(self):
@@ -560,9 +845,15 @@ class PolicyGitHub(queue.GitHub):
                     raise ValueError('unexpected writer read')
                 actual=replica.send('/provider',{'operation':'installation'})
             else:
-                replica.sync()
+                if self.server.stopping.is_set():
+                    raise queue.ShutdownCancelled('broker stopping before provider mutation')
+                replica.sync(force=True)
+                if self.server.stopping.is_set():
+                    raise queue.ShutdownCancelled('broker stopping before provider mutation')
                 actual=replica.send('/provider',{'operation':'publish','path':path,'payload':payload})
         else:
+            if writer and payload is not None and self.server.stopping.is_set():
+                raise queue.ShutdownCancelled('broker stopping before provider mutation')
             actual=super().api(path,payload,writer)
         if '/rulesets/' in path and 'bypass_actors' not in actual:
             observed=self.observation()['rules'].get(path.rsplit('/',1)[-1])
@@ -574,22 +865,31 @@ class PolicyGitHub(queue.GitHub):
     def mutate(self,kind,node,head):
         if self.server.config.get('require_policy_observer',True):
             self.observation()
+        if self.server.stopping.is_set():
+            raise queue.ShutdownCancelled('broker stopping before provider mutation')
         if self.server.replica:
-            self.server.replica.sync()
+            self.server.replica.sync(force=True)
+            if self.server.stopping.is_set():
+                raise queue.ShutdownCancelled('broker stopping before provider mutation')
             return self.server.replica.send('/provider',{'operation':'queue','kind':kind,'node':node,'head':head})
         return super().mutate(kind,node,head)
 
 
 def coordinate(server, token_source, api_url):
     config=server.config;root=Path(config['state'])
-    args=SimpleNamespace(state=root,stale_seconds=config.get('stale_seconds',120),test_git_remote=None,max_proposals=4)
+    args=SimpleNamespace(state=root,stale_seconds=config.get('stale_seconds',120),
+                         test_git_remote=None,max_proposals=4,stop_event=server.stopping)
     next_tick=0
     while not server.stopping.is_set():
         try:
             replica=server.replica
             with server.replica_lock if replica else nullcontext():
+                if server.stopping.is_set():
+                    break
                 if replica:
                     replica.confirm()
+                    if server.stopping.is_set():
+                        break
                 try:
                     next_tick=coordinate_turn(server,root,args,token_source,api_url,next_tick)
                 finally:
@@ -599,24 +899,26 @@ def coordinate(server, token_source, api_url):
         except Exception as error:
             # No provider errors, URLs, payloads, credentials or private paths in logs/API.
             server.last_error=type(error).__name__
-            print(json.dumps({'event':'cycle_blocked','error':server.last_error}),flush=True)
+            obs.log_event('cycle_blocked', error=server.last_error)
             server.stopping.wait(min(1,config.get('poll_seconds',5)))
 
 
 def coordinate_turn(server,root,args,token_source,api_url,next_tick):
     for _ in range(8):
+        if server.stopping.is_set():
+            return next_tick
         if not admission.run_registration(server):
             break
     try:
-        if time.monotonic() >= next_tick:
+        if not server.stopping.is_set() and time.monotonic() >= next_tick:
             with queue.writer(root) as db:
                 saved = db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
-                if saved:
+                if saved and not server.stopping.is_set():
                     manifest = json.loads(saved[0])
                     github = PolicyGitHub(server, api_url, token_source())
                     github.authenticate_writer(manifest['repo'], force=True)
                     queue.tick(db, github, manifest, args)
-            if saved:
+            if saved and not server.stopping.is_set():
                 server.last_cycle = time.time()
                 server.last_error = None
             next_tick = time.monotonic() + server.config.get('poll_seconds', 5)
@@ -626,6 +928,33 @@ def coordinate_turn(server,root,args,token_source,api_url,next_tick):
         if not server.stopping.is_set():
             admission.run_one(server, propose)
     return next_tick
+
+
+def reload_auth(server, config_path):
+    """Atomically reload principal fingerprints and derived worker owners."""
+    try:
+        updated = json.loads(private_file(config_path).read_text())
+        if not isinstance(updated, dict):
+            raise ValueError('config_root_must_be_object')
+        for key in IMMUTABLE_CONFIG_KEYS:
+            if updated.get(key) != server.config.get(key):
+                raise ValueError('immutable_config_changed')
+        new_auth = build_auth_state(updated['principals'])
+        with server.auth_lock:
+            server.auth = new_auth
+        if server.metrics is not None:
+            server.metrics.inc_reload(ok=True)
+        obs.log_event(
+            'allowlist_reloaded',
+            principals=len(new_auth.principals),
+            owners=len(new_auth.owners),
+        )
+        return True
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+        if server.metrics is not None:
+            server.metrics.inc_reload(ok=False)
+        obs.log_event('reload_failed', error=type(error).__name__)
+        return False
 
 
 def main():
@@ -640,14 +969,22 @@ def main():
     service_locks=ExitStack()
     try:
         config=json.loads(private_file(args.config).read_text())
+        if not isinstance(config, dict):
+            raise ValueError('config root must be an object')
         manifest=config['manifest']
-        if (set(manifest)!={'repo','main_ruleset','freeze_ruleset'}
-                or not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+',manifest['repo'])
+        required_manifest={'repo','main_ruleset','freeze_ruleset'}
+        optional_manifest={'target_branch','api_base_url'}
+        if (not isinstance(manifest,dict)
+                or not required_manifest <= set(manifest)
+                or not set(manifest) <= (required_manifest | optional_manifest)
                 or any(type(manifest[k]) is not int or manifest[k]<=0 for k in ('main_ruleset','freeze_ruleset'))
                 or type(config['broker_app_id']) is not int or config['broker_app_id']<=0
                 or type(config['publication_ruleset']) is not int or config['publication_ruleset']<=0
                 or not re.fullmatch(r'[A-Za-z0-9-]+\[bot\]',config['broker_author'])):
             raise ValueError('broker requires pinned repository, identity and policy IDs')
+        forge_adapter.validate_repo_slug(manifest['repo'])
+        forge_adapter.validate_target_branch(manifest.get('target_branch','main'))
+        manifest_api_url=forge_adapter.validate_github_api_url(manifest.get('api_base_url','https://api.github.com'))
         for owner,worker in config['worker_installations'].items():
             if (not re.fullmatch(r'[A-Za-z0-9-]+\[bot\]',owner)
                     or set(worker)!={'app_id','installation_id'}
@@ -659,14 +996,18 @@ def main():
         if config.get('poll_seconds',1)<=0:
             raise ValueError('invalid polling interval')
         if any(type(config.get(k,d)) is not int or not 1<=config.get(k,d)<=1024
-               for k,d in (('admission_limit',128),('admission_per_owner',4))):
-            raise ValueError('invalid admission limits')
-        for fingerprint,principal in config['principals'].items():
-            if (not re.fullmatch(r'[0-9a-f]{64}',fingerprint)
-                    or principal['role'] not in ('scheduler','worker','policy_observer')
-                    or (principal['role']=='worker' and (not isinstance(principal['owner'],str)
-                        or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:\[\]-]{0,127}',principal['owner'])))):
-                raise ValueError('invalid principal')
+               for k,d in (('admission_limit',128),('admission_per_owner',4),
+                           ('max_connections',32),('max_handshakes',16))):
+            raise ValueError('invalid admission or connection limits')
+        if config.get('max_handshakes',16) > config.get('max_connections',32):
+            raise ValueError('max_handshakes cannot exceed max_connections')
+        if not 0 < config.get('handshake_timeout_seconds', 5.0) <= 60:
+            raise ValueError('invalid handshake timeout')
+        if not 0 < config.get('request_timeout_seconds', 30.0) <= 300:
+            raise ValueError('invalid request timeout')
+        if not 0 < config.get('shutdown_timeout_seconds', 10.0) <= 120:
+            raise ValueError('invalid shutdown timeout')
+        auth_state = build_auth_state(config['principals'])
         root=Path(config['state'])
         root.mkdir(mode=0o700,parents=True,exist_ok=True)
         service_locks.enter_context(ownership.broker_instance(root))
@@ -681,6 +1022,8 @@ def main():
             replica=BrokerReplica(config['replica'],root)
             replica.restore(manifest)
             replica_marker.touch(mode=0o600,exist_ok=True)
+        if broker_db.has_sidecars(root/'queue.sqlite'):
+            raise ValueError('local SQLite sidecar requires offline recovery')
         if args.cutover_state:
             with queue.writer(root) as db:
                 saved=db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
@@ -699,13 +1042,15 @@ def main():
                     db.execute('INSERT INTO events(number,kind,data,created) VALUES (NULL,?,?,?)',
                         ('credential_separation_cutover',queue.encoded({'previous':old,'workers':config['worker_installations']}),time.time()))
             return 0
+        # Initialize schema, triggers, and recover interrupted running jobs ONCE
+        # under the exclusive authority lock instead of per-request DDL.
         with queue.writer(root) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS publications(claim TEXT PRIMARY KEY,request TEXT UNIQUE NOT NULL,digest TEXT NOT NULL,phase TEXT NOT NULL,receipt TEXT)')
-            admission.initialize(db)
+            broker_db.initialize_broker(db)
+            admission.classify_inflight(db)
             saved=db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
             if saved and json.loads(saved[0])!=manifest:raise ValueError('explicit admission-state cutover required')
         if replica:
-            replica.sync()
+            replica.sync(force=True)
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version=ssl.TLSVersion.TLSv1_2
         tls.verify_mode=ssl.CERT_REQUIRED
@@ -714,12 +1059,18 @@ def main():
         server=Server((config['listen'],config['port']),Handler)
         server.tls=tls;server.config=config
         server.replica=replica;server.replica_lock=threading.Lock()
-        server.slots=threading.BoundedSemaphore(32)
-        server.owners={p['owner'] for p in config['principals'].values() if p['role']=='worker'}
+        server.slots=threading.BoundedSemaphore(int(config.get('max_connections', 32)))
+        server.handshake_slots=threading.BoundedSemaphore(int(config.get('max_handshakes', 16)))
+        server.handshake_timeout=float(config.get('handshake_timeout_seconds', 5.0))
+        server.request_timeout=float(config.get('request_timeout_seconds', 30.0))
+        server.auth=auth_state
+        server.metrics=obs.BrokerMetrics()
         server.last_cycle=None;server.last_error=None
         server.policy_lock=threading.Lock();server.policy=None;server.policy_received=0
         server.stopping=threading.Event()
-        api_url=args.test_api_url or 'https://api.github.com'
+        api_url=args.test_api_url or manifest_api_url
+        if not args.test_api_url and forge_adapter.is_loopback_api_url(api_url):
+            raise ValueError('production broker requires an HTTPS GitHub or GHES API URL')
         if replica:
             if args.test_api_url:
                 if not queue.GitHub(api_url,token='test',observer_token='').local:
@@ -738,10 +1089,22 @@ def main():
             if config.get('require_policy_observer') is False:
                 raise ValueError('production requires a policy observer')
             token_source=InstallationToken(config['broker_app_id'],config['installation_id'],
-                private_file(config['app_key']),manifest['repo'])
+                private_file(config['app_key']),manifest['repo'],api_base_url=api_url)
             read_credentials=InstallationToken(config['broker_app_id'],config['installation_id'],
-                private_file(config['app_key']),manifest['repo'],permissions={'contents':'read','pull_requests':'read'}).credentials
+                private_file(config['app_key']),manifest['repo'],
+                permissions={'contents':'read','pull_requests':'read'},api_base_url=api_url).credentials
         server.api_url=api_url;server.token_source=token_source;server.read_credentials=read_credentials
+        pending_signals={'stop':False,'reload':False}
+
+        def _on_stop(signum, frame):
+            pending_signals['stop']=True
+
+        def _on_reload(signum, frame):
+            pending_signals['reload']=True
+
+        prev_term=signal.signal(signal.SIGTERM, _on_stop)
+        prev_int=signal.signal(signal.SIGINT, _on_stop)
+        prev_hup=signal.signal(signal.SIGHUP, _on_reload)
         worker=threading.Thread(target=coordinate,args=(server,token_source,api_url),daemon=True)
         worker.start()
         if args.ready_file:
@@ -750,17 +1113,80 @@ def main():
                     prefix=args.ready_file.name+'.',delete=False) as ready:
                 json.dump({'port':server.server_port},ready)
             Path(ready.name).replace(args.ready_file)
+        shutdown_timeout=float(config.get('shutdown_timeout_seconds', 10.0))
+        exit_code=0
         try:
-            server.serve_forever(poll_interval=.1)
-        finally:
+            server.timeout=0.1
+            while not server.stopping.is_set():
+                if pending_signals['stop']:
+                    server.stopping.set()
+                    break
+                if pending_signals['reload']:
+                    pending_signals['reload']=False
+                    reload_auth(server, args.config)
+                server.handle_request()
+        except KeyboardInterrupt:
             server.stopping.set()
-            server.server_close()
+        finally:
+            # Ordered shutdown:
+            # (1) stop admission (close listening socket)
+            # (2) stop scheduling provider work (stopping Event set)
+            # (3) drain in-flight HTTP requests & coordinator, classify running jobs
+            # (4) sync committed state to replica if attached
+            # (5) close DB connections (all per-op connections already closed)
+            # (6) release authority lock last (outer finally)
+            server.stopping.set()
+            try:
+                server.socket.close()
+            except OSError:
+                pass
+            deadline=time.monotonic()+shutdown_timeout
+            drained_http=server.drain_connections(timeout=max(0.0, deadline-time.monotonic()))
+            worker.join(timeout=max(0.0, deadline-time.monotonic()))
+            drained_worker=not worker.is_alive()
+            classified=0
+            classified_ok=False
+            synced=False
+            if drained_http and drained_worker:
+                try:
+                    with queue.writer(root) as db:
+                        classified=admission.classify_inflight(db)
+                    classified_ok=True
+                except (ownership.AuthorityBusy, OSError, sqlite3.Error) as error:
+                    obs.log_event('shutdown_classify_failed', error=type(error).__name__)
+                if replica:
+                    with server.replica_lock:
+                        try:
+                            replica.sync()
+                            synced=True
+                        except (OSError, sqlite3.Error) as error:
+                            obs.log_event('shutdown_sync_failed', error=type(error).__name__)
+                else:
+                    synced=True
+            try:
+                server.server_close()
+            except OSError:
+                pass
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGHUP, prev_hup)
+            clean=drained_http and drained_worker and classified_ok and synced
+            if not clean:
+                exit_code=1
+            obs.log_event(
+                'shutdown_complete' if clean else 'shutdown_incomplete',
+                drained_http=drained_http,
+                drained_worker=drained_worker,
+                classified=classified,
+                classified_ok=classified_ok,
+                synced=synced,
+            )
     except (ValueError,OSError,KeyError,ownership.AuthorityBusy) as error:
         print(json.dumps({'event':'startup_failed','error':type(error).__name__}),file=sys.stderr)
         return 1
     finally:
         service_locks.close()
-    return 0
+    return exit_code
 
 
 if __name__ == '__main__':

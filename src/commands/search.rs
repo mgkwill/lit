@@ -1,6 +1,8 @@
+use crate::core::ignore::IgnoreMatcher;
 use crate::core::{find_repo_root, read_head, Object, ObjectHash};
 use crate::response::{SearchMatch, SearchResponse};
 use crate::storage::ObjectStore;
+use regex::RegexBuilder;
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -26,17 +28,37 @@ pub fn execute(
     search_file_contents(&repo_root, &query, max_results)
 }
 
+fn compile_query(query: &str) -> Result<regex::Regex, crate::errors::LitError> {
+    RegexBuilder::new(query)
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| format!("Invalid search regex '{query}': {e}").into())
+}
+
 fn search_file_contents(
     repo_root: &Path,
     query: &str,
     max_results: usize,
 ) -> Result<SearchResponse, crate::errors::LitError> {
-    let query_lower = query.to_lowercase();
+    let re = compile_query(query)?;
+    let ignore = IgnoreMatcher::load(repo_root).with_default_content_dirs();
     let mut matches = Vec::new();
 
     for entry in WalkDir::new(repo_root).into_iter().filter_entry(|e| {
-        let name = e.file_name().to_string_lossy();
-        !name.starts_with('.') && name != "target" && name != "node_modules"
+        if e.depth() == 0 {
+            return true;
+        }
+        let rel = e
+            .path()
+            .strip_prefix(repo_root)
+            .unwrap_or(e.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if e.file_type().is_dir() {
+            !ignore.should_prune_dir(&rel)
+        } else {
+            true
+        }
     }) {
         let entry = entry.map_err(|e| format!("Walk error: {}", e))?;
         if !entry.file_type().is_file() {
@@ -44,6 +66,15 @@ fn search_file_contents(
         }
         let path = entry.path();
         if path.starts_with(repo_root.join(".lit")) {
+            continue;
+        }
+
+        let rel_path = path
+            .strip_prefix(repo_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if ignore.is_ignored(&rel_path, false) {
             continue;
         }
 
@@ -60,14 +91,8 @@ fn search_file_contents(
             Err(_) => continue,
         };
 
-        let rel_path = path
-            .strip_prefix(repo_root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-
         for (line_num, line) in text.lines().enumerate() {
-            if line.to_lowercase().contains(&query_lower) {
+            if re.is_match(line) {
                 matches.push(SearchMatch {
                     file: rel_path.clone(),
                     line_number: line_num + 1,
@@ -100,7 +125,7 @@ fn search_commit_messages(
     query: &str,
     max_results: usize,
 ) -> Result<SearchResponse, crate::errors::LitError> {
-    let query_lower = query.to_lowercase();
+    let re = compile_query(query)?;
     let mut matches = Vec::new();
 
     let head = match read_head(repo_root) {
@@ -123,9 +148,9 @@ fn search_commit_messages(
         let hash_obj = ObjectHash::from_hex(hash.clone());
         match store.read(&hash_obj) {
             Ok(Object::Commit(commit)) => {
-                if commit.message.to_lowercase().contains(&query_lower) {
+                if re.is_match(&commit.message) {
                     for (i, line) in commit.message.lines().enumerate() {
-                        if line.to_lowercase().contains(&query_lower) {
+                        if re.is_match(line) {
                             matches.push(SearchMatch {
                                 file: String::new(),
                                 line_number: i + 1,
@@ -133,6 +158,9 @@ fn search_commit_messages(
                                 commit: Some(hash.clone()),
                                 match_type: "message".to_string(),
                             });
+                            if matches.len() >= max_results {
+                                break;
+                            }
                         }
                     }
                 }

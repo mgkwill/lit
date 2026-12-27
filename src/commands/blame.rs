@@ -1,133 +1,211 @@
-use crate::core::{find_repo_root, read_head, Object, ObjectHash};
+use crate::core::diff::{myers_diff, DiffOp};
+use crate::core::refs::HeadState;
+use crate::core::{find_repo_root, read_head_state, Object, ObjectHash};
+use crate::errors::LitError;
 use crate::response::{BlameLineInfo, BlameResponse};
 use crate::storage::ObjectStore;
 
-pub fn execute(file: String) -> Result<BlameResponse, crate::errors::LitError> {
+pub fn execute(file: String) -> Result<BlameResponse, LitError> {
     let repo_root = find_repo_root()?;
     let store = ObjectStore::new(&repo_root);
-
-    // Get current HEAD
-    let head_hash = read_head(&repo_root)?;
-
-    // Read current file content from working tree
-    let file_path = repo_root.join(&file);
-    if !file_path.exists() {
-        return Err(format!("File '{}' not found", file).into());
+    let normalized = file
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_string();
+    if normalized.is_empty() {
+        return Err("File path cannot be empty".into());
     }
 
-    let content =
-        std::fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {}", e))?;
+    let head_hash = match read_head_state(&repo_root)? {
+        HeadState::Attached { target, .. } | HeadState::Detached { target } => target,
+        HeadState::Unborn { branch } => {
+            return Err(format!("Branch '{branch}' does not have any commits yet").into());
+        }
+    };
 
-    let lines: Vec<&str> = content.lines().collect();
+    let head_obj = ObjectHash::from_hex(head_hash.clone());
+    let head_commit = match store.read(&head_obj)? {
+        Object::Commit(c) => c,
+        _ => return Err("HEAD is not a commit".into()),
+    };
 
-    // Walk commit history and attribute each line
-    let mut blame: Vec<BlameLineInfo> = lines
+    let head_text = get_file_at_commit(&store, &head_commit.tree, &normalized)?
+        .ok_or_else(|| format!("File '{normalized}' not found in HEAD"))?;
+
+    let head_lines: Vec<String> = head_text.lines().map(str::to_owned).collect();
+    let mut blame: Vec<BlameLineInfo> = head_lines
         .iter()
         .enumerate()
         .map(|(i, line)| BlameLineInfo {
             line_number: i + 1,
-            content: line.to_string(),
+            content: line.clone(),
             commit_hash: String::new(),
             author: String::new(),
             timestamp: 0,
         })
         .collect();
 
-    // Simple blame: walk history, for each commit check if file exists and has same content
-    let mut unblamed: Vec<usize> = (0..lines.len()).collect();
+    if head_lines.is_empty() {
+        return Ok(BlameResponse {
+            file: normalized,
+            lines: blame,
+        });
+    }
+
     let mut current_hash = head_hash;
+    let mut current_text = head_text;
+    let mut current_map: Vec<Option<usize>> = (0..head_lines.len()).map(Some).collect();
 
     loop {
-        if unblamed.is_empty() {
+        if current_map.iter().all(Option::is_none) {
             break;
         }
 
-        let hash = ObjectHash::from_hex(current_hash.clone());
-        let commit = match store.read(&hash) {
+        let hash_obj = ObjectHash::from_hex(current_hash.clone());
+        let commit = match store.read(&hash_obj) {
             Ok(Object::Commit(c)) => c,
             _ => break,
         };
+        let short_hash = current_hash[..16.min(current_hash.len())].to_string();
 
-        // Get file content at this commit
-        if let Some(file_content) = get_file_at_commit(&store, &commit.tree, &file) {
-            let commit_lines: Vec<&str> = file_content.lines().collect();
-
-            // Check parent to see which lines were introduced by this commit
-            let parent_content = commit.parents.first().and_then(|parent_hash| {
-                if let Ok(Object::Commit(parent)) = store.read(parent_hash) {
-                    get_file_at_commit(&store, &parent.tree, &file)
-                } else {
-                    None
-                }
-            });
-
-            let parent_lines: Vec<&str> = parent_content
-                .as_deref()
-                .map(|c| c.lines().collect())
-                .unwrap_or_default();
-
-            // Lines in this commit but not in parent → introduced here
-            let mut newly_unblamed = Vec::new();
-            for &idx in &unblamed {
-                if idx < commit_lines.len() {
-                    let line = commit_lines[idx];
-                    let in_parent = idx < parent_lines.len() && parent_lines[idx] == line;
-
-                    if !in_parent {
-                        blame[idx].commit_hash =
-                            current_hash[..16.min(current_hash.len())].to_string();
-                        blame[idx].author = commit.author.clone();
-                        blame[idx].timestamp = commit.timestamp;
-                    } else {
-                        newly_unblamed.push(idx);
-                    }
-                } else {
-                    newly_unblamed.push(idx);
-                }
+        let Some(parent_hash) = commit.parents.first().cloned() else {
+            // Root commit: attribute all remaining lines here.
+            for orig_idx in current_map.into_iter().flatten() {
+                blame[orig_idx].commit_hash = short_hash.clone();
+                blame[orig_idx].author = commit.author.clone();
+                blame[orig_idx].timestamp = commit.timestamp;
             }
-            unblamed = newly_unblamed;
-        }
+            break;
+        };
 
-        // Move to parent
-        match commit.parents.first() {
-            Some(parent) => current_hash = parent.to_string(),
-            None => {
-                // Root commit — attribute remaining lines
-                if let Ok(Object::Commit(c)) = store.read(&hash) {
-                    for &idx in &unblamed {
-                        blame[idx].commit_hash =
-                            hash.as_str()[..16.min(hash.as_str().len())].to_string();
-                        blame[idx].author = c.author.clone();
-                        blame[idx].timestamp = c.timestamp;
-                    }
+        let parent_tree = match store.read(&parent_hash) {
+            Ok(Object::Commit(p)) => p.tree,
+            _ => {
+                for orig_idx in current_map.into_iter().flatten() {
+                    blame[orig_idx].commit_hash = short_hash.clone();
+                    blame[orig_idx].author = commit.author.clone();
+                    blame[orig_idx].timestamp = commit.timestamp;
                 }
                 break;
             }
+        };
+
+        let parent_text = match get_file_at_commit(&store, &parent_tree, &normalized) {
+            Ok(Some(text)) => text,
+            Ok(None) | Err(_) => {
+                // File was introduced (or became UTF-8 text) in this commit.
+                for orig_idx in current_map.into_iter().flatten() {
+                    blame[orig_idx].commit_hash = short_hash.clone();
+                    blame[orig_idx].author = commit.author.clone();
+                    blame[orig_idx].timestamp = commit.timestamp;
+                }
+                break;
+            }
+        };
+
+        if parent_text != current_text {
+            let parent_lines: Vec<&str> = parent_text.lines().collect();
+            let curr_lines: Vec<&str> = current_text.lines().collect();
+            let mut next_map = Vec::with_capacity(parent_lines.len());
+            let mut curr_idx = 0usize;
+
+            for op in myers_diff(&parent_lines, &curr_lines) {
+                match op {
+                    DiffOp::Equal(_) => {
+                        let mapped = current_map.get(curr_idx).copied().flatten();
+                        next_map.push(mapped);
+                        curr_idx += 1;
+                    }
+                    DiffOp::Insert(_) => {
+                        if let Some(orig_idx) = current_map.get(curr_idx).copied().flatten() {
+                            blame[orig_idx].commit_hash = short_hash.clone();
+                            blame[orig_idx].author = commit.author.clone();
+                            blame[orig_idx].timestamp = commit.timestamp;
+                        }
+                        curr_idx += 1;
+                    }
+                    DiffOp::Delete(_) => {
+                        next_map.push(None);
+                    }
+                }
+            }
+
+            current_text = parent_text;
+            current_map = next_map;
         }
+
+        current_hash = parent_hash.to_string();
     }
 
-    Ok(BlameResponse { file, lines: blame })
+    Ok(BlameResponse {
+        file: normalized,
+        lines: blame,
+    })
 }
 
+/// Recursively resolve a slash-separated path inside `tree_hash` and return its UTF-8 text.
 fn get_file_at_commit(
     store: &ObjectStore,
     tree_hash: &ObjectHash,
     file_path: &str,
-) -> Option<String> {
-    let tree = match store.read(tree_hash) {
-        Ok(Object::Tree(t)) => t,
-        _ => return None,
-    };
+) -> Result<Option<String>, LitError> {
+    let mut current_tree = tree_hash.clone();
+    let parts: Vec<&str> = file_path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Ok(None);
+    }
 
-    for entry in &tree.entries {
-        if entry.name == file_path && entry.object_type == "blob" {
-            if let Ok(Object::Blob(blob)) = store.read(&entry.hash) {
-                return std::str::from_utf8(&blob.content)
-                    .ok()
-                    .map(|s| s.to_string());
+    for (idx, part) in parts.iter().enumerate() {
+        let tree = match store.read(&current_tree)? {
+            Object::Tree(t) => t,
+            _ => return Ok(None),
+        };
+        let is_last = idx + 1 == parts.len();
+        let entry = match tree.entries.iter().find(|e| e.name == *part) {
+            Some(e) => e,
+            None if !is_last => {
+                // Fallback for pre-Wave legacy 2-level slash-joined subtree leaf names.
+                let joined = parts[idx..].join("/");
+                let Some(legacy) = tree
+                    .entries
+                    .iter()
+                    .find(|e| e.name == joined && e.object_type == "blob")
+                else {
+                    return Ok(None);
+                };
+                let Object::Blob(blob) = store.read(&legacy.hash)? else {
+                    return Ok(None);
+                };
+                if blob.content.contains(&0) {
+                    return Err(format!("Cannot blame binary file '{file_path}'").into());
+                }
+                let text = String::from_utf8(blob.content)
+                    .map_err(|_| format!("Cannot blame non-UTF-8 file '{file_path}'"))?;
+                return Ok(Some(text));
             }
+            None => return Ok(None),
+        };
+        if is_last {
+            if entry.object_type != "blob" {
+                return Ok(None);
+            }
+            let Object::Blob(blob) = store.read(&entry.hash)? else {
+                return Ok(None);
+            };
+            if blob.content.contains(&0) {
+                return Err(format!("Cannot blame binary file '{file_path}'").into());
+            }
+            let text = String::from_utf8(blob.content)
+                .map_err(|_| format!("Cannot blame non-UTF-8 file '{file_path}'"))?;
+            return Ok(Some(text));
+        } else {
+            if entry.object_type != "tree" {
+                return Ok(None);
+            }
+            current_tree = entry.hash.clone();
         }
     }
 
-    None
+    Ok(None)
 }

@@ -464,10 +464,15 @@ mod schema_tests {
         let defs = schema["$defs"].as_object().unwrap();
         // Ontology defines core types like ObjectHash, Commit, etc.
         assert!(!defs.is_empty(), "must have at least one type def");
-        // Each type def should have "type": "object"
-        for (_name, def) in defs {
-            assert_eq!(def["type"], "object");
-            assert!(def["properties"].is_object());
+        // `ObjectHash` is serialized as a hex string newtype; all other types are objects.
+        for (name, def) in defs {
+            if name == "ObjectHash" {
+                assert_eq!(def["type"], "string");
+                assert!(def["pattern"].is_string());
+            } else {
+                assert_eq!(def["type"], "object", "type def {name} must be an object");
+                assert!(def["properties"].is_object());
+            }
         }
     }
 

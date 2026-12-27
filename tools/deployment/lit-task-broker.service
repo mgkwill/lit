@@ -9,6 +9,7 @@ User=lit-task-broker
 Group=lit-task-broker
 WorkingDirectory=/var/lib/lit-task-broker
 ExecStart=/usr/bin/python3 -B /opt/lit-task-broker/task_broker.py --config /etc/lit-task-broker/config.json --ready-file /var/lib/lit-task-broker/ready.json
+ExecReload=/bin/kill -HUP $MAINPID
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5
@@ -27,7 +28,9 @@ LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ReadWritePaths=/var/lib/lit-task-broker
 LimitNOFILE=256
-MemoryMax=256M
+# MAX_SNAPSHOT is 128 MiB in task_broker_replica.py. Headroom covers
+# sqlite3.backup() staging + in-memory snapshot buffer + TLS/HTTP threads.
+MemoryMax=768M
 TasksMax=64
 
 [Install]

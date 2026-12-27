@@ -1,0 +1,33 @@
+[Unit]
+Description=Lit broker policy observer daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=lit-task-broker-observer
+Group=lit-task-broker-observer
+WorkingDirectory=/var/lib/lit-task-broker-observer
+ExecStart=/usr/bin/python3 -B /opt/lit-task-broker/task_broker_policy_observer.py --url https://127.0.0.1:19443 --cert /etc/lit-task-broker-observer/observer.crt --key /etc/lit-task-broker-observer/observer.key --ca /etc/lit-task-broker-observer/ca.crt --manifest /etc/lit-task-broker-observer/manifest.json --github-app /etc/lit-task-broker-observer/observer-app.json
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitNOFILE=128
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

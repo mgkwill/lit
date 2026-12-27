@@ -1,0 +1,36 @@
+[Unit]
+Description=Lit independent broker authority replica and GitHub writer fence
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=lit-task-broker-replica
+Group=lit-task-broker-replica
+WorkingDirectory=/var/lib/lit-task-broker-replica
+ExecStart=/usr/bin/python3 -B /opt/lit-task-broker/task_broker_replica.py --config /etc/lit-task-broker-replica/config.json
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/lit-task-broker-replica
+LimitNOFILE=256
+# MAX_SNAPSHOT is 128 MiB in task_broker_replica.py. Headroom covers
+# incoming request buffer + SQLite write + concurrent read/validation work.
+MemoryMax=768M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
