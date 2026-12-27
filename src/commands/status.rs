@@ -1,14 +1,16 @@
+use crate::config::LitConfig;
 use crate::core::ignore::IgnoreMatcher;
 use crate::core::{Blob, Object, ObjectHash, TreeEntry};
 use crate::response::StatusResponse;
+use crate::storage::binary_index::{file_stat, with_configured_pool, StatCache, StatCacheEntry};
+use crate::storage::index::IndexEntry;
 use crate::storage::{Index, ObjectStore};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use walkdir::WalkDir;
-
-const MAX_WALK_FILES: usize = 50_000;
 
 pub fn execute() -> Result<StatusResponse, crate::errors::LitError> {
     let ctx = crate::context::RepoContext::discover()?;
@@ -19,45 +21,122 @@ pub fn execute_in(
     ctx: &crate::context::RepoContext,
 ) -> Result<StatusResponse, crate::errors::LitError> {
     let repo_root = ctx.root.clone();
-    let index = Index::load(&repo_root)?;
+    let config = LitConfig::load(Some(&repo_root));
+    let index_path = repo_root.join(".lit").join("index");
+    let (index, index_digest) = match fs::read(&index_path) {
+        Ok(raw) => {
+            let digest = StatCache::digest_index_bytes(&raw);
+            let idx = Index::decode(&repo_root, &raw, None)?;
+            (idx, Some(digest))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (Index::new(), None),
+        Err(e) => return Err(format!("Failed to read index: {e}").into()),
+    };
+
     let branch = crate::core::get_current_branch(&repo_root).ok();
     let head = crate::core::read_head(&repo_root).ok();
     let committed = head_entries(&repo_root, head.as_deref())?;
     let ignore = IgnoreMatcher::load(&repo_root).with_default_status_dirs();
 
-    let mut staged = Vec::new();
-    let mut modified = Vec::new();
-    for (path, entry) in &index.entries {
-        if committed
+    let loaded_cache = index_digest
+        .as_ref()
+        .and_then(|digest| StatCache::load(&repo_root, digest));
+    let cache_was_present = loaded_cache.is_some();
+    let cache_ref = loaded_cache.as_ref();
+
+    let entries: Vec<(&String, &IndexEntry)> = index.entries.iter().collect();
+    let inspect_entry = |&(path, entry): &(&String, &IndexEntry)| -> Result<
+        (bool, bool, Option<StatCacheEntry>),
+        crate::errors::LitError,
+    > {
+        let is_staged = committed
             .get(path)
-            .is_none_or(|old| old.hash.as_str() != entry.hash || old.mode != entry.mode)
-        {
-            staged.push(path.clone());
-        }
+            .is_none_or(|old| old.hash.as_str() != entry.hash || old.mode != entry.mode);
         let path_on_disk = repo_root.join(path);
-        let changed = if entry.mode == "120000" {
-            super::worktree::working_bytes(&path_on_disk, &entry.mode)
+
+        let (changed, updated_cache) = if entry.mode == "120000" {
+            let changed = super::worktree::working_bytes(&path_on_disk, &entry.mode)
                 .map(|bytes| Object::Blob(Blob::new(bytes)).hash().as_str() != entry.hash)
-                .unwrap_or(true)
+                .unwrap_or(true);
+            (changed, None)
         } else {
-            match fs::metadata(&path_on_disk) {
-                Ok(meta) if meta.is_file() => {
-                    let blob = Object::Blob(Blob::new(
-                        fs::read(&path_on_disk).map_err(|e| e.to_string())?,
-                    ));
-                    blob.hash().as_str() != entry.hash || mode_changed(&meta, &entry.mode)
+            match file_stat(&path_on_disk) {
+                Ok(stat) if !stat.is_symlink && is_regular_file(&path_on_disk) => {
+                    if let Some(cached_hash) = cache_ref.and_then(|c| c.lookup_hash(path, &stat)) {
+                        let changed =
+                            cached_hash != entry.hash || stat_mode_changed(&stat, &entry.mode);
+                        (changed, None)
+                    } else {
+                        let bytes = fs::read(&path_on_disk).map_err(|e| e.to_string())?;
+                        let hash = Object::Blob(Blob::new(bytes)).hash().as_str().to_owned();
+                        let changed = hash != entry.hash || stat_mode_changed(&stat, &entry.mode);
+                        let new_entry = StatCacheEntry {
+                            path: path.clone(),
+                            hash,
+                            mode: stat.mode,
+                            size: stat.size,
+                            mtime_sec: stat.mtime_sec,
+                            mtime_nsec: stat.mtime_nsec,
+                            is_symlink: stat.is_symlink,
+                        };
+                        (changed, Some(new_entry))
+                    }
                 }
-                Ok(_) => true,
+                Ok(_) => (true, None),
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                    true
+                    (true, None)
                 }
                 Err(e) => return Err(format!("Failed to inspect {path}: {e}").into()),
             }
         };
-        if changed {
+        Ok((is_staged, changed, updated_cache))
+    };
+
+    let results = with_configured_pool(&config.performance, |parallel| {
+        if parallel {
+            entries
+                .par_iter()
+                .map(inspect_entry)
+                .collect::<Result<Vec<_>, _>>()
+        } else {
+            entries
+                .iter()
+                .map(inspect_entry)
+                .collect::<Result<Vec<_>, _>>()
+        }
+    })?;
+
+    let mut staged = Vec::new();
+    let mut modified = Vec::new();
+    let mut cache_updates = Vec::new();
+    for ((path, _), (is_staged, is_modified, update)) in entries.into_iter().zip(results) {
+        if is_staged {
+            staged.push(path.clone());
+        }
+        if is_modified {
             modified.push(path.clone());
         }
+        if let Some(entry) = update {
+            cache_updates.push(entry);
+        }
     }
+
+    if let Some(digest) = index_digest {
+        let needs_prune = loaded_cache
+            .as_ref()
+            .is_some_and(|c| c.entries.keys().any(|k| !index.entries.contains_key(k)));
+        if !cache_was_present || !cache_updates.is_empty() || needs_prune {
+            let mut next_cache = loaded_cache.unwrap_or_else(|| StatCache::new(digest));
+            next_cache
+                .entries
+                .retain(|k, _| index.entries.contains_key(k));
+            for entry in cache_updates {
+                next_cache.entries.insert(entry.path.clone(), entry);
+            }
+            next_cache.save_best_effort(&repo_root);
+        }
+    }
+
     staged.extend(
         committed
             .into_keys()
@@ -66,7 +145,6 @@ pub fn execute_in(
 
     let mut untracked = Vec::new();
     let mut scan_complete = true;
-    let mut visited = 0;
     for entry in WalkDir::new(&repo_root).into_iter().filter_entry(|entry| {
         if entry.depth() == 0 {
             return true;
@@ -91,11 +169,6 @@ pub fn execute_in(
             }
         };
         if entry.file_type().is_file() || entry.file_type().is_symlink() {
-            visited += 1;
-            if visited > MAX_WALK_FILES {
-                scan_complete = false;
-                break;
-            }
             let path = entry
                 .path()
                 .strip_prefix(&repo_root)
@@ -142,17 +215,13 @@ pub(crate) fn head_entries(
 }
 
 pub(crate) fn regular_file_mode(meta: &fs::Metadata) -> &'static str {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o100 != 0 {
-            return "100755";
-        }
-    }
-    let _ = meta;
-    "100644"
+    crate::storage::binary_index::regular_file_mode(meta)
 }
 
-fn mode_changed(meta: &fs::Metadata, indexed: &str) -> bool {
-    cfg!(unix) && matches!(indexed, "100644" | "100755") && regular_file_mode(meta) != indexed
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn stat_mode_changed(stat: &crate::storage::binary_index::FileStat, indexed: &str) -> bool {
+    cfg!(unix) && matches!(indexed, "100644" | "100755") && stat.mode != indexed
 }

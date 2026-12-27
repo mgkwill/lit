@@ -523,7 +523,19 @@ enum Commands {
 
     // --- Phase 5: Performance ---
     /// Garbage collection - pack loose objects
-    Gc,
+    Gc {
+        /// Remove provably unreachable objects after marking from all roots
+        #[arg(long)]
+        prune: bool,
+
+        /// Consolidate multiple packs into a single verified pack
+        #[arg(long)]
+        repack: bool,
+
+        /// Report reachability and potential reclamation without mutating the repository
+        #[arg(long)]
+        dry_run: bool,
+    },
 
     /// Large File Storage operations
     Lfs {
@@ -1163,7 +1175,17 @@ fn run() {
         Commands::ExportGit { destination } => run!(commands::export_git::execute(destination)),
 
         // Phase 5: Performance
-        Commands::Gc => run!(commands::gc::execute()),
+        Commands::Gc {
+            prune,
+            repack,
+            dry_run,
+        } => {
+            if prune || repack || dry_run {
+                run!(commands::gc::execute_with_options(prune, repack, dry_run))
+            } else {
+                run!(commands::gc::execute())
+            }
+        }
         Commands::Lfs { command } => match command {
             CliLfsCommands::Track { patterns } => run!(commands::lfs::execute_track(patterns)),
             CliLfsCommands::Migrate { threshold } => {
@@ -1268,7 +1290,7 @@ fn cli_command_name(command: &Commands) -> &'static str {
         Commands::Swarm { .. } => "swarm",
         Commands::ImportGit { .. } => "import-git",
         Commands::ExportGit { .. } => "export-git",
-        Commands::Gc => "gc",
+        Commands::Gc { .. } => "gc",
         Commands::Lfs { .. } => "lfs",
         Commands::Ontology => "ontology",
         Commands::Schema { .. } => "schema",

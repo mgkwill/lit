@@ -353,3 +353,98 @@ fn bench_object_store_performance() {
         "Should read objects quickly"
     );
 }
+
+fn verify_diff_reconstruction(old: &[&str], new: &[&str], ops: &[lit::core::diff::DiffOp<'_>]) {
+    let mut rebuilt = Vec::with_capacity(new.len());
+    let mut old_idx = 0usize;
+    for op in ops {
+        match op {
+            lit::core::diff::DiffOp::Equal(line) => {
+                assert_eq!(old[old_idx], *line);
+                rebuilt.push(*line);
+                old_idx += 1;
+            }
+            lit::core::diff::DiffOp::Delete(line) => {
+                assert_eq!(old[old_idx], *line);
+                old_idx += 1;
+            }
+            lit::core::diff::DiffOp::Insert(line) => {
+                rebuilt.push(*line);
+            }
+        }
+    }
+    assert_eq!(old_idx, old.len());
+    assert_eq!(rebuilt, new);
+}
+
+#[test]
+fn bench_linear_myers_large_similar_files() {
+    let lines = 50_000usize;
+    let old_owned: Vec<String> = (0..lines).map(|i| format!("line-{i:06}")).collect();
+    let mut new_owned = old_owned.clone();
+    new_owned[1_000] = "edited-1000".to_string();
+    new_owned[25_000] = "edited-25000".to_string();
+    new_owned[49_000] = "edited-49000".to_string();
+
+    let old: Vec<&str> = old_owned.iter().map(String::as_str).collect();
+    let new: Vec<&str> = new_owned.iter().map(String::as_str).collect();
+
+    let start = Instant::now();
+    let ops = lit::core::diff::myers_diff(&old, &new);
+    let elapsed = start.elapsed();
+
+    verify_diff_reconstruction(&old, &new, &ops);
+    let hunks = lit::core::diff::ops_to_hunks(&ops, 3);
+    assert_eq!(hunks.len(), 3);
+    println!("✓ Diff {lines} similar lines (3 edits): {:?}", elapsed);
+    assert!(
+        elapsed.as_secs() < 5,
+        "Large similar diff took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn bench_linear_myers_completely_dissimilar_files() {
+    // With old O((N+M)*D) trace cloning, 2,500 completely dissimilar lines would allocate ~100GB+.
+    // Linear-space Myers completes in milliseconds with O(N+M) memory.
+    let lines = 2_500usize;
+    let old_owned: Vec<String> = (0..lines).map(|i| format!("old-unique-{i}")).collect();
+    let new_owned: Vec<String> = (0..lines).map(|i| format!("new-unique-{i}")).collect();
+    let old: Vec<&str> = old_owned.iter().map(String::as_str).collect();
+    let new: Vec<&str> = new_owned.iter().map(String::as_str).collect();
+
+    let start = Instant::now();
+    let ops = lit::core::diff::myers_diff(&old, &new);
+    let elapsed = start.elapsed();
+
+    verify_diff_reconstruction(&old, &new, &ops);
+    assert_eq!(ops.len(), lines * 2);
+    println!("✓ Diff {lines} completely dissimilar lines: {:?}", elapsed);
+    assert!(
+        elapsed.as_secs() < 15,
+        "Completely dissimilar diff took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn bench_linear_myers_repeated_lines() {
+    let lines = 3_000usize;
+    let old_owned: Vec<String> = (0..lines).map(|i| format!("repeat-{}", i % 4)).collect();
+    let mut new_owned = old_owned.clone();
+    for pos in (100..lines).step_by(300) {
+        new_owned[pos] = format!("changed-{pos}");
+    }
+    let old: Vec<&str> = old_owned.iter().map(String::as_str).collect();
+    let new: Vec<&str> = new_owned.iter().map(String::as_str).collect();
+
+    let start = Instant::now();
+    let ops = lit::core::diff::myers_diff(&old, &new);
+    let elapsed = start.elapsed();
+
+    verify_diff_reconstruction(&old, &new, &ops);
+    println!("✓ Diff {lines} repeated lines (10 edits): {:?}", elapsed);
+    assert!(
+        elapsed.as_secs() < 5,
+        "Repeated-lines diff took too long: {elapsed:?}"
+    );
+}

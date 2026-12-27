@@ -64,70 +64,47 @@ pub struct DiffStat {
 /// Context lines around hunks (default: 3)
 const CONTEXT_LINES: usize = 3;
 
-/// Myers diff algorithm — computes the shortest edit script between two sequences
+/// Linear-space Myers diff algorithm (divide-and-conquer, O(N + M) space, O((N + M) · D) time).
 ///
-/// Returns a list of edit operations (keep, insert, delete) that transform `old` into `new`.
+/// Computes a shortest edit script transforming `old` into `new` without allocating an
+/// O((N + M) · D) trace matrix.
 pub fn myers_diff<'a>(old: &'a [&str], new: &'a [&str]) -> Vec<DiffOp<'a>> {
-    let n = old.len();
-    let m = new.len();
-
-    if n == 0 && m == 0 {
-        return vec![];
-    }
-    if n == 0 {
-        return new.iter().map(|l| DiffOp::Insert(l)).collect();
-    }
-    if m == 0 {
-        return old.iter().map(|l| DiffOp::Delete(l)).collect();
+    // Trim common prefix and suffix first for fast O(N) handling of similar large files.
+    let mut prefix = 0usize;
+    let min_len = old.len().min(new.len());
+    while prefix < min_len && old[prefix] == new[prefix] {
+        prefix += 1;
     }
 
-    let max = n + m;
-    // V array indexed from -max to +max; offset by max
-    let size = 2 * max + 1;
-    let mut v = vec![0usize; size];
-    let mut trace: Vec<Vec<usize>> = Vec::new();
-
-    'outer: for d in 0..=(max as isize) {
-        trace.push(v.clone());
-        let mut new_v = v.clone();
-
-        let k_min = -d;
-        let k_max = d;
-        let mut k = k_min;
-        while k <= k_max {
-            let idx = (k + max as isize) as usize;
-            let mut x = if k == -d
-                || (k != d
-                    && v[((k - 1) + max as isize) as usize] < v[((k + 1) + max as isize) as usize])
-            {
-                v[((k + 1) + max as isize) as usize]
-            } else {
-                v[((k - 1) + max as isize) as usize] + 1
-            };
-
-            let mut y = (x as isize - k) as usize;
-
-            // Follow diagonal (matching lines)
-            while x < n && y < m && old[x] == new[y] {
-                x += 1;
-                y += 1;
-            }
-
-            new_v[idx] = x;
-
-            if x >= n && y >= m {
-                v = new_v;
-                trace.push(v.clone());
-                break 'outer;
-            }
-
-            k += 2;
-        }
-        v = new_v;
+    let mut suffix = 0usize;
+    let rem_old = old.len() - prefix;
+    let rem_new = new.len() - prefix;
+    let rem_min = rem_old.min(rem_new);
+    while suffix < rem_min && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+        suffix += 1;
     }
 
-    // Backtrack to find the actual edit path
-    backtrack(&trace, n, m, max, old, new)
+    let mid_old = &old[prefix..old.len() - suffix];
+    let mid_new = &new[prefix..new.len() - suffix];
+
+    let mut ops = Vec::with_capacity(prefix + suffix + mid_old.len().min(mid_new.len()) + 8);
+    for &line in &old[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    if !mid_old.is_empty() || !mid_new.is_empty() {
+        let max = (mid_old.len() + mid_new.len()).div_ceil(2);
+        let buf_len = 2 * max + 3;
+        let mut vf = vec![-1isize; buf_len];
+        let mut vb = vec![-1isize; buf_len];
+        myers_divide_and_conquer(mid_old, mid_new, &mut vf, &mut vb, &mut ops);
+    }
+
+    for &line in &old[old.len() - suffix..] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    ops
 }
 
 /// Edit operation from Myers diff
@@ -138,72 +115,307 @@ pub enum DiffOp<'a> {
     Delete(&'a str),
 }
 
-fn backtrack<'a>(
-    trace: &[Vec<usize>],
-    n: usize,
-    m: usize,
-    max: usize,
-    old: &'a [&str],
-    new: &'a [&str],
-) -> Vec<DiffOp<'a>> {
-    let mut ops = Vec::new();
-    let mut x = n;
-    let mut y = m;
+enum MiddleSplit {
+    /// Forward pass (odd `delta`) hit backward pass:
+    /// left subproblem is `a[..edit_x]` vs `b[..edit_y]`,
+    /// single edit is Insert(`b[edit_y]`) if `insert` else Delete(`a[edit_x]`),
+    /// followed by equal snake `a[snake_start_x..snake_end_x]`,
+    /// then right subproblem `a[snake_end_x..]` vs `b[snake_end_y..]`.
+    Forward {
+        edit_x: usize,
+        edit_y: usize,
+        insert: bool,
+        snake_start_x: usize,
+        snake_end_x: usize,
+        snake_end_y: usize,
+    },
+    /// Backward pass (even `delta`) hit forward pass:
+    /// left subproblem is `a[..snake_start_x]` vs `b[..snake_start_y]`,
+    /// followed by equal snake `a[snake_start_x..snake_end_x]`,
+    /// single edit (if `has_edit`) is Insert(`b[snake_end_y]`) if `insert` else Delete(`a[snake_end_x]`),
+    /// then right subproblem starting after the edit.
+    Backward {
+        snake_start_x: usize,
+        snake_start_y: usize,
+        snake_end_x: usize,
+        snake_end_y: usize,
+        has_edit: bool,
+        insert: bool,
+    },
+}
 
-    for d in (0..trace.len().saturating_sub(1)).rev() {
-        let v = &trace[d];
-        let k = x as isize - y as isize;
+fn myers_divide_and_conquer<'a>(
+    a: &'a [&str],
+    b: &'a [&str],
+    vf: &mut [isize],
+    vb: &mut [isize],
+    ops: &mut Vec<DiffOp<'a>>,
+) {
+    let n = a.len();
+    let m = b.len();
 
-        let (prev_x, prev_y) = if d == 0 {
-            // At d=0, the starting position is always (0, 0)
-            (0usize, 0usize)
-        } else {
-            let prev_k = if k == -(d as isize)
-                || (k != d as isize
-                    && v[((k - 1) + max as isize) as usize] < v[((k + 1) + max as isize) as usize])
-            {
-                k + 1
-            } else {
-                k - 1
-            };
-
-            let px = v[(prev_k + max as isize) as usize];
-            let py = (px as isize - prev_k) as usize;
-            (px, py)
-        };
-
-        // Diagonal moves (equal lines)
-        while x > prev_x && y > prev_y {
-            x -= 1;
-            y -= 1;
-            ops.push(DiffOp::Equal(old[x]));
+    if n == 0 {
+        for &line in b {
+            ops.push(DiffOp::Insert(line));
         }
+        return;
+    }
+    if m == 0 {
+        for &line in a {
+            ops.push(DiffOp::Delete(line));
+        }
+        return;
+    }
 
-        if d > 0 {
-            let prev_k = if k == -(d as isize)
-                || (k != d as isize
-                    && v[((k - 1) + max as isize) as usize] < v[((k + 1) + max as isize) as usize])
-            {
-                k + 1
-            } else {
-                k - 1
-            };
-            let prev_x = v[(prev_k + max as isize) as usize];
+    // Trim local common prefix/suffix so subproblems shrink immediately.
+    let mut prefix = 0usize;
+    let min_len = n.min(m);
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    let rem_min = (n - prefix).min(m - prefix);
+    while suffix < rem_min && a[n - 1 - suffix] == b[m - 1 - suffix] {
+        suffix += 1;
+    }
 
-            if x == prev_x {
-                // Insert
-                y -= 1;
-                ops.push(DiffOp::Insert(new[y]));
-            } else {
-                // Delete
-                x -= 1;
-                ops.push(DiffOp::Delete(old[x]));
+    for &line in &a[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+    let ma = &a[prefix..n - suffix];
+    let mb = &b[prefix..m - suffix];
+    if !ma.is_empty() || !mb.is_empty() {
+        if ma.is_empty() {
+            for &line in mb {
+                ops.push(DiffOp::Insert(line));
+            }
+        } else if mb.is_empty() {
+            for &line in ma {
+                ops.push(DiffOp::Delete(line));
+            }
+        } else {
+            match find_middle_snake(ma, mb, vf, vb) {
+                MiddleSplit::Forward {
+                    edit_x,
+                    edit_y,
+                    insert,
+                    snake_start_x,
+                    snake_end_x,
+                    snake_end_y,
+                } => {
+                    myers_divide_and_conquer(&ma[..edit_x], &mb[..edit_y], vf, vb, ops);
+                    if insert {
+                        ops.push(DiffOp::Insert(mb[edit_y]));
+                    } else {
+                        ops.push(DiffOp::Delete(ma[edit_x]));
+                    }
+                    for &line in &ma[snake_start_x..snake_end_x] {
+                        ops.push(DiffOp::Equal(line));
+                    }
+                    myers_divide_and_conquer(&ma[snake_end_x..], &mb[snake_end_y..], vf, vb, ops);
+                }
+                MiddleSplit::Backward {
+                    snake_start_x,
+                    snake_start_y,
+                    snake_end_x,
+                    snake_end_y,
+                    has_edit,
+                    insert,
+                } => {
+                    myers_divide_and_conquer(
+                        &ma[..snake_start_x],
+                        &mb[..snake_start_y],
+                        vf,
+                        vb,
+                        ops,
+                    );
+                    for &line in &ma[snake_start_x..snake_end_x] {
+                        ops.push(DiffOp::Equal(line));
+                    }
+                    let (right_x, right_y) = if has_edit {
+                        if insert {
+                            ops.push(DiffOp::Insert(mb[snake_end_y]));
+                            (snake_end_x, snake_end_y + 1)
+                        } else {
+                            ops.push(DiffOp::Delete(ma[snake_end_x]));
+                            (snake_end_x + 1, snake_end_y)
+                        }
+                    } else {
+                        (snake_end_x, snake_end_y)
+                    };
+                    myers_divide_and_conquer(&ma[right_x..], &mb[right_y..], vf, vb, ops);
+                }
             }
         }
     }
+    for &line in &a[n - suffix..] {
+        ops.push(DiffOp::Equal(line));
+    }
+}
 
-    ops.reverse();
-    ops
+/// Find the middle snake of the shortest edit script between non-empty `a` and `b`
+/// using O(N + M) space and O((N + M) · D) time.
+fn find_middle_snake(a: &[&str], b: &[&str], vf: &mut [isize], vb: &mut [isize]) -> MiddleSplit {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let delta = n - m;
+    let odd = delta.rem_euclid(2) == 1;
+    let max_d = (n + m + 1) / 2;
+    let offset = max_d + 1;
+
+    // Only reset the diagonal band touched by this subproblem so work stays O((N + M) * D).
+    let lo = (offset - max_d - 1) as usize;
+    let hi = (offset + max_d + 1) as usize;
+    vf[lo..=hi].fill(-1);
+    vb[lo..=hi].fill(-1);
+
+    let idx = |k: isize| -> usize { (k + offset) as usize };
+
+    vf[idx(1)] = 0;
+    vb[idx(1)] = 0;
+
+    for d in 0..=max_d {
+        // Restrict diagonals to those that intersect the valid grid [0..=n] x [0..=m].
+        let kf_min = (-d).max(-m);
+        let kf_max = d.min(n);
+        let mut k = kf_min;
+        // Ensure parity matches `d`.
+        if (k + d).rem_euclid(2) != 0 {
+            k += 1;
+        }
+        while k <= kf_max {
+            let down_ok = k > -m && k != d && vf[idx(k + 1)] >= 0;
+            let right_ok = k < n && k != -d && vf[idx(k - 1)] >= 0 && vf[idx(k - 1)] < n;
+            let choose_down = if k == -d {
+                true
+            } else if k == d {
+                false
+            } else {
+                match (down_ok, right_ok) {
+                    (true, true) => vf[idx(k - 1)] < vf[idx(k + 1)],
+                    (true, false) => true,
+                    (false, true) => false,
+                    (false, false) => {
+                        vf[idx(k)] = -1;
+                        k += 2;
+                        continue;
+                    }
+                }
+            };
+
+            let start_x = if choose_down {
+                vf[idx(k + 1)]
+            } else {
+                vf[idx(k - 1)] + 1
+            };
+            let start_y = start_x - k;
+            if start_x < 0 || start_y < 0 || start_x > n || start_y > m {
+                vf[idx(k)] = -1;
+                k += 2;
+                continue;
+            }
+
+            let mut x = start_x;
+            let mut y = start_y;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            vf[idx(k)] = x;
+
+            if odd && d > 0 {
+                let kr = delta - k;
+                if kr >= -(d - 1) && kr <= (d - 1) {
+                    let xr = vb[idx(kr)];
+                    if xr >= 0 && x + xr >= n {
+                        let (edit_x, edit_y) = if choose_down {
+                            (start_x as usize, (start_y - 1) as usize)
+                        } else {
+                            ((start_x - 1) as usize, start_y as usize)
+                        };
+                        return MiddleSplit::Forward {
+                            edit_x,
+                            edit_y,
+                            insert: choose_down,
+                            snake_start_x: start_x as usize,
+                            snake_end_x: x as usize,
+                            snake_end_y: y as usize,
+                        };
+                    }
+                }
+            }
+
+            k += 2;
+        }
+
+        let kb_min = (-d).max(-m);
+        let kb_max = d.min(n);
+        let mut kr = kb_min;
+        if (kr + d).rem_euclid(2) != 0 {
+            kr += 1;
+        }
+        while kr <= kb_max {
+            let down_ok = kr > -m && kr != d && vb[idx(kr + 1)] >= 0;
+            let right_ok = kr < n && kr != -d && vb[idx(kr - 1)] >= 0 && vb[idx(kr - 1)] < n;
+            let choose_down = if kr == -d {
+                true
+            } else if kr == d {
+                false
+            } else {
+                match (down_ok, right_ok) {
+                    (true, true) => vb[idx(kr - 1)] < vb[idx(kr + 1)],
+                    (true, false) => true,
+                    (false, true) => false,
+                    (false, false) => {
+                        vb[idx(kr)] = -1;
+                        kr += 2;
+                        continue;
+                    }
+                }
+            };
+
+            let start_xr = if choose_down {
+                vb[idx(kr + 1)]
+            } else {
+                vb[idx(kr - 1)] + 1
+            };
+            let start_yr = start_xr - kr;
+            if start_xr < 0 || start_yr < 0 || start_xr > n || start_yr > m {
+                vb[idx(kr)] = -1;
+                kr += 2;
+                continue;
+            }
+
+            let mut xr = start_xr;
+            let mut yr = start_yr;
+            while xr < n && yr < m && a[(n - 1 - xr) as usize] == b[(m - 1 - yr) as usize] {
+                xr += 1;
+                yr += 1;
+            }
+            vb[idx(kr)] = xr;
+
+            if !odd {
+                let k = delta - kr;
+                if k >= -d && k <= d {
+                    let xf = vf[idx(k)];
+                    if xf >= 0 && xf + xr >= n {
+                        return MiddleSplit::Backward {
+                            snake_start_x: (n - xr) as usize,
+                            snake_start_y: (m - yr) as usize,
+                            snake_end_x: (n - start_xr) as usize,
+                            snake_end_y: (m - start_yr) as usize,
+                            has_edit: d > 0,
+                            insert: choose_down,
+                        };
+                    }
+                }
+            }
+
+            kr += 2;
+        }
+    }
+
+    unreachable!("Myers middle snake always finds an overlap within max_d")
 }
 
 /// Convert diff operations into hunks with context lines
@@ -719,5 +931,108 @@ mod tests {
     fn test_word_diff_identical() {
         let segs = word_diff_line("no change", "no change");
         assert!(segs.iter().all(|s| s.kind == DiffLineKind::Context));
+    }
+
+    fn apply_ops(old: &[&str], ops: &[DiffOp<'_>]) -> Vec<String> {
+        let mut reconstructed = Vec::new();
+        let mut old_idx = 0usize;
+        for op in ops {
+            match op {
+                DiffOp::Equal(s) => {
+                    assert_eq!(old[old_idx], *s, "Equal op mismatch at {old_idx}");
+                    reconstructed.push((*s).to_string());
+                    old_idx += 1;
+                }
+                DiffOp::Delete(s) => {
+                    assert_eq!(old[old_idx], *s, "Delete op mismatch at {old_idx}");
+                    old_idx += 1;
+                }
+                DiffOp::Insert(s) => {
+                    reconstructed.push((*s).to_string());
+                }
+            }
+        }
+        assert_eq!(old_idx, old.len(), "Unconsumed old lines");
+        reconstructed
+    }
+
+    fn lcs_len(a: &[&str], b: &[&str]) -> usize {
+        let mut dp = vec![0usize; b.len() + 1];
+        for &x in a {
+            let mut prev = 0usize;
+            for (j, &y) in b.iter().enumerate() {
+                let tmp = dp[j + 1];
+                if x == y {
+                    dp[j + 1] = prev + 1;
+                } else {
+                    dp[j + 1] = dp[j + 1].max(dp[j]);
+                }
+                prev = tmp;
+            }
+        }
+        dp[b.len()]
+    }
+
+    #[test]
+    fn test_linear_myers_matches_optimal_lcs_and_reconstructs() {
+        let alphabet = ["a", "b", "c", "d"];
+        let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+
+        for _case in 0..400 {
+            let n = next() % 28;
+            let m = next() % 28;
+            let a: Vec<&str> = (0..n).map(|_| alphabet[next() % alphabet.len()]).collect();
+            let b: Vec<&str> = (0..m).map(|_| alphabet[next() % alphabet.len()]).collect();
+            let ops = myers_diff(&a, &b);
+            let out = apply_ops(&a, &ops);
+            let expected: Vec<String> = b.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(out, expected, "Reconstruction failed for {a:?} -> {b:?}");
+
+            let edits = ops
+                .iter()
+                .filter(|op| !matches!(op, DiffOp::Equal(_)))
+                .count();
+            let optimal_edits = n + m - 2 * lcs_len(&a, &b);
+            assert_eq!(
+                edits, optimal_edits,
+                "Non-optimal SES for {a:?} -> {b:?}: got {edits}, expected {optimal_edits}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_linear_myers_disjoint_and_repeated_lines() {
+        let old_d: Vec<String> = (0..200).map(|i| format!("old-{i}")).collect();
+        let new_d: Vec<String> = (0..200).map(|i| format!("new-{i}")).collect();
+        let old_ref: Vec<&str> = old_d.iter().map(String::as_str).collect();
+        let new_ref: Vec<&str> = new_d.iter().map(String::as_str).collect();
+        let ops = myers_diff(&old_ref, &new_ref);
+        assert_eq!(
+            apply_ops(&old_ref, &ops),
+            new_d,
+            "Disjoint reconstruction mismatch"
+        );
+        assert_eq!(ops.len(), 400);
+
+        let old_r: Vec<&str> = (0..300)
+            .map(|i| match i % 3 {
+                0 => "x",
+                1 => "y",
+                _ => "z",
+            })
+            .collect();
+        let mut new_r = old_r.clone();
+        new_r[10] = "CHANGED_A";
+        new_r.insert(150, "INSERTED_B");
+        new_r.remove(250);
+        let ops = myers_diff(&old_r, &new_r);
+        let expected: Vec<String> = new_r.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(apply_ops(&old_r, &ops), expected);
     }
 }
