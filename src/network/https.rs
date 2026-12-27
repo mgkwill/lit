@@ -267,6 +267,16 @@ pub fn list_refs_http(
     }
 }
 
+fn validate_http_ref(kind: &str, name: &str) -> Result<(), String> {
+    if !matches!(kind, "heads" | "tags") {
+        return Err(format!("Invalid ref kind: {kind}"));
+    }
+    if !crate::commands::transport_server::is_valid_ref(name) {
+        return Err(format!("Invalid ref name for HTTP transport: {name}"));
+    }
+    Ok(())
+}
+
 /// Read a ref (`heads` or `tags`) from a remote server.
 pub fn read_typed_ref_http(
     base_url: &str,
@@ -274,6 +284,7 @@ pub fn read_typed_ref_http(
     name: &str,
     token: Option<&str>,
 ) -> Result<String, String> {
+    validate_http_ref(kind, name)?;
     let v2 = format!("{base_url}/api/v2/transport/refs/{kind}/{name}");
     let json = match check_response_typed(get(&v2, token)?.call()) {
         Ok(resp) => read_json(resp)?,
@@ -329,6 +340,7 @@ pub fn update_ref_cas_http(
     force: bool,
     token: Option<&str>,
 ) -> Result<(), String> {
+    validate_http_ref(kind, name)?;
     if !is_strict_hash(hash) {
         return Err(format!("Refusing to push invalid 192-hex hash: {hash}"));
     }
@@ -379,6 +391,7 @@ pub fn delete_ref_http(
     expected: Option<&ExpectedRef>,
     token: Option<&str>,
 ) -> Result<(), String> {
+    validate_http_ref(kind, name)?;
     let mut url = format!("{base_url}/api/v2/transport/refs/{kind}/{name}");
     if let Some(exp) = expected {
         match exp {

@@ -106,7 +106,7 @@ pub(super) fn write_objects(
     let map = translate(
         roots,
         |id| {
-            let object = store.read(&ObjectHash::from_hex(id.to_owned()))?;
+            let object = store.read_verified(&ObjectHash::from_hex(id.to_owned()))?;
             let dependencies = dependencies(&object)
                 .into_iter()
                 .map(ToString::to_string)
@@ -138,7 +138,7 @@ pub(super) fn write_objects_incremental(
             if let Some(oid) = known_lit_to_git.get(id) {
                 return Ok((Err(oid.clone()), Vec::new()));
             }
-            let object = store.read(&ObjectHash::from_hex(id.to_owned()))?;
+            let object = store.read_verified(&ObjectHash::from_hex(id.to_owned()))?;
             let dependencies = dependencies(&object)
                 .into_iter()
                 .map(ToString::to_string)

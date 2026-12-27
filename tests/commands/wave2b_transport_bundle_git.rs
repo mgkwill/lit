@@ -934,6 +934,17 @@ fn astra_c1_h1_h2_h3_h4_h5_regression_guards() {
     );
     assert!(!bad_unbundle.status.success());
     assert!(!target_repo.path().join(".lit/refs/heads/main").exists());
+
+    // ── HIGH-04: File-transport delete_ref rejects invalid namespace/traversal ──
+    let file_remote = lit::network::transport::RemoteRepo::open(&format!(
+        "file://{}",
+        remote_repo.path().display()
+    ))
+    .unwrap();
+    assert!(file_remote
+        .delete_ref("heads", "../tags/rel", None)
+        .is_err());
+    assert!(file_remote.delete_ref("other", "main", None).is_err());
 }
 
 fn base64_encode_test(data: &[u8]) -> String {

@@ -1,5 +1,5 @@
 use super::git_interop::{checked_output, git, text, valid_oid};
-use crate::core::{delete_ref, get_current_branch, list_refs, read_head, read_ref, write_ref};
+use crate::core::{delete_ref, get_current_branch, list_refs, read_head, read_ref};
 use crate::errors::LitError;
 use crate::network::transport::{sync_gitlinks_into_index, update_remote_tracking_ref};
 use crate::response::{FetchResponse, PushResponse};
@@ -495,16 +495,28 @@ pub(super) fn fetch(
     }
     let (objects, count) = super::import_git::read_objects(mirror, root, roots, false)?;
 
-    // H4: Preflight tag collisions BEFORE publishing any refs.
+    // H4/MED-02: Preflight tag collisions (including unreadable/corrupt tags) BEFORE publishing any refs.
     for (oid, t) in &tag_refs {
         if let Some(hash) = objects.get(oid) {
             let tag_ref = format!("tags/{t}");
-            if let Ok(existing) = read_ref(root, &tag_ref) {
-                if existing != hash.as_str() {
-                    return Err(format!(
-                        "Fetch refused: local tag '{t}' already exists with a different target"
-                    )
-                    .into());
+            let tag_path = root.join(".lit").join("refs").join(&tag_ref);
+            match fs::symlink_metadata(&tag_path) {
+                Ok(_) => {
+                    let existing = read_ref(root, &tag_ref).map_err(|e| {
+                        format!("Fetch refused: existing local tag '{t}' is unreadable ({e})")
+                    })?;
+                    if existing != hash.as_str() {
+                        return Err(format!(
+                            "Fetch refused: local tag '{t}' already exists with a different target"
+                        )
+                        .into());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(
+                        format!("Fetch refused: cannot inspect local tag '{t}': {e}").into(),
+                    );
                 }
             }
         }
@@ -522,8 +534,13 @@ pub(super) fn fetch(
     for (oid, t) in tag_refs {
         if let Some(hash) = objects.get(&oid) {
             let tag_ref = format!("tags/{t}");
-            if read_ref(root, &tag_ref).is_err() {
-                write_ref(root, &tag_ref, hash.as_str())?;
+            if fs::symlink_metadata(root.join(".lit").join("refs").join(&tag_ref)).is_err() {
+                crate::core::refs::write_ref_cas(
+                    root,
+                    &tag_ref,
+                    crate::core::refs::ExpectedRef::Absent,
+                    hash.as_str(),
+                )?;
             }
         }
     }

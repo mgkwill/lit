@@ -246,6 +246,13 @@ pub fn execute_create_at(
     for hash in &ordered_hashes {
         let obj = store.read_verified(hash)?;
         let raw = obj.to_bytes();
+        if raw.len() as u64 > MAX_OBJECT_BYTES {
+            return Err(format!(
+            "Object '{hash}' ({} bytes) exceeds maximum bundle object size ({MAX_OBJECT_BYTES} bytes)",
+            raw.len()
+        )
+        .into());
+        }
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
         encoder
             .write_all(&raw)
@@ -695,6 +702,21 @@ pub fn execute_verify_at(
         Some(root) => check_prerequisites(root, &verified.manifest.prerequisites),
         None => Vec::new(),
     };
+    if let Some(root) = repo_root {
+        if missing_prerequisites.is_empty() && !verified.manifest.prerequisites.is_empty() {
+            let prereq_hashes: Vec<ObjectHash> = verified
+                .manifest
+                .prerequisites
+                .iter()
+                .map(|h| ObjectHash::from_hex(h.clone()))
+                .collect();
+            crate::network::transport::verify_object_closure(
+                &ObjectStore::new(root),
+                &prereq_hashes,
+            )
+            .map_err(|e| format!("Prerequisite graph verification failed: {e}"))?;
+        }
+    }
     let valid = missing_prerequisites.is_empty();
     let ref_names: Vec<String> = verified
         .manifest
@@ -757,6 +779,18 @@ pub fn execute_unbundle_at(
     let _lock = super::transaction::lock_writes(repo_root)?;
     let store = ObjectStore::new(repo_root);
     verify_closure(&verified, Some(&store))?;
+    // HIGH-01: Verify full transitive graph closure of every prerequisite before publishing refs.
+    if !verified.manifest.prerequisites.is_empty() {
+        let prereq_hashes: Vec<ObjectHash> = verified
+            .manifest
+            .prerequisites
+            .iter()
+            .map(|h| ObjectHash::from_hex(h.clone()))
+            .collect();
+        crate::network::transport::verify_object_closure(&store, &prereq_hashes).map_err(|e| {
+            format!("Cannot unbundle: prerequisite graph is corrupt or incomplete: {e}")
+        })?;
+    }
 
     // Persist verified objects before publishing any refs.
     // Also verify any pre-existing local copies so corrupt store entries cannot pass unbundle.

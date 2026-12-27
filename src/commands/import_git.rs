@@ -169,8 +169,10 @@ pub(super) fn read_objects(
                     let hash = hash.trim();
                     if hash.len() == 192 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                         let hash = ObjectHash::from_hex(hash.to_owned());
-                        if store.exists(&hash) {
-                            return Ok(hash);
+                        if let Ok(existing) = store.read_verified(&hash) {
+                            if existing.type_name() == object.kind {
+                                return Ok(hash);
+                            }
                         }
                     }
                 }

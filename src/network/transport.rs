@@ -726,6 +726,11 @@ impl RemoteRepo {
     ) -> Result<(), String> {
         match self {
             RemoteRepo::File { path } => {
+                if !matches!(kind, "heads" | "tags")
+                    || !crate::commands::transport_server::is_valid_ref(name)
+                {
+                    return Err(format!("Invalid ref target: {kind}/{name}"));
+                }
                 let _lock =
                     crate::commands::transaction::lock_writes(path).map_err(|e| e.to_string())?;
                 if kind == "heads" {
@@ -736,6 +741,15 @@ impl RemoteRepo {
                     }
                 }
                 let reference = format!("{kind}/{name}");
+                let refs_root = path.join(".lit").join("refs").join(kind);
+                let ref_file = refs_root.join(name);
+                if let (Ok(canon_root), Ok(canon_file)) =
+                    (refs_root.canonicalize(), ref_file.canonicalize())
+                {
+                    if !canon_file.starts_with(&canon_root) {
+                        return Err(format!("Ref path escapes repository boundary: {reference}"));
+                    }
+                }
                 match expected {
                     Some(ExpectedRef::Exact(want)) => {
                         let existing = crate::core::refs::read_ref(path, &reference)?;

@@ -40,12 +40,41 @@ pub(super) fn execute_locked_in(
         if file_pattern == "." {
             total_added += add_directory(repo_root, repo_root, &store, &mut index)?;
         } else {
-            // Check explicit symlinks (including dangling symlinks) BEFORE canonicalizing.
-            let candidate = repo_root.join(file_pattern);
-            let is_direct_symlink = !file_pattern.contains("..")
-                && !Path::new(file_pattern).is_absolute()
-                && fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink());
+            // HIGH-06: Validate parent directory through RepoContext without following final symlink.
+            let raw_path = Path::new(file_pattern);
+            let is_direct_symlink = if !raw_path.is_absolute()
+                && raw_path
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+            {
+                let parent_rel = raw_path.parent().filter(|p| !p.as_os_str().is_empty());
+                let resolved_parent = match parent_rel {
+                    Some(p) => ctx.resolve_path(&p.to_string_lossy())?,
+                    None => repo_root.to_path_buf(),
+                };
+                let leaf = raw_path
+                    .file_name()
+                    .ok_or_else(|| format!("Invalid path: {file_pattern}"))?;
+                let candidate = resolved_parent.join(leaf);
+                fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink())
+            } else {
+                false
+            };
             let full_path = if is_direct_symlink {
+                let resolved_parent = match raw_path.parent().filter(|p| !p.as_os_str().is_empty())
+                {
+                    Some(p) => ctx.resolve_path(&p.to_string_lossy())?,
+                    None => repo_root.to_path_buf(),
+                };
+                let leaf = raw_path
+                    .file_name()
+                    .ok_or_else(|| format!("Invalid path: {file_pattern}"))?;
+                let candidate = resolved_parent.join(leaf);
+                if candidate.starts_with(repo_root.join(".lit"))
+                    || candidate.starts_with(repo_root.join(".git"))
+                {
+                    return Err(format!("Refusing to stage metadata path: {file_pattern}").into());
+                }
                 candidate
             } else {
                 ctx.resolve_path(file_pattern)?

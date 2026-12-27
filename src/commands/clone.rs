@@ -94,6 +94,26 @@ fn clone_native(root: &Path, url: &str) -> Result<(Vec<String>, usize), LitError
         .collect();
     transport::verify_object_closure(&store, &want_hashes)
         .map_err(|e| format!("Clone verification failed: {e}"))?;
+    for (branch, hash) in &branches {
+        if !matches!(
+            store.read(&crate::core::ObjectHash::from_hex(hash.clone()))?,
+            crate::core::Object::Commit(_)
+        ) {
+            return Err(format!("Remote branch '{branch}' does not point to a commit").into());
+        }
+    }
+    for tag in &tags {
+        if !matches!(
+            store.read(&crate::core::ObjectHash::from_hex(tag.hash.clone()))?,
+            crate::core::Object::Commit(_) | crate::core::Object::Tag(_)
+        ) {
+            return Err(format!(
+                "Remote tag '{}' does not point to a commit or tag",
+                tag.name
+            )
+            .into());
+        }
+    }
 
     for (branch, hash) in &branches {
         transport::update_remote_tracking_ref(root, "origin", branch, hash)?;

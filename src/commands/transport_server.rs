@@ -19,8 +19,9 @@ use tiny_http::Method;
 
 /// Maximum decompressed object payload accepted by the server (64 MiB).
 const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum total compressed object size for chunked uploads (64 MiB).
-const MAX_COMPRESSED_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum total compressed object size accepted so every uploaded object is
+/// guaranteed downloadable within `MAX_BATCH_DOWNLOAD_BYTES` / `MAX_DAEMON_LINE_BYTES` (11 MiB -> ~14.7 MiB base64).
+const MAX_COMPRESSED_OBJECT_BYTES: u64 = 11 * 1024 * 1024;
 /// Maximum decoded bytes allowed in a single upload chunk (512 KiB).
 const MAX_CHUNK_BYTES: usize = 512 * 1024;
 /// Default response budget for batched object downloads (8 MiB JSON data).
@@ -303,27 +304,40 @@ fn handle_v2(
             let Some((kind, name)) = split_ref_path(&p["/api/v2/transport/refs/".len()..]) else {
                 return Ok(error_json(400, "INVALID_INPUT", "Invalid ref path"));
             };
-            let expected = if !body.trim().is_empty() {
-                let payload: serde_json::Value =
-                    serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-                match parse_expected_ref(&payload) {
-                    Ok(exp) => exp,
-                    Err(msg) => return Ok(error_json(400, "INVALID_INPUT", &msg)),
-                }
-            } else if let Some(raw) = parse_query_param(url, "expected") {
-                if raw == "any" {
-                    Some(ExpectedRef::Any)
-                } else if is_valid_hex_hash(&raw) {
-                    Some(ExpectedRef::Exact(raw))
-                } else {
+            // MED-07: Preserve query-string lease unless body explicitly supplies one; reject conflicts.
+            let query_expected = match parse_query_param(url, "expected") {
+                Some(raw) if raw == "any" => Some(ExpectedRef::Any),
+                Some(raw) if is_valid_hex_hash(&raw) => Some(ExpectedRef::Exact(raw)),
+                Some(_) => {
                     return Ok(error_json(
                         400,
                         "INVALID_INPUT",
                         "Invalid 'expected' hash query parameter",
                     ));
                 }
+                None => None,
+            };
+            let body_expected = if !body.trim().is_empty() {
+                let payload: serde_json::Value =
+                    serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+                match parse_expected_ref(&payload) {
+                    Ok(exp) => exp,
+                    Err(msg) => return Ok(error_json(400, "INVALID_INPUT", &msg)),
+                }
             } else {
                 None
+            };
+            let expected = match (body_expected, query_expected) {
+                (Some(b), Some(q)) if b != q => {
+                    return Ok(error_json(
+                        400,
+                        "INVALID_INPUT",
+                        "Conflicting 'expected' values in body and query",
+                    ));
+                }
+                (Some(b), _) => Some(b),
+                (None, Some(q)) => Some(q),
+                (None, None) => None,
             };
 
             match delete_remote_ref_cas(repo_root, kind, name, expected) {
@@ -1552,6 +1566,14 @@ fn resolve_daemon_repo(root: &Path, req_repo: Option<&str>) -> Result<PathBuf, (
         if !canonical.starts_with(root) {
             return Err((403, "Repository path escapes configured root".to_string()));
         }
+        let canonical_lit = fs::canonicalize(canonical.join(".lit"))
+            .map_err(|_| (403, "Invalid repository metadata directory".to_string()))?;
+        if !canonical_lit.starts_with(root) {
+            return Err((
+                403,
+                "Repository metadata escapes configured root".to_string(),
+            ));
+        }
         if crate::core::refs::is_lit_repo(&canonical) {
             return Ok(canonical);
         }
@@ -1630,7 +1652,7 @@ pub(super) fn parse_query_param(url: &str, key: &str) -> Option<String> {
 }
 
 /// Validate a ref name (branch, tag).
-pub(super) fn is_valid_ref(name: &str) -> bool {
+pub(crate) fn is_valid_ref(name: &str) -> bool {
     if name.is_empty() || name.len() > 256 {
         return false;
     }

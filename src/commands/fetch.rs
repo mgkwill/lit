@@ -75,13 +75,30 @@ pub(super) fn fetch_from(
     // Preflight tag collisions BEFORE transferring or updating any refs (never silently overwrite).
     for tag in &tags_to_fetch {
         let ref_name = format!("tags/{}", tag.name);
-        if let Ok(existing) = crate::core::refs::read_ref(repo_root, &ref_name) {
-            if existing != tag.hash {
+        let tag_path = repo_root.join(".lit").join("refs").join(&ref_name);
+        match std::fs::symlink_metadata(&tag_path) {
+            Ok(_) => {
+                let existing = crate::core::refs::read_ref(repo_root, &ref_name).map_err(|e| {
+                    format!(
+                        "Fetch refused: existing local tag '{}' is unreadable ({e})",
+                        tag.name
+                    )
+                })?;
+                if existing != tag.hash {
+                    return Err(format!(
+                        "Fetch refused: local tag '{}' already exists with a different target",
+                        tag.name
+                    )
+                    .into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
                 return Err(format!(
-                    "Fetch refused: local tag '{}' already exists with a different target",
+                    "Fetch refused: cannot inspect local tag '{}': {e}",
                     tag.name
                 )
-                .into());
+                .into())
             }
         }
     }
@@ -96,13 +113,33 @@ pub(super) fn fetch_from(
     let needed = remote_repo.negotiate_download_in(repo_root, &local_store, &wants)?;
     let total_transferred = remote_repo.download_objects(&local_store, &needed)?;
 
-    // Verify full typed graph closure before publishing any tracking refs or tags.
+    // Verify full typed graph closure and ref root types before publishing any refs or tags.
     let want_hashes: Vec<crate::core::ObjectHash> = wants
         .iter()
         .map(|h| crate::core::ObjectHash::from_hex(h.clone()))
         .collect();
     crate::network::transport::verify_object_closure(&local_store, &want_hashes)
         .map_err(|e| format!("Fetch verification failed: {e}"))?;
+    for (branch_name, hash) in &branches_to_fetch {
+        if !matches!(
+            local_store.read(&crate::core::ObjectHash::from_hex(hash.clone()))?,
+            crate::core::Object::Commit(_)
+        ) {
+            return Err(format!("Remote branch '{branch_name}' does not point to a commit").into());
+        }
+    }
+    for tag in &tags_to_fetch {
+        if !matches!(
+            local_store.read(&crate::core::ObjectHash::from_hex(tag.hash.clone()))?,
+            crate::core::Object::Commit(_) | crate::core::Object::Tag(_)
+        ) {
+            return Err(format!(
+                "Remote tag '{}' does not point to a commit or tag",
+                tag.name
+            )
+            .into());
+        }
+    }
 
     // Update remote-tracking refs
     let mut updated_branches = Vec::new();
@@ -120,8 +157,13 @@ pub(super) fn fetch_from(
     }
     for tag in &tags_to_fetch {
         let ref_name = format!("tags/{}", tag.name);
-        if crate::core::refs::read_ref(repo_root, &ref_name).is_err() {
-            crate::core::refs::write_ref(repo_root, &ref_name, &tag.hash)?;
+        if std::fs::symlink_metadata(repo_root.join(".lit").join("refs").join(&ref_name)).is_err() {
+            crate::core::refs::write_ref_cas(
+                repo_root,
+                &ref_name,
+                crate::core::refs::ExpectedRef::Absent,
+                &tag.hash,
+            )?;
         }
     }
 
