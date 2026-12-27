@@ -541,10 +541,12 @@ fn test_scp_and_persisted_airgap_blocked_with_zero_network_or_subprocess() {
 
     let http_url = format!("http://127.0.0.1:{port}/repo.lit");
     let scp_url = "git@github.com:org/repo.git".to_string();
+    let scp_at_url = "user@host:a@b/repo.git".to_string();
 
     // Pre-populate remotes for fetch/pull/push checks.
-    let remotes_json =
-        format!(r#"{{"remotes":{{"http":{{"url":"{http_url}"}},"scp":{{"url":"{scp_url}"}}}}}}"#);
+    let remotes_json = format!(
+        r#"{{"remotes":{{"http":{{"url":"{http_url}"}},"scp":{{"url":"{scp_url}"}},"scp_at":{{"url":"{scp_at_url}"}}}}}}"#
+    );
     fs::write(repo.path().join(".lit/remotes"), remotes_json).unwrap();
 
     let run = |cwd: &std::path::Path, args: &[&str]| {
@@ -566,12 +568,19 @@ fn test_scp_and_persisted_airgap_blocked_with_zero_network_or_subprocess() {
             vec!["remote", "add", "blocked-http", &http_url],
         ),
         (repo.path(), vec!["remote", "add", "blocked-scp", &scp_url]),
+        (
+            repo.path(),
+            vec!["remote", "add", "blocked-scp-at", &scp_at_url],
+        ),
         (clone_dir.path(), vec!["clone", &http_url, "c1"]),
         (clone_dir.path(), vec!["clone", &scp_url, "c2"]),
+        (clone_dir.path(), vec!["clone", &scp_at_url, "c3"]),
         (repo.path(), vec!["fetch", "http"]),
         (repo.path(), vec!["fetch", "scp"]),
+        (repo.path(), vec!["fetch", "scp_at"]),
         (repo.path(), vec!["push", "http", "main"]),
         (repo.path(), vec!["push", "scp", "main"]),
+        (repo.path(), vec!["push", "scp_at", "main"]),
     ] {
         let out = run(cwd, &args);
         assert!(
@@ -712,4 +721,51 @@ fn test_cli_audit_verify_detects_tamper_delete_reorder_and_legacy() {
         .unwrap()
         .iter()
         .any(|c| c["check"] == "audit_log" && c["status"] == "error"));
+
+    // 8. Inaccessible path must fail (never report missing/valid).
+    let file_blocker = home.path().join("blocker_file");
+    fs::write(&file_blocker, "x").unwrap();
+    let impossible_log = file_blocker.join("audit.log");
+    let inaccessible = run(&["audit", "verify", "--log", impossible_log.to_str().unwrap()]);
+    assert!(
+        !inaccessible.status.success(),
+        "Inaccessible audit path must fail"
+    );
+
+    // 9. Custom airgap audit_log_path must be verified by default `lit audit verify`.
+    let custom_home = TempDir::new().unwrap();
+    fs::create_dir_all(custom_home.path().join(".lit")).unwrap();
+    let custom_log = custom_home.path().join("custom-airgap.log");
+    let custom_key = custom_home.path().join(".lit/audit.key");
+    let custom_audit =
+        lit::network::audit::AuditLog::with_key_path(&custom_log, &custom_key).unwrap();
+    custom_audit.log("TEST", "custom ok").unwrap();
+    fs::write(
+        custom_home.path().join(".lit/airgap.toml"),
+        format!(
+            "enabled = false\naudit_log = true\naudit_log_path = \"{}\"\n",
+            custom_log.display()
+        ),
+    )
+    .unwrap();
+    // Tamper with custom log; default `lit audit verify` must inspect it and fail!
+    fs::write(
+        &custom_log,
+        fs::read_to_string(&custom_log)
+            .unwrap()
+            .replace("custom ok", "custom tampered"),
+    )
+    .unwrap();
+    let custom_verify = std::process::Command::new(env!("CARGO_BIN_EXE_lit"))
+        .args(["audit", "verify"])
+        .current_dir(repo.path())
+        .env("HOME", custom_home.path())
+        .env("USERPROFILE", custom_home.path())
+        .env("LIT_OUTPUT", "json")
+        .output()
+        .unwrap();
+    assert!(
+        !custom_verify.status.success(),
+        "Default audit verify must catch tampering in custom configured airgap audit_log_path"
+    );
 }

@@ -197,14 +197,25 @@ fn set_config(key: &str, value: &str) -> Result<ConfigResponse, LitError> {
         | "performance.auto_pack_threshold"
         | "performance.lfs_threshold"
         | "lfs.enabled" => {
-            let repo_root = find_repo_root().ok();
-            let (mut config, _) = LitConfig::load_with_policy(repo_root.as_deref())?;
-            config.set(key, value)?;
-            if let Some(root) = repo_root.as_deref() {
-                config.save_local(root)?;
-            } else {
-                config.save_global()?;
-            }
+            // Validate value using LitConfig::set before touching any file.
+            let mut validator = LitConfig::default();
+            validator.set(key, value)?;
+
+            // Propagate real repo errors (e.g. corrupt/unsupported format) instead
+            // of collapsing them into a global config write.
+            let target_path = match find_repo_root() {
+                Ok(root) => root.join(".lit").join("config.toml"),
+                Err(err) if err == "Not in a Lit repository" => {
+                    let home = std::env::var_os("HOME")
+                        .map(std::path::PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .or_else(dirs::home_dir)
+                        .ok_or_else(|| LitError::config("Could not determine home directory"))?;
+                    home.join(".litconfig.toml")
+                }
+                Err(err) => return Err(LitError::repository(err)),
+            };
+            write_single_toml_key(&target_path, key, value)?;
             Ok(ConfigResponse::Set {
                 key: key.to_string(),
                 value: value.to_string(),
@@ -219,4 +230,47 @@ fn set_config(key: &str, value: &str) -> Result<ConfigResponse, LitError> {
         )
         .into()),
     }
+}
+
+/// Update only a single dotted TOML key without persisting unrelated inherited
+/// preferences or transient environment overrides.
+fn write_single_toml_key(path: &std::path::Path, key: &str, value: &str) -> Result<(), LitError> {
+    let (section, field) = key
+        .split_once('.')
+        .ok_or_else(|| LitError::config(format!("Invalid config key: {key}")))?;
+    let mut table = match std::fs::read_to_string(path) {
+        Ok(existing) => toml::from_str::<toml::Value>(&existing)
+            .map_err(|e| LitError::config(format!("Refusing to overwrite malformed config: {e}")))?
+            .as_table()
+            .cloned()
+            .ok_or_else(|| LitError::config("Existing configuration root must be a TOML table"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::map::Map::new(),
+        Err(e) => return Err(LitError::io(format!("Failed to read existing config: {e}"))),
+    };
+    let typed_val = match key {
+        "agent.auto_sign" | "merge.auto_resolve" | "performance.parallel_io" | "lfs.enabled" => {
+            toml::Value::Boolean(matches!(value, "true" | "1"))
+        }
+        "performance.threads" | "performance.auto_pack_threshold" | "performance.lfs_threshold" => {
+            let n: i64 = value
+                .parse()
+                .map_err(|_| LitError::config(format!("Invalid integer for '{key}': {value}")))?;
+            toml::Value::Integer(n)
+        }
+        _ => toml::Value::String(value.to_string()),
+    };
+    let entry = table
+        .entry(section.to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let sub = entry
+        .as_table_mut()
+        .ok_or_else(|| LitError::config(format!("Config section '{section}' is not a table")))?;
+    sub.insert(field.to_string(), typed_val);
+    let content = toml::to_string_pretty(&toml::Value::Table(table))
+        .map_err(|e| LitError::config(format!("Failed to serialize config: {e}")))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| LitError::io(format!("Failed to create config dir: {e}")))?;
+    }
+    std::fs::write(path, content).map_err(|e| LitError::io(format!("Failed to write config: {e}")))
 }

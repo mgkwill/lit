@@ -250,35 +250,46 @@ fn is_windows_drive_path(s: &str) -> bool {
 
 /// Detect SCP-style remote syntax `user@host:path` (including `user@[ipv6]:path`)
 /// when no `/` precedes the host delimiter `:`.
+///
+/// Uses the FIRST `:` before any `/` to split `user_host` from `path`, so paths
+/// containing `@` (e.g. `user@host:a@b/repo`) are still classified as `ScpSsh`.
 fn parse_scp_ssh(raw: &str) -> Option<TypedEndpoint> {
     if is_windows_drive_path(raw) {
         return None;
     }
-    // SCP syntax requires `@` and `:` before any `/`.
     let first_slash = raw.find('/').unwrap_or(raw.len());
     let head = &raw[..first_slash];
-    let (user_part, after_at) = head.rsplit_once('@')?;
-    if user_part.is_empty() || after_at.is_empty() {
+
+    // Find `@` in the portion before any `/`.
+    let (user_part, after_at_head) = head.split_once('@')?;
+    if user_part.is_empty() || after_at_head.is_empty() {
         return None;
     }
-    let user_len = user_part.len();
-    let after_at_full = &raw[user_len + 1..];
 
-    let (host, path) = if let Some(rest) = after_at.strip_prefix('[') {
+    // Handle `user@[ipv6]:path` where the host itself contains colons.
+    let (host, path) = if let Some(rest) = after_at_head.strip_prefix('[') {
         let (ipv6_str, after_bracket) = rest.split_once(']')?;
         if !after_bracket.starts_with(':') {
             return None;
         }
         ipv6_str.parse::<Ipv6Addr>().ok()?;
-        let colon_offset = user_len + 1 + 1 + ipv6_str.len() + 1;
+        let colon_offset = user_part.len() + 1 + 1 + ipv6_str.len() + 1;
         let path = &raw[colon_offset + 1..];
         (ipv6_str.to_string(), path.to_string())
     } else {
-        let (host_str, _) = after_at.split_once(':')?;
+        // Split at the FIRST colon before any `/` so `@` inside `path` cannot hide SSH.
+        let colon_rel = after_at_head.find(':')?;
+        let raw_host = &after_at_head[..colon_rel];
+        // Handle multiple `@` before the colon (e.g. `a@b@host:path`).
+        let host_str = raw_host
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(raw_host);
         if host_str.is_empty() || host_str.chars().any(char::is_whitespace) {
             return None;
         }
-        let (_, path_part) = after_at_full.split_once(':')?;
+        let colon_offset = user_part.len() + 1 + colon_rel;
+        let path_part = &raw[colon_offset + 1..];
         (host_str.to_string(), path_part.to_string())
     };
 
@@ -560,19 +571,29 @@ impl TypedEndpoint {
                     });
                 }
                 "file" => {
-                    // Reject query/fragment on file URLs when interpreting the path.
+                    // Reject query/fragment on file URLs when interpreting the path,
+                    // and strip any embedded userinfo from the authority so credentials
+                    // are never emitted into audit logs or errors.
                     let (without_qf, _) = strip_query_and_fragment(after_scheme);
                     let (host, raw_path) = if without_qf.starts_with('/') {
                         (None, without_qf)
                     } else if let Some(slash) = without_qf.find('/') {
-                        let h = &without_qf[..slash];
-                        let h_opt = if h.is_empty() || h.eq_ignore_ascii_case("localhost") {
+                        let authority = &without_qf[..slash];
+                        if authority.contains('@') {
+                            return Err("Credentials are not allowed in file:// URLs".to_string());
+                        }
+                        let h_opt = if authority.is_empty()
+                            || authority.eq_ignore_ascii_case("localhost")
+                        {
                             None
                         } else {
-                            Some(h.to_string())
+                            Some(authority.to_string())
                         };
                         (h_opt, &without_qf[slash..])
                     } else {
+                        if without_qf.contains('@') {
+                            return Err("Credentials are not allowed in file:// URLs".to_string());
+                        }
                         (Some(without_qf.to_string()), "")
                     };
                     let decoded_path = percent_decode_path(raw_path);
@@ -774,7 +795,8 @@ impl TypedEndpoint {
                 )
             }
             TypedEndpoint::ScpSsh { host, path, .. } => {
-                format!("<redacted>@{}:{path}", format_host(host))
+                let (clean_path, _) = strip_query_and_fragment(path);
+                format!("<redacted>@{}:{clean_path}", format_host(host))
             }
             TypedEndpoint::LitProtocol {
                 host,
@@ -896,6 +918,22 @@ impl EffectivePolicy {
         } else {
             trusted.allowed_hosts.clone()
         };
+        // Resolve a single consistent audit log path across network and airgap configs.
+        let airgap_custom_path = airgap
+            .audit_log_path
+            .as_deref()
+            .filter(|p| !p.ends_with("airgap_audit.log"));
+        let network_is_default = matches!(
+            network.audit_log_path.as_deref(),
+            None | Some("~/.lit/audit.log")
+        );
+        let audit_log_path = if network_is_default {
+            airgap_custom_path
+                .map(str::to_string)
+                .or_else(|| network.audit_log_path.clone())
+        } else {
+            network.audit_log_path.clone()
+        };
         Self {
             airgap_enabled,
             airgap_strict_mode,
@@ -906,7 +944,7 @@ impl EffectivePolicy {
             allowed_hosts,
             allow_loopback: trusted.allow_loopback && network.allow_loopback,
             audit_log: trusted.audit_log,
-            audit_log_path: network.audit_log_path.clone(),
+            audit_log_path,
             airgap_audit_log: airgap.audit_log,
         }
     }
@@ -1124,7 +1162,20 @@ pub fn enforce_endpoint_policy(
                     }
                 }
             }
-            TypedEndpoint::LocalPath { .. } => {}
+            TypedEndpoint::LocalPath { path } => {
+                // Fail closed if an endpoint could be interpreted as SSH by legacy dispatchers.
+                if crate::network::ssh::is_ssh_url(path) {
+                    let msg = "AIRGAP MODE: Ambiguous SSH-like endpoint is blocked in airgap mode."
+                        .to_string();
+                    audit_event("AIRGAP_DENIED", "blocked ambiguous SSH-like endpoint");
+                    return Err(LitError::structured(
+                        ErrorCode::TransportDenied,
+                        msg.clone(),
+                        msg,
+                        false,
+                    ));
+                }
+            }
         }
 
         // Write sanitized airgap access event to the hardened audit log (only if configured).
@@ -1155,9 +1206,23 @@ pub fn enforce_endpoint_policy(
     } else if matches!(endpoint, TypedEndpoint::LitProtocol { .. }) {
         // Non-airgap: lit:// URLs are always constrained by NetworkValidator.
         let validator = NetworkValidator::from_config(policy.network_config());
-        validator
-            .validate_endpoint(endpoint)
-            .map_err(|e| LitError::structured(ErrorCode::TransportDenied, e.clone(), e, false))?;
+        validator.validate_endpoint(endpoint).map_err(|e| {
+            if e.starts_with("Failed to ") || e.starts_with("Audit ") {
+                LitError::structured(
+                    ErrorCode::IoError,
+                    "Failed to record network audit log entry",
+                    e,
+                    false,
+                )
+            } else {
+                let public = if e.contains("CIDR") {
+                    "Invalid network policy CIDR configuration in ~/.litconfig".to_string()
+                } else {
+                    e.clone()
+                };
+                LitError::structured(ErrorCode::TransportDenied, public, e, false)
+            }
+        })?;
     }
 
     let normalized_path = match endpoint {
@@ -1332,6 +1397,34 @@ mod tests {
     }
 
     #[test]
+    fn parses_scp_with_at_in_path() {
+        let ep = TypedEndpoint::parse("user@host:a@b/repo.lit").unwrap();
+        assert_eq!(
+            ep,
+            TypedEndpoint::ScpSsh {
+                user: Some("user".into()),
+                host: "host".into(),
+                path: "a@b/repo.lit".into(),
+                raw: "user@host:a@b/repo.lit".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_file_url_credentials_and_sanitizes_scp_query() {
+        assert!(TypedEndpoint::parse("file://alice:secret@host/repo").is_err());
+        let file_sanitized = sanitize_url_for_audit("file://alice:secret@host/repo?token=xyz#frag");
+        assert!(!file_sanitized.contains("secret"));
+        assert!(!file_sanitized.contains("xyz"));
+        assert!(!file_sanitized.contains("frag"));
+
+        let scp_sanitized = sanitize_url_for_audit("alice@host:org/repo?token=xyz#frag");
+        assert!(!scp_sanitized.contains("alice"));
+        assert!(!scp_sanitized.contains("xyz"));
+        assert!(!scp_sanitized.contains("frag"));
+    }
+
+    #[test]
     fn sanitizes_credentials_and_query_strings() {
         let s = sanitize_url_for_audit("https://alice:supersecret@example.com/repo?token=xyz#frag");
         assert!(!s.contains("supersecret"));
@@ -1351,13 +1444,18 @@ mod tests {
             audit_log: false,
             ..Default::default()
         };
-        let policy = EffectivePolicy::from_parts(
-            &TrustedPolicy::default(),
-            &airgap,
-            &NetworkConfig::default(),
-        );
+        let trusted = TrustedPolicy {
+            audit_log: false,
+            ..Default::default()
+        };
+        let network = NetworkConfig {
+            audit_log: false,
+            ..Default::default()
+        };
+        let policy = EffectivePolicy::from_parts(&trusted, &airgap, &network);
         for url in [
             "git@github.com:org/repo.git",
+            "user@host:a@b/repo.git",
             "git@evil.com:file:///local/path",
             "ssh://git@github.com/org/repo.git",
             "git+https://github.com/org/repo.git",

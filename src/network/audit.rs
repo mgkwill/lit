@@ -144,11 +144,33 @@ impl AuditLog {
 
         let signing_key = get_or_create_signing_key(&key_path)?;
 
-        // If the target path is a pre-migration legacy v1 pipe-delimited log
-        // (and NOT a corrupted v2 JSONL log), preserve it untouched and route
-        // hash-chained v2 entries to the companion `<stem>.v2.log` file.
-        if is_pure_legacy_v1_log(&log_path, &signing_key) {
-            log_path = companion_v2_log_path(&log_path);
+        // Always prefer an existing companion `.v2.log` so archiving or emptying
+        // a legacy v1 file never silently abandons migrated v2 history.
+        let v2_path = companion_v2_log_path(&log_path);
+        match inspect_regular_file(&v2_path)? {
+            FileInspection::Exists(_) => {
+                // Reject ambiguous split history if original log also contains v2 records.
+                if let FileInspection::Exists(meta) = inspect_regular_file(&log_path)? {
+                    if meta.len() > 0 && !is_pure_legacy_v1_log(&log_path, &signing_key) {
+                        return Err(format!(
+                            "Ambiguous audit history: both '{}' and '{}' contain non-legacy records",
+                            log_path.display(),
+                            v2_path.display()
+                        ));
+                    }
+                }
+                log_path = v2_path;
+            }
+            FileInspection::Missing => {
+                // If the target path is a pre-migration legacy v1 pipe-delimited log
+                // (and NOT a corrupted v2 JSONL log), preserve it untouched and route
+                // hash-chained v2 entries to the companion `<stem>.v2.log` file.
+                if matches!(inspect_regular_file(&log_path)?, FileInspection::Exists(_))
+                    && is_pure_legacy_v1_log(&log_path, &signing_key)
+                {
+                    log_path = v2_path;
+                }
+            }
         }
 
         Ok(AuditLog {
@@ -199,7 +221,7 @@ impl AuditLog {
             .open(&self.log_path)
             .map_err(|e| format!("Failed to open log file: {}", e))?;
 
-        let _file_lock = FileLock::exclusive(&file)?;
+        let _file_lock = lock_exclusive(&file, &self.log_path)?;
 
         let mut content = String::new();
         file.seek(SeekFrom::Start(0))
@@ -228,6 +250,14 @@ impl AuditLog {
                     "Audit log tail has unsupported version {}; refusing to append",
                     last_entry.version
                 ));
+            }
+            let stored_mac = hex::decode(&last_entry.entry_mac).map_err(|_| {
+                "Audit log tail has invalid entry_mac encoding; refusing to append".to_string()
+            })?;
+            if !verify_entry_mac(&self.signing_key, &last_entry, &stored_mac)? {
+                return Err(
+                    "Audit log tail failed HMAC verification; refusing to append".to_string(),
+                );
             }
             (last_entry.seq, last_entry.entry_mac)
         };
@@ -293,20 +323,107 @@ impl AuditLog {
             None => Self::signing_key_path()?,
         };
         let legacy_boundary = check_legacy_boundary(&log_path);
+        let v2_path = companion_v2_log_path(&log_path);
 
-        if !log_path.exists() {
-            return Ok(VerificationResult {
-                state: LogState::Missing,
-                log_path,
-                total_entries: 0,
-                valid_entries: 0,
-                invalid_entries: vec![],
-                legacy_boundary,
-            });
+        let v2_inspection = inspect_regular_file(&v2_path)?;
+        let primary_inspection = inspect_regular_file(&log_path)?;
+
+        // Always inspect companion `.v2.log` when present, even if the original
+        // legacy v1 log was archived, emptied, or removed.
+        if let FileInspection::Exists(v2_meta) = v2_inspection {
+            if v2_meta.len() == 0 {
+                if let FileInspection::Exists(p_meta) = &primary_inspection {
+                    if p_meta.len() > 0 {
+                        let key_info = inspect_regular_file(&key_path)?;
+                        if !matches!(key_info, FileInspection::Exists(_)) {
+                            return Err(
+                                "Audit log exists and is non-empty, but signing key is missing; cannot verify integrity"
+                                    .to_string(),
+                            );
+                        }
+                        let signing_key = read_signing_key(&key_path)?;
+                        if !is_pure_legacy_v1_log(&log_path, &signing_key) {
+                            return Err(format!(
+                                "Ambiguous audit history: '{}' is non-legacy while companion '{}' also exists",
+                                log_path.display(),
+                                v2_path.display()
+                            ));
+                        }
+                        let v1_count = fs::read_to_string(&log_path)
+                            .map_err(|e| format!("Failed to read legacy audit log: {}", e))?
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .count();
+                        return Ok(VerificationResult {
+                            state: LogState::Empty,
+                            log_path: v2_path,
+                            total_entries: 0,
+                            valid_entries: 0,
+                            invalid_entries: vec![],
+                            legacy_boundary: merge_v1_boundary(
+                                legacy_boundary,
+                                &log_path,
+                                v1_count,
+                            ),
+                        });
+                    }
+                }
+                return Ok(VerificationResult {
+                    state: LogState::Empty,
+                    log_path: v2_path,
+                    total_entries: 0,
+                    valid_entries: 0,
+                    invalid_entries: vec![],
+                    legacy_boundary,
+                });
+            }
+
+            if !matches!(inspect_regular_file(&key_path)?, FileInspection::Exists(_)) {
+                return Err(
+                    "Audit log exists and is non-empty, but signing key is missing; cannot verify integrity"
+                        .to_string(),
+                );
+            }
+            let signing_key = read_signing_key(&key_path)?;
+            let mut result = verify_with_key(&v2_path, &signing_key, legacy_boundary)?;
+            if let FileInspection::Exists(p_meta) = primary_inspection {
+                if p_meta.len() > 0 {
+                    if is_pure_legacy_v1_log(&log_path, &signing_key) {
+                        let v1_count = fs::read_to_string(&log_path)
+                            .map_err(|e| format!("Failed to read legacy audit log: {}", e))?
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .count();
+                        result.legacy_boundary =
+                            merge_v1_boundary(result.legacy_boundary.take(), &log_path, v1_count);
+                    } else {
+                        result.invalid_entries.push((
+                            0,
+                            format!(
+                                "Legacy audit log '{}' failed HMAC verification or contains non-legacy entries alongside '{}'",
+                                log_path.display(),
+                                v2_path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+            return Ok(result);
         }
 
-        let meta =
-            fs::metadata(&log_path).map_err(|e| format!("Failed to inspect audit log: {}", e))?;
+        let meta = match primary_inspection {
+            FileInspection::Missing => {
+                return Ok(VerificationResult {
+                    state: LogState::Missing,
+                    log_path,
+                    total_entries: 0,
+                    valid_entries: 0,
+                    invalid_entries: vec![],
+                    legacy_boundary,
+                });
+            }
+            FileInspection::Exists(meta) => meta,
+        };
         if meta.len() == 0 {
             return Ok(VerificationResult {
                 state: LogState::Empty,
@@ -318,7 +435,7 @@ impl AuditLog {
             });
         }
 
-        if !key_path.exists() {
+        if !matches!(inspect_regular_file(&key_path)?, FileInspection::Exists(_)) {
             return Err(
                 "Audit log exists and is non-empty, but signing key is missing; cannot verify integrity"
                     .to_string(),
@@ -331,39 +448,33 @@ impl AuditLog {
                 .lines()
                 .filter(|l| !l.trim().is_empty())
                 .count();
-            let v2_path = companion_v2_log_path(&log_path);
-            let mut result = if v2_path.exists() {
-                verify_with_key(&v2_path, &signing_key, legacy_boundary)?
-            } else {
-                VerificationResult {
-                    state: LogState::Empty,
-                    log_path: v2_path,
-                    total_entries: 0,
-                    valid_entries: 0,
-                    invalid_entries: vec![],
-                    legacy_boundary,
-                }
-            };
-            let v1_note = format!(
-                "Legacy v1 HMAC audit log detected at {} ({v1_count} verified line(s), no hash chaining); \
-                 preserved separate from v2 log.",
-                log_path.display()
-            );
-            result.legacy_boundary = Some(match result.legacy_boundary.take() {
-                Some(existing) => LegacyAuditInfo {
-                    path: existing.path,
-                    entries: existing.entries + v1_count,
-                    message: format!("{} {}", existing.message, v1_note),
-                },
-                None => LegacyAuditInfo {
-                    path: log_path.display().to_string(),
-                    entries: v1_count,
-                    message: v1_note,
-                },
+            return Ok(VerificationResult {
+                state: LogState::Empty,
+                log_path: v2_path,
+                total_entries: 0,
+                valid_entries: 0,
+                invalid_entries: vec![],
+                legacy_boundary: merge_v1_boundary(legacy_boundary, &log_path, v1_count),
             });
-            return Ok(result);
         }
         verify_with_key(&log_path, &signing_key, legacy_boundary)
+    }
+
+    /// Resolve the active configured audit log path (CLI override > network config
+    /// > non-legacy airgap config > default `~/.lit/audit.log`).
+    pub fn configured_log_path(override_path: Option<&str>) -> Result<PathBuf, String> {
+        if let Some(path) = override_path {
+            return Ok(PathBuf::from(shellexpand::tilde(path).as_ref()));
+        }
+        let net_path = crate::network::NetworkConfig::load()?.audit_log_path;
+        let airgap_custom = crate::network::AirgapConfig::load()?
+            .audit_log_path
+            .filter(|p| !p.ends_with("airgap_audit.log"));
+        let selected = match net_path.as_deref() {
+            None | Some("~/.lit/audit.log") => airgap_custom.or(net_path),
+            Some(_) => net_path,
+        };
+        resolve_log_path(selected.as_deref())
     }
 
     /// Get default log path (`~/.lit/audit.log`).
@@ -436,10 +547,61 @@ fn is_pure_legacy_v1_log(path: &Path, signing_key: &[u8]) -> bool {
     true
 }
 
+enum FileInspection {
+    Missing,
+    Exists(fs::Metadata),
+}
+
+fn inspect_regular_file(path: &Path) -> Result<FileInspection, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(FileInspection::Exists(meta)),
+        Ok(_) => Err(format!(
+            "Audit path '{}' is not a regular file",
+            path.display()
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(FileInspection::Missing),
+        Err(e) => Err(format!(
+            "Failed to inspect audit path '{}': {}",
+            path.display(),
+            e
+        )),
+    }
+}
+
+fn merge_v1_boundary(
+    existing: Option<LegacyAuditInfo>,
+    v1_path: &Path,
+    v1_count: usize,
+) -> Option<LegacyAuditInfo> {
+    let v1_note = format!(
+        "Legacy v1 HMAC audit log detected at {} ({v1_count} verified line(s), no hash chaining); \
+         preserved separate from v2 log.",
+        v1_path.display()
+    );
+    Some(match existing {
+        Some(ex) => LegacyAuditInfo {
+            path: ex.path,
+            entries: ex.entries + v1_count,
+            message: format!("{} {}", ex.message, v1_note),
+        },
+        None => LegacyAuditInfo {
+            path: v1_path.display().to_string(),
+            entries: v1_count,
+            message: v1_note,
+        },
+    })
+}
+
 fn check_legacy_boundary(log_path: &Path) -> Option<LegacyAuditInfo> {
     let default_log = AuditLog::default_log_path().ok()?;
     let legacy_path = AuditLog::legacy_airgap_log_path().ok()?;
-    if log_path != default_log || !legacy_path.exists() {
+    if log_path != default_log {
+        return None;
+    }
+    if !matches!(
+        inspect_regular_file(&legacy_path),
+        Ok(FileInspection::Exists(_))
+    ) {
         return None;
     }
     let content = fs::read_to_string(&legacy_path).ok()?;
@@ -459,7 +621,7 @@ fn verify_with_key(
     signing_key: &[u8],
     legacy_boundary: Option<LegacyAuditInfo>,
 ) -> Result<VerificationResult, String> {
-    if !log_path.exists() {
+    if matches!(inspect_regular_file(log_path)?, FileInspection::Missing) {
         return Ok(VerificationResult {
             state: LogState::Missing,
             log_path: log_path.to_path_buf(),
@@ -476,7 +638,7 @@ fn verify_with_key(
         .read(true)
         .open(log_path)
         .map_err(|e| format!("Failed to open log file: {}", e))?;
-    let _file_lock = FileLock::shared(&file)?;
+    let _file_lock = lock_shared(&file, log_path)?;
 
     let mut content = String::new();
     file.read_to_string(&mut content)
@@ -763,16 +925,75 @@ impl Drop for FileLock {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-struct FileLock;
+struct FileLock {
+    lock_path: PathBuf,
+}
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl FileLock {
-    fn exclusive(_file: &File) -> Result<Self, String> {
-        Ok(Self)
+    fn acquire(lock_path: PathBuf) -> Result<Self, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Ok(Self { lock_path }),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "Timed out waiting for audit log lock '{}'",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to create audit log lock '{}': {}",
+                        lock_path.display(),
+                        e
+                    ));
+                }
+            }
+        }
     }
-    fn shared(_file: &File) -> Result<Self, String> {
-        Ok(Self)
+
+    fn exclusive_path(log_path: &Path) -> Result<Self, String> {
+        Self::acquire(log_path.with_extension("lock"))
     }
+
+    fn shared_path(log_path: &Path) -> Result<Self, String> {
+        Self::acquire(log_path.with_extension("lock"))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn lock_exclusive(file: &File, _log_path: &Path) -> Result<FileLock, String> {
+    FileLock::exclusive(file)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn lock_shared(file: &File, _log_path: &Path) -> Result<FileLock, String> {
+    FileLock::shared(file)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn lock_exclusive(_file: &File, log_path: &Path) -> Result<FileLock, String> {
+    FileLock::exclusive_path(log_path)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn lock_shared(_file: &File, log_path: &Path) -> Result<FileLock, String> {
+    FileLock::shared_path(log_path)
 }
 
 #[cfg(test)]
@@ -890,9 +1111,74 @@ mod tests {
             )
             .unwrap();
         let raw = fs::read_to_string(&log_path).unwrap();
-        assert!(!raw.contains("topsecret"));
-        assert!(!raw.contains("abc"));
+        let entry: AuditEntry = serde_json::from_str(raw.trim()).unwrap();
+        assert!(!entry.action.contains("topsecret"));
+        assert!(!entry.action.contains("abc"));
+        assert!(entry.target.is_none());
         assert!(audit.verify().unwrap().is_valid());
+    }
+
+    #[test]
+    fn test_inaccessible_path_fails_verification() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let regular_file = temp_dir.path().join("not_a_dir");
+        fs::write(&regular_file, "x").unwrap();
+        let impossible = regular_file.join("audit.log");
+        let key_path = temp_dir.path().join("audit.key");
+        let res = AuditLog::verify_readonly(Some(impossible.to_str().unwrap()), Some(&key_path));
+        assert!(res.is_err(), "Inaccessible audit path must fail closed");
+    }
+
+    #[test]
+    fn test_archived_legacy_v1_retains_v2_history() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let legacy_path = temp_dir.path().join("audit.log");
+        let key_path = temp_dir.path().join("audit.key");
+
+        let key = get_or_create_signing_key(&key_path).unwrap();
+        let payload = "2026-01-01T00:00:00Z | NETWORK_ACCESS | lit://192.168.1.1/repo";
+        let mut mac = HmacSha256::new_from_slice(&key).unwrap();
+        mac.update(payload.as_bytes());
+        let v1_line = format!("{payload} | {}\n", hex::encode(mac.finalize().into_bytes()));
+        fs::write(&legacy_path, &v1_line).unwrap();
+
+        let audit = AuditLog::with_key_path(&legacy_path, &key_path).unwrap();
+        audit.log("TEST", "entry one").unwrap();
+
+        // Archive/remove the original legacy v1 file; v2 history must still be selected.
+        fs::remove_file(&legacy_path).unwrap();
+        let verified =
+            AuditLog::verify_readonly(Some(legacy_path.to_str().unwrap()), Some(&key_path))
+                .unwrap();
+        assert!(verified.is_valid());
+        assert_eq!(verified.total_entries, 1);
+
+        // Appending after archival must continue the existing .v2.log chain.
+        let audit2 = AuditLog::with_key_path(&legacy_path, &key_path).unwrap();
+        assert_eq!(audit2.log_path(), temp_dir.path().join("audit.v2.log"));
+        audit2.log("TEST", "entry two").unwrap();
+        let verified2 =
+            AuditLog::verify_readonly(Some(legacy_path.to_str().unwrap()), Some(&key_path))
+                .unwrap();
+        assert!(verified2.is_valid());
+        assert_eq!(verified2.total_entries, 2);
+    }
+
+    #[test]
+    fn test_append_rejects_corrupted_tail_mac() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_path = temp_dir.path().join("audit.log");
+        let key_path = temp_dir.path().join("audit.key");
+        let audit = AuditLog::with_key_path(&log_path, &key_path).unwrap();
+        audit.log("TEST", "good entry").unwrap();
+
+        let raw = fs::read_to_string(&log_path).unwrap();
+        let mut entry: AuditEntry = serde_json::from_str(raw.trim()).unwrap();
+        entry.action = "tampered entry".to_string();
+        let bad = format!("{}\n", serde_json::to_string(&entry).unwrap());
+        fs::write(&log_path, bad).unwrap();
+
+        assert!(audit.log("TEST", "second").is_err());
     }
 
     #[cfg(unix)]

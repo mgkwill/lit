@@ -156,8 +156,15 @@ impl NetworkValidator {
             return self.validate_ip(&ip);
         }
 
-        if host.eq_ignore_ascii_case("localhost") && self.config.allow_loopback {
-            return Ok(());
+        if host.eq_ignore_ascii_case("localhost") {
+            return if self.config.allow_loopback {
+                Ok(())
+            } else {
+                Err(
+                    "Loopback host 'localhost' is disabled by policy (allow_loopback = false)"
+                        .to_string(),
+                )
+            };
         }
 
         if self
@@ -192,8 +199,15 @@ impl NetworkValidator {
 
     /// Validate an IPv4 address against loopback policy and CIDR ranges.
     fn validate_ipv4(&self, ip: &Ipv4Addr) -> Result<(), String> {
-        if ip.is_loopback() && self.config.allow_loopback {
-            return Ok(());
+        if ip.is_loopback() {
+            return if self.config.allow_loopback {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Loopback IP address '{}' is disabled by policy (allow_loopback = false)",
+                    ip
+                ))
+            };
         }
         for network in &self.config.allowed_networks {
             if self.ipv4_in_cidr(ip, network)? {
@@ -210,8 +224,15 @@ impl NetworkValidator {
 
     /// Validate an IPv6 address against loopback policy and IPv6 CIDR ranges.
     fn validate_ipv6(&self, ip: &Ipv6Addr) -> Result<(), String> {
-        if ip.is_loopback() && self.config.allow_loopback {
-            return Ok(());
+        if ip.is_loopback() {
+            return if self.config.allow_loopback {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Loopback IP address '{}' is disabled by policy (allow_loopback = false)",
+                    ip
+                ))
+            };
         }
         for network in &self.config.allowed_networks {
             if self.ipv6_in_cidr(ip, network)? {

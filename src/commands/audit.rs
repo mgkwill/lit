@@ -5,7 +5,17 @@ use crate::network::audit::AuditLog;
 use crate::response::{AuditInvalidEntry, AuditVerifyResponse, LegacyAuditSummary};
 
 pub fn verify(log_path: Option<String>) -> Result<AuditVerifyResponse, LitError> {
-    let result = AuditLog::verify_readonly(log_path.as_deref(), None)
+    let resolved = AuditLog::configured_log_path(log_path.as_deref())
+        .map_err(|e| LitError::structured(ErrorCode::ConfigError, e.clone(), e, false))?;
+    let resolved_str = resolved.to_str().ok_or_else(|| {
+        LitError::structured(
+            ErrorCode::ConfigError,
+            "Configured audit log path is not valid UTF-8",
+            "Configured audit log path is not valid UTF-8",
+            false,
+        )
+    })?;
+    let result = AuditLog::verify_readonly(Some(resolved_str), None)
         .map_err(|e| LitError::structured(ErrorCode::CryptoError, e.clone(), e, false))?;
 
     let valid = result.is_valid();
