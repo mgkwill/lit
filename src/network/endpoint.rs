@@ -1031,7 +1031,7 @@ pub fn enforce_endpoint_policy(
     // Helper to record sanitized audit events via the hardened hash-chained log.
     let audit_event = |event_type: &str, action: &str| {
         if policy.audit_log || policy.airgap_audit_log {
-            if let Ok(audit) = AuditLog::new(policy.audit_log_path.as_deref()) {
+            if let Ok(audit) = AuditLog::open_configured(policy.audit_log_path.as_deref()) {
                 let _ = audit.log_structured(event_type, action, Some(&sanitized));
             }
         }
@@ -1198,26 +1198,19 @@ pub fn enforce_endpoint_policy(
 
         // Write sanitized airgap access event to the hardened audit log (only if configured).
         if policy.airgap_audit_log {
-            if let Some(ref p) = policy.audit_log_path {
-                AuditLog::check_no_competing_default_history(Path::new(
-                    shellexpand::tilde(p).as_ref(),
-                ))
-                .map_err(|e| {
-                    LitError::structured(
+            let audit = AuditLog::open_configured(policy.audit_log_path.as_deref()).map_err(|e| {
+                let (code, public) = if e.starts_with("Ambiguous audit history") {
+                    (
                         ErrorCode::ConfigError,
                         "Ambiguous audit history: default audit log contains entries while a different audit_log_path is configured.",
-                        e,
-                        false,
                     )
-                })?;
-            }
-            let audit = AuditLog::new(policy.audit_log_path.as_deref()).map_err(|e| {
-                LitError::structured(
-                    ErrorCode::IoError,
-                    "Failed to record audit log entry",
-                    e,
-                    false,
-                )
+                } else {
+                    (
+                        ErrorCode::IoError,
+                        "Failed to open audit log (check audit_log_path and permissions).",
+                    )
+                };
+                LitError::structured(code, public, e, false)
             })?;
             audit
                 .log_structured(

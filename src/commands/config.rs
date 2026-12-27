@@ -60,7 +60,7 @@ impl LoadedConfigView {
                 Some(self.network.audit_log_path.clone().unwrap_or_default())
             }
             "security.audit_log_path" => Some(
-                crate::network::audit::AuditLog::configured_log_path(None)
+                crate::network::audit::AuditLog::select_configured_log_path(None)
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| self.network.audit_log_path.clone().unwrap_or_default()),
             ),

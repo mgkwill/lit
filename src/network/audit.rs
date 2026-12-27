@@ -122,6 +122,23 @@ impl AuditLog {
         Self::with_key_path_inner(log_path, key_path)
     }
 
+    /// Production writer entry point: normalizes `~/.lit/audit.v2.log` to the
+    /// default history pair (`~/.lit/audit.log` + `.v2.log`) and enforces
+    /// `check_no_competing_default_history` consistently across all writers.
+    pub fn open_configured(log_path: Option<&str>) -> Result<Self, String> {
+        let raw_resolved = resolve_log_path(log_path)?;
+        let default_log = Self::default_log_path()?;
+        let default_v2 = companion_v2_log_path(&default_log);
+        let resolved = if raw_resolved == default_v2 {
+            default_log
+        } else {
+            raw_resolved
+        };
+        Self::check_no_competing_default_history(&resolved)?;
+        let key_path = Self::signing_key_path()?;
+        Self::with_key_path_inner(resolved, key_path)
+    }
+
     /// Create or load an audit log with an explicit signing key path (useful for
     /// isolated tests and custom deployments).
     pub fn with_key_path(log_path: &Path, key_path: &Path) -> Result<Self, String> {
@@ -417,11 +434,8 @@ impl AuditLog {
                     } else {
                         result.invalid_entries.push((
                             0,
-                            format!(
-                                "Legacy audit log '{}' failed HMAC verification or contains non-legacy entries alongside '{}'",
-                                log_path.display(),
-                                v2_path.display()
-                            ),
+                            "Legacy audit log failed HMAC verification or contains non-legacy entries alongside companion v2 log"
+                                .to_string(),
                         ));
                     }
                 }
@@ -478,9 +492,9 @@ impl AuditLog {
         verify_with_key(&log_path, &signing_key, legacy_boundary)
     }
 
-    /// Resolve the active configured audit log path (CLI override > network config
-    /// > non-legacy airgap config > default `~/.lit/audit.log`).
-    pub fn configured_log_path(override_path: Option<&str>) -> Result<PathBuf, String> {
+    /// Pure configured audit log path selection (no competing-history inspection),
+    /// so `lit config get` never misreports a different path due to inspection errors.
+    pub fn select_configured_log_path(override_path: Option<&str>) -> Result<PathBuf, String> {
         if let Some(path) = override_path {
             return Ok(PathBuf::from(shellexpand::tilde(path).as_ref()));
         }
@@ -493,22 +507,50 @@ impl AuditLog {
             Some(_) => net_path,
         };
         let resolved = resolve_log_path(selected.as_deref())?;
-        // Only check competing default history when using the configured path
-        // (an explicit `--log` override is the documented way to inspect one file).
-        Self::check_no_competing_default_history(&resolved)?;
+        // Treat `~/.lit/audit.v2.log` as part of the default history pair so we
+        // never derive `audit.v2.v2.log` or abandon `~/.lit/audit.log`.
+        let default_log = Self::default_log_path()?;
+        let default_v2 = companion_v2_log_path(&default_log);
+        if resolved == default_v2 {
+            Ok(default_log)
+        } else {
+            Ok(resolved)
+        }
+    }
+
+    /// Resolve the active configured audit log path (CLI override, then network config,
+    /// then non-legacy airgap config, then default `~/.lit/audit.log`), enforcing
+    /// competing-default-history checks when using the configured path.
+    pub fn configured_log_path(override_path: Option<&str>) -> Result<PathBuf, String> {
+        let resolved = Self::select_configured_log_path(override_path)?;
+        if override_path.is_none() {
+            Self::check_no_competing_default_history(&resolved)?;
+        }
         Ok(resolved)
     }
 
     /// Strict fail-closed check: when using a custom configured audit path distinct
-    /// from `~/.lit/audit.log` and `~/.lit/audit.v2.log`, refuse if either default
-    /// candidate is non-empty, non-regular (e.g. symlink), or unreadable.
+    /// from `~/.lit/audit.log`, refuse if either default candidate is non-empty,
+    /// non-regular (e.g. symlink), or unreadable.
     pub fn check_no_competing_default_history(resolved: &Path) -> Result<(), String> {
         let default_log = Self::default_log_path()?;
-        let default_v2 = companion_v2_log_path(&default_log);
-        if resolved == default_log || resolved == default_v2 {
+        Self::check_no_competing_default_history_at(&default_log, resolved)
+    }
+
+    fn check_no_competing_default_history_at(
+        default_log: &Path,
+        resolved: &Path,
+    ) -> Result<(), String> {
+        if resolved == default_log {
             return Ok(());
         }
-        for candidate in [&default_log, &default_v2] {
+        let default_v2 = companion_v2_log_path(default_log);
+        let candidates: &[&Path] = if resolved == default_v2 {
+            &[default_log]
+        } else {
+            &[default_log, &default_v2]
+        };
+        for candidate in candidates {
             match inspect_regular_file(candidate)? {
                 FileInspection::Missing => {}
                 FileInspection::Exists(meta) if meta.len() > 0 => {
@@ -1260,16 +1302,28 @@ mod tests {
     #[test]
     fn test_competing_default_symlink_fails_closed() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let custom_home = temp_dir.path().join("home");
-        let lit_dir = custom_home.join(".lit");
+        let lit_dir = temp_dir.path().join(".lit");
         fs::create_dir_all(&lit_dir).unwrap();
         let target = temp_dir.path().join("real.log");
         fs::write(&target, "").unwrap();
-        let symlink = lit_dir.join("audit.log");
-        std::os::unix::fs::symlink(&target, &symlink).unwrap();
+        let default_log = lit_dir.join("audit.log");
+        let custom_log = temp_dir.path().join("custom.log");
+        let default_v2 = companion_v2_log_path(&default_log);
+        std::os::unix::fs::symlink(&target, &default_log).unwrap();
 
-        // Directly inspect via helper logic mirroring check_no_competing_default_history.
-        assert!(inspect_regular_file(&symlink).is_err());
+        // Symlink at default_log must fail competing-history guard for BOTH custom_log and default_v2.
+        assert!(
+            AuditLog::check_no_competing_default_history_at(&default_log, &custom_log).is_err()
+        );
+        assert!(
+            AuditLog::check_no_competing_default_history_at(&default_log, &default_v2).is_err()
+        );
+        // Populated default_log must also fail guard when caller targets default_v2 directly.
+        fs::remove_file(&default_log).unwrap();
+        fs::write(&default_log, "existing").unwrap();
+        assert!(
+            AuditLog::check_no_competing_default_history_at(&default_log, &default_v2).is_err()
+        );
     }
 
     #[cfg(unix)]

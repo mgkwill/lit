@@ -289,7 +289,7 @@ impl AirgapValidator {
             Some(p) if is_legacy_airgap_log_path(p) => None, // Keep actual legacy file separate.
             other => other,
         };
-        let audit = AuditLog::new(log_path)?;
+        let audit = AuditLog::open_configured(log_path)?;
         audit.log_structured(
             "AIRGAP_TRANSPORT",
             &format!("allowed {:?}", transport_type),

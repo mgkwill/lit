@@ -306,7 +306,7 @@ impl NetworkValidator {
     fn log_access(&self, sanitized_url: &str) -> Result<(), String> {
         if self.config.audit_log {
             let audit_path = self.config.audit_log_path.as_deref();
-            let audit = AuditLog::new(audit_path)?;
+            let audit = AuditLog::open_configured(audit_path)?;
             audit.log_structured(
                 "NETWORK_ACCESS",
                 "allowed lit:// endpoint",
