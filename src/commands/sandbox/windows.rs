@@ -569,9 +569,10 @@ pub(super) fn execute_with_job_object(
 
     let stdout_res = stdout_rx.recv_timeout(Duration::from_millis(500));
     let stderr_res = stderr_rx.recv_timeout(Duration::from_millis(500));
-    let output_complete = stdout_res.is_ok() && stderr_res.is_ok();
-    let stdout = stdout_res.unwrap_or_default();
-    let stderr = stderr_res.unwrap_or_default();
+    let output_complete = stdout_res.as_ref().is_ok_and(|r| r.reached_eof)
+        && stderr_res.as_ref().is_ok_and(|r| r.reached_eof);
+    let stdout = stdout_res.map(|r| r.bytes).unwrap_or_default();
+    let stderr = stderr_res.map(|r| r.bytes).unwrap_or_default();
     drop(job);
 
     Ok(super::CommandOutcome {

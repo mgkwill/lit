@@ -108,21 +108,9 @@ fn migrate(source: &Path, destination: &Path) -> Result<Response, LitError> {
 
     let receipt = fingerprint(&source)?;
     let intent = serde_json::to_vec(&receipt).map_err(|error| LitError::io(error.to_string()))?;
-    let legacy_intent = if source
-        .join(".lit/index.cache")
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file())
-    {
-        Some(
-            serde_json::to_vec(&fingerprint_with_cache(&source, true)?)
-                .map_err(|error| LitError::io(error.to_string()))?,
-        )
-    } else {
-        None
-    };
     let stage = parent.join(format!(".lit-migration-{}", path_digest(&destination)));
     separate(&source, &stage)?;
-    prepare_stage(&stage, &intent, legacy_intent.as_deref())?;
+    prepare_stage(&source, &stage, &intent)?;
     let copy = stage.join("repository");
 
     // A previous process can leave a partial copy. Rebuild it from the pinned
@@ -287,11 +275,7 @@ fn fingerprint_with_cache(source: &Path, include_index_cache: bool) -> Result<Re
     })
 }
 
-fn prepare_stage(
-    stage: &Path,
-    intent: &[u8],
-    legacy_intent: Option<&[u8]>,
-) -> Result<(), LitError> {
+fn prepare_stage(source: &Path, stage: &Path, intent: &[u8]) -> Result<(), LitError> {
     let meta = match stage.symlink_metadata() {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -315,12 +299,25 @@ fn prepare_stage(
         ));
     }
 
-    let max_len = legacy_intent.map_or(intent.len(), |l| intent.len().max(l.len()));
+    // Read bounded intent file and only compute the legacy cache-inclusive
+    // fingerprint lazily when an existing stage disagrees with the new intent.
+    let max_len = intent.len().saturating_add(1024);
     let mut saved = Vec::new();
     open_regular(&stage.join("intent.json"))?
-        .take(max_len as u64 + 1)
+        .take(max_len as u64)
         .read_to_end(&mut saved)?;
-    let matches_legacy = legacy_intent.is_some_and(|l| saved == l);
+    let matches_legacy = if saved != intent
+        && source
+            .join(".lit/index.cache")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    {
+        serde_json::to_vec(&fingerprint_with_cache(source, true)?)
+            .map_err(|error| LitError::io(error.to_string()))?
+            == saved
+    } else {
+        false
+    };
     if saved != intent && !matches_legacy {
         return Err(LitError::repository(format!(
             "Staged migration has a different source snapshot. Preserve the staged data at {}.",

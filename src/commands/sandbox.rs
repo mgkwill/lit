@@ -326,42 +326,54 @@ pub fn execute_init(name: Option<String>) -> Result<SandboxResponse, LitError> {
     }
 
     let sb_dir = sandbox_dir(&repo_root, &name);
-    if sb_dir.exists() {
-        return Err(LitError::general(format!(
-            "sandbox '{}' already exists at {}",
-            name,
-            sb_dir.display()
-        )));
-    }
+    let sb_base = sandbox_base(&repo_root);
     let meta_dir = sandbox_meta_dir(&repo_root);
     let auth_meta = sandbox_auth_meta_path(&repo_root, &name);
     let auth_manifest = sandbox_manifest_path(&repo_root, &name);
+
+    fs::create_dir_all(&sb_base)
+        .map_err(|e| LitError::io(format!("failed to create sandbox base dir: {e}")))?;
+    // Reserve the leaf sandbox directory exclusively so concurrent initializers
+    // cannot share or delete each other's work.
+    if let Err(e) = fs::create_dir(&sb_dir) {
+        if e.kind() == ErrorKind::AlreadyExists {
+            return Err(LitError::general(format!(
+                "sandbox '{}' already exists at {}",
+                name,
+                sb_dir.display()
+            )));
+        }
+        return Err(LitError::io(format!("failed to create sandbox dir: {e}")));
+    }
+
+    let cleanup = |sb: &Path, am: &Path, mf: &Path, rm_am: bool, rm_mf: bool| {
+        let _ = fs::remove_dir_all(sb);
+        if rm_am {
+            let _ = fs::remove_file(am);
+        }
+        if rm_mf {
+            let _ = fs::remove_file(mf);
+        }
+    };
+
     if auth_meta.symlink_metadata().is_ok() || auth_manifest.symlink_metadata().is_ok() {
+        cleanup(&sb_dir, &auth_meta, &auth_manifest, false, false);
         return Err(LitError::general(format!(
             "metadata for sandbox '{}' already exists",
             name
         )));
     }
-
-    fs::create_dir_all(&sb_dir)
-        .map_err(|e| LitError::io(format!("failed to create sandbox dir: {e}")))?;
     if let Err(err) = fs::create_dir_all(&meta_dir) {
-        let _ = fs::remove_dir_all(&sb_dir);
+        cleanup(&sb_dir, &auth_meta, &auth_manifest, false, false);
         return Err(LitError::io(format!(
             "failed to create sandbox metadata dir: {err}"
         )));
     }
 
-    let cleanup = |sb: &Path, am: &Path, mf: &Path| {
-        let _ = fs::remove_dir_all(sb);
-        let _ = fs::remove_file(am);
-        let _ = fs::remove_file(mf);
-    };
-
     // Copy the source tree (skip .lit/, hidden VCS dirs, and reserved metadata filename),
     // preserving symlinks and returning WalkDir errors explicitly.
     if let Err(err) = copy_tree(&source, &sb_dir, &repo_root) {
-        cleanup(&sb_dir, &auth_meta, &auth_manifest);
+        cleanup(&sb_dir, &auth_meta, &auth_manifest, false, false);
         return Err(err);
     }
 
@@ -369,7 +381,7 @@ pub fn execute_init(name: Option<String>) -> Result<SandboxResponse, LitError> {
     let (manifest, _) = match collect_sandbox_snapshot(&sb_dir, &repo_root) {
         Ok(snapshot) => snapshot,
         Err(err) => {
-            cleanup(&sb_dir, &auth_meta, &auth_manifest);
+            cleanup(&sb_dir, &auth_meta, &auth_manifest, false, false);
             return Err(err);
         }
     };
@@ -382,14 +394,14 @@ pub fn execute_init(name: Option<String>) -> Result<SandboxResponse, LitError> {
     let meta_bytes = match serialize_sandbox_meta(&meta) {
         Ok(s) => s,
         Err(err) => {
-            cleanup(&sb_dir, &auth_meta, &auth_manifest);
+            cleanup(&sb_dir, &auth_meta, &auth_manifest, false, false);
             return Err(err);
         }
     };
     let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
         Ok(b) => b,
         Err(err) => {
-            cleanup(&sb_dir, &auth_meta, &auth_manifest);
+            cleanup(&sb_dir, &auth_meta, &auth_manifest, false, false);
             return Err(LitError::io(format!(
                 "failed to serialize sandbox manifest: {err}"
             )));
@@ -398,11 +410,16 @@ pub fn execute_init(name: Option<String>) -> Result<SandboxResponse, LitError> {
 
     // Write marker inside sandbox and authoritative metadata + manifest OUTSIDE
     // the writable sandbox directory, both with O_EXCL + O_NOFOLLOW.
-    if let Err(err) = write_exclusive_regular(&sb_dir.join(SANDBOX_META), meta_bytes.as_bytes())
-        .and_then(|()| write_exclusive_regular(&auth_meta, meta_bytes.as_bytes()))
-        .and_then(|()| write_exclusive_regular(&auth_manifest, &manifest_bytes))
-    {
-        cleanup(&sb_dir, &auth_meta, &auth_manifest);
+    if let Err(err) = write_exclusive_regular(&sb_dir.join(SANDBOX_META), meta_bytes.as_bytes()) {
+        cleanup(&sb_dir, &auth_meta, &auth_manifest, false, false);
+        return Err(err);
+    }
+    if let Err(err) = write_exclusive_regular(&auth_meta, meta_bytes.as_bytes()) {
+        cleanup(&sb_dir, &auth_meta, &auth_manifest, false, false);
+        return Err(err);
+    }
+    if let Err(err) = write_exclusive_regular(&auth_manifest, &manifest_bytes) {
+        cleanup(&sb_dir, &auth_meta, &auth_manifest, true, false);
         return Err(err);
     }
 
@@ -640,23 +657,44 @@ pub(super) fn apply_unix_rlimits(
     Ok(())
 }
 
-pub(super) fn read_bounded_stream<R: Read>(mut reader: R) -> Vec<u8> {
+pub(super) struct StreamReadResult {
+    pub(super) bytes: Vec<u8>,
+    pub(super) reached_eof: bool,
+}
+
+pub(super) fn read_bounded_stream<R: Read>(mut reader: R) -> StreamReadResult {
     let mut buf = Vec::new();
+    let mut read_buf = [0u8; 8192];
     let mut truncated = false;
-    let limit = MAX_OUTPUT_BYTES + 1;
-    let mut limited = reader.by_ref().take(limit as u64);
-    let _ = limited.read_to_end(&mut buf);
-    if buf.len() > MAX_OUTPUT_BYTES {
-        buf.truncate(MAX_OUTPUT_BYTES);
-        truncated = true;
+    let mut reached_eof = false;
+    loop {
+        match reader.read(&mut read_buf) {
+            Ok(0) => {
+                reached_eof = true;
+                break;
+            }
+            Ok(n) => {
+                if !truncated {
+                    let remaining = MAX_OUTPUT_BYTES.saturating_sub(buf.len());
+                    if n <= remaining {
+                        buf.extend_from_slice(&read_buf[..n]);
+                    } else {
+                        buf.extend_from_slice(&read_buf[..remaining]);
+                        truncated = true;
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
-    // Continue draining to avoid SIGPIPE/blocking on noisy children when capped.
     if truncated {
-        let mut sink = [0u8; 8192];
-        while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
         buf.extend_from_slice(TRUNCATION_NOTICE);
     }
-    buf
+    StreamReadResult {
+        bytes: buf,
+        reached_eof,
+    }
 }
 
 pub(super) fn run_command_with_timeout(
@@ -706,7 +744,10 @@ pub(super) fn run_command_with_timeout(
             let _ = stdout_tx.send(read_bounded_stream(stdout));
         });
     } else {
-        let _ = stdout_tx.send(Vec::new());
+        let _ = stdout_tx.send(StreamReadResult {
+            bytes: Vec::new(),
+            reached_eof: true,
+        });
     }
 
     let (stderr_tx, stderr_rx) = mpsc::channel();
@@ -715,7 +756,10 @@ pub(super) fn run_command_with_timeout(
             let _ = stderr_tx.send(read_bounded_stream(stderr));
         });
     } else {
-        let _ = stderr_tx.send(Vec::new());
+        let _ = stderr_tx.send(StreamReadResult {
+            bytes: Vec::new(),
+            reached_eof: true,
+        });
     }
 
     let mut timed_out = false;
@@ -750,9 +794,10 @@ pub(super) fn run_command_with_timeout(
     let wait_budget = Duration::from_millis(500);
     let stdout_res = stdout_rx.recv_timeout(wait_budget);
     let stderr_res = stderr_rx.recv_timeout(wait_budget);
-    let output_complete = stdout_res.is_ok() && stderr_res.is_ok();
-    let stdout = stdout_res.unwrap_or_default();
-    let stderr = stderr_res.unwrap_or_default();
+    let output_complete = stdout_res.as_ref().is_ok_and(|r| r.reached_eof)
+        && stderr_res.as_ref().is_ok_and(|r| r.reached_eof);
+    let stdout = stdout_res.map(|r| r.bytes).unwrap_or_default();
+    let stderr = stderr_res.map(|r| r.bytes).unwrap_or_default();
 
     Ok(CommandOutcome {
         stdout,
@@ -920,7 +965,15 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
         ensure_no_symlink_parents(&source_dir, rel)?;
     }
 
+    // Build the exact post-apply overlay: ONLY planned additions/modifications
+    // override `source_dir`, so independent source symlinks are never shadowed.
     let deleted_set: BTreeSet<&PathBuf> = plan.deleted.iter().collect();
+    let mut overlay_entries: BTreeMap<PathBuf, TreeEntry> = BTreeMap::new();
+    for rel in plan.added.iter().chain(plan.modified.iter()) {
+        if let Some(entry) = plan.sb_entries.get(rel) {
+            overlay_entries.insert(rel.clone(), entry.clone());
+        }
+    }
     for rel in &plan.added {
         let sb_path = sb_dir.join(rel);
         let dst_path = source_dir.join(rel);
@@ -929,7 +982,7 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
             rel,
             &sb_dir,
             &source_dir,
-            &plan.sb_entries,
+            &overlay_entries,
             &deleted_set,
         )?;
         match dst_path.symlink_metadata() {
@@ -960,7 +1013,7 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
             rel,
             &sb_dir,
             &source_dir,
-            &plan.sb_entries,
+            &overlay_entries,
             &deleted_set,
         )?;
         match dst_path.symlink_metadata() {
@@ -1081,27 +1134,27 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
             } else {
                 false
             };
-            let installed_id = match apply_entry_create_new_verified(
+            // Journal displacement immediately BEFORE attempting installation so
+            // any subsequent error runs through the single rollback path.
+            journal.push(ApplyJournalEntry::Replaced {
+                dst: dst_path.clone(),
+                installed_id: None,
+                backup: had_backup.then_some(backup_path),
+                created_dirs,
+            });
+            let installed_id = apply_entry_create_new_verified(
                 &source_dir,
                 rel,
                 &sb_path,
                 &dst_path,
                 expected_sb,
-            ) {
-                Ok(id) => id,
-                Err(err) => {
-                    if had_backup {
-                        let _ = fs::rename(&backup_path, &dst_path);
-                    }
-                    return Err(err);
-                }
-            };
-            journal.push(ApplyJournalEntry::Replaced {
-                dst: dst_path,
-                installed_id,
-                backup: had_backup.then_some(backup_path),
-                created_dirs,
-            });
+            )?;
+            if let Some(ApplyJournalEntry::Replaced {
+                installed_id: slot, ..
+            }) = journal.last_mut()
+            {
+                *slot = installed_id;
+            }
             applied_lines.push(format!("M {}", rel.display()));
         }
         for (idx, rel) in plan.deleted.iter().enumerate() {
@@ -1221,22 +1274,6 @@ struct FileIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-}
-
-fn capture_file_id(path: &Path) -> Option<FileIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        path.symlink_metadata().ok().map(|m| FileIdentity {
-            dev: m.dev(),
-            ino: m.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
 }
 
 fn matches_installed_id(path: &Path, expected: Option<FileIdentity>) -> bool {
@@ -1973,88 +2010,218 @@ fn apply_entry_create_new_verified(
     dst_path: &Path,
     expected: &TreeEntry,
 ) -> Result<Option<FileIdentity>, LitError> {
-    // Hold parent dir FD with O_NOFOLLOW on every component on Unix to eliminate
-    // directory-replacement TOCTOU races between preflight and mutation.
     #[cfg(unix)]
-    let _parent_fd = open_parent_dir_nofollow(source_root, rel)?;
-    #[cfg(not(unix))]
-    let _ = (source_root, rel);
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
 
-    match expected {
-        TreeEntry::Symlink { target } => {
-            let actual = fs::read_link(sb_path)
-                .map_err(|e| LitError::io(format!("read_link {}: {e}", sb_path.display())))?;
-            if actual.to_string_lossy() != *target {
-                return Err(LitError::with_code(
-                    ErrorCode::RefConflict,
-                    format!(
-                        "sandbox symlink '{}' changed during apply",
-                        sb_path.display()
-                    ),
-                ));
-            }
-            create_symlink(&actual, dst_path, sb_path)?;
-            Ok(capture_file_id(dst_path))
-        }
-        TreeEntry::File {
-            sha256,
-            size,
-            exec: _,
-        } => {
-            let mut src = open_regular_nofollow(sb_path)?;
-            let meta = src
-                .metadata()
-                .map_err(|e| LitError::io(format!("stat {}: {e}", sb_path.display())))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
+        let parent_fd = open_parent_dir_nofollow(source_root, rel)?;
+        let file_name = rel
+            .file_name()
+            .ok_or_else(|| LitError::with_code(ErrorCode::InvalidInput, "missing file name"))?;
+        let name_c = CString::new(file_name.as_bytes()).map_err(|e| {
+            LitError::with_code(ErrorCode::InvalidInput, format!("invalid file name: {e}"))
+        })?;
+
+        match expected {
+            TreeEntry::Symlink { target } => {
+                let actual = fs::read_link(sb_path)
+                    .map_err(|e| LitError::io(format!("read_link {}: {e}", sb_path.display())))?;
+                if actual.to_string_lossy() != *target {
                     return Err(LitError::with_code(
-                        ErrorCode::InvalidInput,
-                        format!("sandbox file '{}' became hard-linked", sb_path.display()),
+                        ErrorCode::RefConflict,
+                        format!(
+                            "sandbox symlink '{}' changed during apply",
+                            sb_path.display()
+                        ),
                     ));
                 }
-            }
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut dst = opts
-                .open(dst_path)
-                .map_err(|e| LitError::io(format!("create {}: {e}", dst_path.display())))?;
-            let mut hasher = Sha256::new();
-            let mut total = 0u64;
-            let mut buf = [0u8; 64 * 1024];
-            let copy_res = (|| -> io::Result<()> {
-                loop {
-                    let n = src.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    total += n as u64;
-                    hasher.update(&buf[..n]);
-                    dst.write_all(&buf[..n])?;
+                let target_c = CString::new(actual.as_os_str().as_bytes()).map_err(|e| {
+                    LitError::with_code(
+                        ErrorCode::InvalidInput,
+                        format!("invalid symlink target: {e}"),
+                    )
+                })?;
+                // SAFETY: parent_fd is a verified O_DIRECTORY|O_NOFOLLOW FD; symlinkat
+                // binds creation strictly to that directory without re-resolving parents.
+                if unsafe {
+                    libc::symlinkat(target_c.as_ptr(), parent_fd.as_raw_fd(), name_c.as_ptr())
+                } != 0
+                {
+                    return Err(LitError::io(format!(
+                        "symlink {}: {}",
+                        dst_path.display(),
+                        io::Error::last_os_error()
+                    )));
                 }
-                dst.set_permissions(meta.permissions())?;
-                dst.sync_all()
-            })();
-            if let Err(e) = copy_res {
-                let _ = fs::remove_file(dst_path);
-                return Err(LitError::io(format!("copy {}: {e}", dst_path.display())));
+                Ok(capture_file_id_at(parent_fd.as_raw_fd(), &name_c))
             }
-            let actual_hex = hex::encode(hasher.finalize());
-            if total != *size || actual_hex != *sha256 {
-                let _ = fs::remove_file(dst_path);
-                return Err(LitError::with_code(
-                    ErrorCode::RefConflict,
-                    format!("sandbox file '{}' changed during apply", sb_path.display()),
-                ));
+            TreeEntry::File { sha256, size, exec } => {
+                let mut src = open_regular_nofollow(sb_path)?;
+                let meta = src
+                    .metadata()
+                    .map_err(|e| LitError::io(format!("stat {}: {e}", sb_path.display())))?;
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 {
+                        return Err(LitError::with_code(
+                            ErrorCode::InvalidInput,
+                            format!("sandbox file '{}' became hard-linked", sb_path.display()),
+                        ));
+                    }
+                }
+                let mode: libc::mode_t = if *exec { 0o755 } else { 0o644 };
+                // SAFETY: openat creates exclusively relative to verified parent_fd.
+                let raw_fd = unsafe {
+                    libc::openat(
+                        parent_fd.as_raw_fd(),
+                        name_c.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        mode as libc::c_uint,
+                    )
+                };
+                if raw_fd < 0 {
+                    return Err(LitError::io(format!(
+                        "create {}: {}",
+                        dst_path.display(),
+                        io::Error::last_os_error()
+                    )));
+                }
+                // SAFETY: `raw_fd` is newly created and exclusively owned here.
+                let mut dst = unsafe { fs::File::from_raw_fd(raw_fd) };
+                let mut hasher = Sha256::new();
+                let mut total = 0u64;
+                let mut buf = [0u8; 64 * 1024];
+                let copy_res = (|| -> io::Result<()> {
+                    loop {
+                        let n = src.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        total += n as u64;
+                        hasher.update(&buf[..n]);
+                        dst.write_all(&buf[..n])?;
+                    }
+                    // Apply exact planned mode rather than live sandbox mode.
+                    dst.set_permissions(fs::Permissions::from_mode(mode as u32))?;
+                    dst.sync_all()
+                })();
+                if let Err(e) = copy_res {
+                    unsafe {
+                        let _ = libc::unlinkat(parent_fd.as_raw_fd(), name_c.as_ptr(), 0);
+                    }
+                    return Err(LitError::io(format!("copy {}: {e}", dst_path.display())));
+                }
+                let actual_hex = hex::encode(hasher.finalize());
+                if total != *size || actual_hex != *sha256 {
+                    unsafe {
+                        let _ = libc::unlinkat(parent_fd.as_raw_fd(), name_c.as_ptr(), 0);
+                    }
+                    return Err(LitError::with_code(
+                        ErrorCode::RefConflict,
+                        format!("sandbox file '{}' changed during apply", sb_path.display()),
+                    ));
+                }
+                use std::os::unix::fs::MetadataExt;
+                let installed_meta = dst.metadata().map_err(|e| {
+                    LitError::io(format!("stat installed {}: {e}", dst_path.display()))
+                })?;
+                Ok(Some(FileIdentity {
+                    dev: installed_meta.dev(),
+                    ino: installed_meta.ino(),
+                }))
             }
-            Ok(capture_file_id(dst_path))
         }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (source_root, rel);
+        match expected {
+            TreeEntry::Symlink { target } => {
+                let actual = fs::read_link(sb_path)
+                    .map_err(|e| LitError::io(format!("read_link {}: {e}", sb_path.display())))?;
+                if actual.to_string_lossy() != *target {
+                    return Err(LitError::with_code(
+                        ErrorCode::RefConflict,
+                        format!(
+                            "sandbox symlink '{}' changed during apply",
+                            sb_path.display()
+                        ),
+                    ));
+                }
+                create_symlink(&actual, dst_path, sb_path)?;
+                Ok(None)
+            }
+            TreeEntry::File {
+                sha256,
+                size,
+                exec: _,
+            } => {
+                let mut src = open_regular_nofollow(sb_path)?;
+                let mut dst = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dst_path)
+                    .map_err(|e| LitError::io(format!("create {}: {e}", dst_path.display())))?;
+                let mut hasher = Sha256::new();
+                let mut total = 0u64;
+                let mut buf = [0u8; 64 * 1024];
+                let copy_res = (|| -> io::Result<()> {
+                    loop {
+                        let n = src.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        total += n as u64;
+                        hasher.update(&buf[..n]);
+                        dst.write_all(&buf[..n])?;
+                    }
+                    dst.sync_all()
+                })();
+                if let Err(e) = copy_res {
+                    let _ = fs::remove_file(dst_path);
+                    return Err(LitError::io(format!("copy {}: {e}", dst_path.display())));
+                }
+                let actual_hex = hex::encode(hasher.finalize());
+                if total != *size || actual_hex != *sha256 {
+                    let _ = fs::remove_file(dst_path);
+                    return Err(LitError::with_code(
+                        ErrorCode::RefConflict,
+                        format!("sandbox file '{}' changed during apply", sb_path.display()),
+                    ));
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn capture_file_id_at(parent_fd: i32, name: &std::ffi::CStr) -> Option<FileIdentity> {
+    // SAFETY: fstatat with AT_SYMLINK_NOFOLLOW inspects the entry strictly inside parent_fd.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent_fd,
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Some(FileIdentity {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+        })
+    } else {
+        None
     }
 }
 

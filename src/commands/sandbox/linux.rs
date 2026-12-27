@@ -42,8 +42,10 @@ const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 /// the base v1 filesystem access rights.
 const MIN_LANDLOCK_ABI: i64 = 3;
 
-// Generic Linux syscall number for `fchmodat2` (Linux 6.6+, x86_64 & aarch64).
+// Generic Linux syscall numbers across x86_64 & aarch64.
 const SYS_FCHMODAT2: libc::c_long = 452;
+const SYS_SETXATTRAT: libc::c_long = 463;
+const SYS_REMOVEXATTRAT: libc::c_long = 466;
 
 const RO_SYSTEM_PATHS: &[&str] = &[
     "/usr/bin",
@@ -99,7 +101,7 @@ pub(super) fn execute_strict(
                     "network-deny".into(),
                 ];
                 let mut unenforced = Vec::new();
-                append_limit_controls(options, &mut enforced, &mut unenforced, true);
+                append_limit_controls(options, &mut enforced, &mut unenforced);
                 return Ok(super::StrictOutcome {
                     output: outcome,
                     controls_enforced: enforced,
@@ -135,7 +137,7 @@ pub(super) fn execute_strict(
                 "ipc-namespace-isolation".into(),
                 "mount-namespace-isolation".into(),
             ];
-            append_limit_controls(options, &mut enforced, &mut unenforced, false);
+            append_limit_controls(options, &mut enforced, &mut unenforced);
             Ok(super::StrictOutcome {
                 output: outcome,
                 controls_enforced: enforced,
@@ -152,7 +154,6 @@ fn append_limit_controls(
     options: &super::RunOptions,
     enforced: &mut Vec<String>,
     unenforced: &mut Vec<String>,
-    caps_dropped: bool,
 ) {
     if options.timeout_secs.is_some() {
         enforced.push("timeout".into());
@@ -161,11 +162,12 @@ fn append_limit_controls(
         enforced.push("memory-limit-per-process-rlimit-as".into());
     }
     if options.max_pids.is_some() {
-        // Root (euid 0) is exempt from RLIMIT_NPROC unless capabilities are dropped.
-        // SAFETY: geteuid() is always safe and side-effect free.
-        let is_root = unsafe { libc::geteuid() } == 0;
-        if is_root && !caps_dropped {
-            unenforced.push("pid-limit (RLIMIT_NPROC exempt for euid 0)".into());
+        // Real or effective UID 0 can be exempt from RLIMIT_NPROC; report
+        // conservatively whenever enforcement cannot be guaranteed.
+        // SAFETY: getuid() and geteuid() are always safe and side-effect free.
+        let is_privileged = unsafe { libc::getuid() == 0 || libc::geteuid() == 0 };
+        if is_privileged {
+            unenforced.push("pid-limit (RLIMIT_NPROC may be exempt for uid/euid 0)".into());
         } else {
             enforced.push("pid-limit-per-uid-rlimit-nproc".into());
         }
@@ -293,8 +295,10 @@ fn execute_bwrap(
         Err(err) => {
             let msg = err.to_string();
             let lower = msg.to_ascii_lowercase();
+            // Only consider fallback when ALL output streams verified EOF cleanly
+            // and bwrap exited with a positive status code (never signal-killed `-1`).
             let is_setup_refusal = complete
-                && exit_code != 0
+                && exit_code > 0
                 && (lower.contains("namespace")
                     || lower.contains("unshare")
                     || lower.contains("operation not permitted")
@@ -660,8 +664,10 @@ fn build_seccomp_filter(deny_path_metadata: bool) -> Vec<[u8; 8]> {
         filter.push(instruction(libc::BPF_RET | libc::BPF_K, 0, 0, ERRNO));
     }
     // Landlock ABI >= 3 does not restrict path-based metadata mutation syscalls
-    // (chmod/chown/utimensat/xattrs) outside the sandbox root; deny them in the
-    // fallback backend so external file metadata cannot be altered.
+    // (chmod/chown/utimensat/xattrs/setxattrat/removexattrat) outside the sandbox
+    // root; deny them in the fallback backend so external file metadata cannot be
+    // altered. Descriptor-based metadata syscalls operate only on already-open
+    // FDs, which are closed via close_range/O_NULL stdin and gated by Landlock.
     if deny_path_metadata {
         let mut metadata_nrs = vec![
             libc::SYS_fchmodat,
@@ -672,6 +678,8 @@ fn build_seccomp_filter(deny_path_metadata: bool) -> Vec<[u8; 8]> {
             libc::SYS_lsetxattr,
             libc::SYS_removexattr,
             libc::SYS_lremovexattr,
+            SYS_SETXATTRAT,
+            SYS_REMOVEXATTRAT,
         ];
         #[cfg(target_arch = "x86_64")]
         metadata_nrs.extend_from_slice(&[

@@ -476,13 +476,16 @@ os.execv(sys.argv[1], sys.argv[1:])
     assert (sym_repo / "redirected.txt").read_text() == "source edit\n"
 
     # Indirect symlink chain (chain-a -> ext-link -> outside) must be refused by apply.
-    (tgt_ws / "redirected.txt").write_text("source edit\n")
+    # Reset redirected.txt to its baseline content first so apply actually reaches symlink validation.
+    (sym_repo / "redirected.txt").write_text("should go to sym_repo not .lit\n")
+    (tgt_ws / "redirected.txt").write_text("should go to sym_repo not .lit\n")
     (tgt_ws / "chain-a").symlink_to("ext-link")
     chain_apply = subprocess.run(
         [binary, "sandbox", "apply", "target"],
         cwd=sym_repo, env=environment, capture_output=True, text=True, timeout=10,
     )
     assert chain_apply.returncode != 0
+    assert "symlink" in chain_apply.stderr.lower(), (chain_apply.stdout, chain_apply.stderr)
     assert not (sym_repo / "chain-a").exists()
     print("sandbox diff/apply promoted verified changes, preserved independent edits, blocked metadata tampering, conflicts, and indirect symlink escapes")
 
