@@ -812,22 +812,56 @@ pub(super) fn materialize(path: &Path, mode: &str, bytes: &[u8]) -> Result<(), L
     Ok(())
 }
 
-/// Remove `target` during rollback ONLY if it still references the exact inode hard-linked
+/// Remove `target` during rollback ONLY if it still references the exact file hard-linked
 /// from `installed_from`, so a concurrent replacement at `target` is never deleted.
 pub(super) fn remove_if_installed(target: &Path, installed_from: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let (Ok(t_meta), Ok(i_meta)) =
-            (target.symlink_metadata(), installed_from.symlink_metadata())
-        else {
-            return false;
-        };
-        if t_meta.dev() != i_meta.dev() || t_meta.ino() != i_meta.ino() {
-            return false;
-        }
+    let Some(staging_dir) = installed_from.parent() else {
+        return false;
+    };
+    let Ok(quarantine) = tempfile::Builder::new()
+        .prefix("rollback-")
+        .tempfile_in(staging_dir)
+    else {
+        return false;
+    };
+    let qpath = quarantine.into_temp_path();
+    if fs::rename(target, &qpath).is_err() {
+        return false;
     }
-    fs::remove_file(target).is_ok()
+
+    let is_same = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (qpath.symlink_metadata(), installed_from.symlink_metadata()) {
+                (Ok(q_meta), Ok(i_meta)) => {
+                    q_meta.dev() == i_meta.dev() && q_meta.ino() == i_meta.ino()
+                }
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Conservatively compare exact content and refuse blind deletion if unreadable.
+            match (fs::read(&qpath), fs::read(installed_from)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+        }
+    };
+
+    if is_same {
+        fs::remove_file(&qpath).is_ok()
+    } else {
+        // Put the concurrently written file back if the target slot is still free;
+        // otherwise persist it inside staging rather than deleting user data.
+        if target.symlink_metadata().is_err() {
+            let _ = fs::rename(&qpath, target);
+        } else {
+            let _ = qpath.keep();
+        }
+        false
+    }
 }
 
 pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), LitError> {

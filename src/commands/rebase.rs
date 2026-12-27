@@ -423,21 +423,25 @@ fn rebase_continue(repo_root: &Path) -> Result<RebaseResponse, LitError> {
             let meta = full
                 .symlink_metadata()
                 .map_err(|_| format!("Conflicting file '{path}' is missing"))?;
-            if meta.is_file() {
-                let bytes = fs::read(&full).map_err(|e| format!("Failed to read '{path}': {e}"))?;
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    if has_conflict_markers(text) {
-                        return Err(format!(
-                            "Unresolved conflict markers remain in '{path}'. Resolve conflicts before running 'lit rebase --continue'."
-                        )
-                        .into());
-                    }
-                }
-                let blob_hash = store.write(&Object::Blob(Blob::new(bytes)))?;
-                let mode = super::status::regular_file_mode(&meta).to_string();
-                index.add(path.clone(), blob_hash.to_string(), mode.clone());
-                resolved_entries.insert(path.clone(), (blob_hash.to_string(), mode));
+            if !meta.is_file() {
+                return Err(format!(
+                    "Conflicting path '{path}' must be a regular file to continue rebase"
+                )
+                .into());
             }
+            let bytes = fs::read(&full).map_err(|e| format!("Failed to read '{path}': {e}"))?;
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if has_conflict_markers(text) {
+                    return Err(format!(
+                        "Unresolved conflict markers remain in '{path}'. Resolve conflicts before running 'lit rebase --continue'."
+                    )
+                    .into());
+                }
+            }
+            let blob_hash = store.write(&Object::Blob(Blob::new(bytes)))?;
+            let mode = super::status::regular_file_mode(&meta).to_string();
+            index.add(path.clone(), blob_hash.to_string(), mode.clone());
+            resolved_entries.insert(path.clone(), (blob_hash.to_string(), mode));
         }
         index.save(repo_root)?;
 
