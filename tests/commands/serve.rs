@@ -169,6 +169,16 @@ fn test_serve_concurrent_multi_repo_isolation_and_cwd_free_routes() {
     );
     assert_eq!(status, 403, "{body}");
 
+    // Duplicate ?repo= query parameter rejected -> 400 (H-R2)
+    let (status, _) = http_request(
+        port,
+        "GET",
+        "/api/v1/status?repo=alpha&repo=beta",
+        "",
+        &[("Authorization", &auth)],
+    );
+    assert_eq!(status, 400);
+
     // Raw filesystem path rejected -> 400
     let (status, body) = http_request(
         port,

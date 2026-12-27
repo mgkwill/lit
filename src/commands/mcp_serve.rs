@@ -1,9 +1,9 @@
 use crate::commands;
 use crate::commands::serve::{
     install_shutdown_signal_handlers, is_authorized_request, json_content_type,
-    normalize_allowed_origins, read_bounded_body, run_cli_data_in, sanitize_error_message,
-    shutdown_signal_received, validate_origin_request, BodyReadError, BoundedPool, RateLimiter,
-    RepoRegistry, DEFAULT_COMMAND_TIMEOUT, MAX_BODY_SIZE,
+    normalize_allowed_origins, read_bounded_body, resolve_repo_selector, run_cli_data_in,
+    sanitize_error_message, shutdown_signal_received, validate_origin_request, BodyReadError,
+    BoundedPool, RateLimiter, RepoRegistry, DEFAULT_COMMAND_TIMEOUT, MAX_BODY_SIZE,
 };
 use crate::context::RepoContext;
 use crate::errors::{ErrorCode, LitError};
@@ -149,6 +149,12 @@ impl SseQueue {
         true
     }
 
+    fn touch_activity(&self) {
+        if let Ok(mut state) = self.inner.0.lock() {
+            state.last_activity = Instant::now();
+        }
+    }
+
     fn close(&self) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut state) = lock.lock() {
@@ -233,6 +239,8 @@ impl SessionStore {
         self.sweep_expired(now);
         let session = self.sessions.get_mut(id)?;
         session.last_active = now;
+        // Refresh queue activity so a reconnecting GET does not immediately time out.
+        session.sse.touch_activity();
         Some(session.sse.clone())
     }
 
@@ -860,7 +868,7 @@ fn handle_http_dispatch(
 
     // Validate ID-less notifications before allocating any session.
     if rpc.id.is_none() {
-        let mode = if is_v2_path || requested_version == Some(PROTOCOL_V2) {
+        let mode = if is_initialize && is_v2_path {
             ProtocolMode::Streamable2025
         } else if let Some(sid) = session_header.as_deref() {
             match shared.sessions.lock().ok().and_then(|mut s| s.touch(sid)) {
@@ -875,6 +883,14 @@ fn handle_http_dispatch(
                     return;
                 }
             }
+        } else if is_v2_path {
+            respond_json(
+                request,
+                400,
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Missing Mcp-Session-Id header"}}"#,
+                None,
+            );
+            return;
         } else {
             ProtocolMode::Legacy2024
         };
@@ -1005,13 +1021,23 @@ fn try_acquire_sse_slot(active: &AtomicUsize, limit: usize) -> bool {
 }
 
 fn run_tool_job(job: ToolJob) {
+    if job.shared.shutdown.load(Ordering::SeqCst) || shutdown_signal_received() {
+        respond_json(
+            job.request,
+            503,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Server shutting down"}}"#,
+            job.session_id.as_deref(),
+        );
+        return;
+    }
     let secrets: Vec<&str> = job.shared.token.as_deref().into_iter().collect();
-    let response = handle_mcp_method(
+    let response = handle_mcp_method_with_cancel(
         &job.rpc,
         job.mode,
         &job.shared.registry,
         job.header_repo.as_deref(),
         &secrets,
+        Some(&job.shared.shutdown),
     );
     let json = serde_json::to_string(&response).unwrap_or_default();
     respond_json(job.request, 200, &json, job.session_id.as_deref());
@@ -1092,6 +1118,17 @@ fn handle_mcp_method(
     header_repo: Option<&str>,
     secrets: &[&str],
 ) -> JsonRpcResponse {
+    handle_mcp_method_with_cancel(req, mode, registry, header_repo, secrets, None)
+}
+
+fn handle_mcp_method_with_cancel(
+    req: &JsonRpcRequest,
+    mode: ProtocolMode,
+    registry: &RepoRegistry,
+    header_repo: Option<&str>,
+    secrets: &[&str],
+    cancel: Option<&AtomicBool>,
+) -> JsonRpcResponse {
     match req.method.as_str() {
         "initialize" => {
             let negotiated = match mode {
@@ -1145,7 +1182,15 @@ fn handle_mcp_method(
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
 
-            match call_tool(tool_name, &arguments, mode, registry, header_repo, secrets) {
+            match call_tool(
+                tool_name,
+                &arguments,
+                mode,
+                registry,
+                header_repo,
+                secrets,
+                cancel,
+            ) {
                 Ok(result) => {
                     let mut payload = serde_json::json!({
                         "content": [{
@@ -1234,9 +1279,29 @@ fn handle_mcp_method(
 
         "resources/read" => {
             let uri = req.params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-            let param_repo = req.params.get("repo").and_then(|v| v.as_str());
-            let requested_repo = param_repo.or(header_repo);
-            match read_resource(uri, registry, requested_repo, secrets) {
+            let requested_repo =
+                match resolve_repo_selector(req.params.get("repo"), header_repo, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let safe_msg = sanitize_mcp_error(&e, registry, secrets);
+                        return JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id: req.id.clone(),
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: -32602,
+                                message: safe_msg,
+                                data: (mode == ProtocolMode::Streamable2025).then(|| {
+                                    serde_json::json!({
+                                        "code": e.error_code(),
+                                        "suggestions": e.suggestions()
+                                    })
+                                }),
+                            }),
+                        };
+                    }
+                };
+            match read_resource(uri, registry, requested_repo.as_deref(), secrets, cancel) {
                 Ok((content, mime_type)) => JsonRpcResponse {
                     jsonrpc: "2.0",
                     id: req.id.clone(),
@@ -1678,11 +1743,16 @@ fn reject_local_filesystem_url(url: &str) -> Result<(), LitError> {
 }
 
 const ALLOWED_CONFIG_SET_KEYS: &[&str] = &[
-    "user.name",
-    "user.email",
-    "commit.template",
-    "diff.algorithm",
-    "merge.strategy",
+    "core.default_branch",
+    "core.default_output",
+    "agent.auto_sign",
+    "merge.default_strategy",
+    "merge.auto_resolve",
+    "performance.parallel_io",
+    "performance.threads",
+    "performance.auto_pack_threshold",
+    "performance.lfs_threshold",
+    "lfs.enabled",
 ];
 
 fn call_tool(
@@ -1692,6 +1762,7 @@ fn call_tool(
     registry: &RepoRegistry,
     header_repo: Option<&str>,
     secrets: &[&str],
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, LitError> {
     // Reject v2-only extended tools on legacy 2024-11-05 sessions.
     if mode == ProtocolMode::Legacy2024
@@ -1738,29 +1809,40 @@ fn call_tool(
         _ => {}
     }
 
-    let arg_repo = match args.get("repo") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => {
-            return Err(LitError::with_code(
-                ErrorCode::InvalidInput,
-                "Repository selector 'repo' must be a string",
-            ))
-        }
-    };
-    let requested_repo = match (arg_repo, header_repo) {
-        (Some(a), Some(h)) if a != h => {
-            return Err(LitError::with_code(
-                ErrorCode::InvalidInput,
-                "Conflicting repository selectors between argument and X-Lit-Repo header",
-            ))
-        }
-        (Some(a), _) => Some(a),
-        (None, h) => h,
-    };
-    let (_, ctx) = registry.resolve(requested_repo)?;
+    let requested_repo = resolve_repo_selector(args.get("repo"), header_repo, None)?;
+    let (_, ctx) = registry.resolve(requested_repo.as_deref())?;
+    let all_roots = registry.all_roots();
 
-    dispatch_tool_in_ctx(name, args, mode, &ctx, secrets)
+    dispatch_tool_in_ctx(name, args, mode, &ctx, secrets, &all_roots, cancel)
+}
+
+fn verify_configured_remote_allowed(
+    ctx: &RepoContext,
+    remote_name: &str,
+    secrets: &[&str],
+    all_roots: &[std::path::PathBuf],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), LitError> {
+    let data = run_cli_data_in(
+        ctx,
+        &["remote".into(), "list".into(), "--verbose".into()],
+        None,
+        DEFAULT_COMMAND_TIMEOUT,
+        secrets,
+        all_roots,
+        cancel,
+    )?;
+    if let Some(remotes) = data.get("remotes").and_then(|v| v.as_array()) {
+        for entry in remotes {
+            if entry.get("name").and_then(|v| v.as_str()) == Some(remote_name) {
+                if let Some(url) = entry.get("url").and_then(|v| v.as_str()) {
+                    reject_local_filesystem_url(url)?;
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn dispatch_tool_in_ctx(
@@ -1769,9 +1851,19 @@ fn dispatch_tool_in_ctx(
     mode: ProtocolMode,
     ctx: &RepoContext,
     secrets: &[&str],
+    all_roots: &[std::path::PathBuf],
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, LitError> {
     let run = |cmd_args: &[String], stdin: Option<&[u8]>| {
-        run_cli_data_in(ctx, cmd_args, stdin, DEFAULT_COMMAND_TIMEOUT, secrets)
+        run_cli_data_in(
+            ctx,
+            cmd_args,
+            stdin,
+            DEFAULT_COMMAND_TIMEOUT,
+            secrets,
+            all_roots,
+            cancel,
+        )
     };
 
     match name {
@@ -2055,6 +2147,7 @@ fn dispatch_tool_in_ctx(
                 .get("branch")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LitError::with_code(ErrorCode::InvalidInput, "Missing 'branch'"))?;
+            verify_configured_remote_allowed(ctx, remote, secrets, all_roots, cancel)?;
             let mut cmd_args = vec!["push".into()];
             if args.get("force").and_then(|v| v.as_bool()).unwrap_or(false) {
                 cmd_args.push("--force".into());
@@ -2073,6 +2166,7 @@ fn dispatch_tool_in_ctx(
                 .get("branch")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LitError::with_code(ErrorCode::InvalidInput, "Missing 'branch'"))?;
+            verify_configured_remote_allowed(ctx, remote, secrets, all_roots, cancel)?;
             let cmd_args = vec!["pull".into(), "--".into(), remote.into(), branch.into()];
             run(&cmd_args, None)
         }
@@ -2081,6 +2175,7 @@ fn dispatch_tool_in_ctx(
                 .get("remote")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LitError::with_code(ErrorCode::InvalidInput, "Missing 'remote'"))?;
+            verify_configured_remote_allowed(ctx, remote, secrets, all_roots, cancel)?;
             let mut cmd_args = vec!["fetch".into(), "--".into(), remote.into()];
             if let Some(branch) = args.get("branch").and_then(|v| v.as_str()) {
                 cmd_args.push(branch.into());
@@ -2211,8 +2306,7 @@ fn dispatch_tool_in_ctx(
             let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
             let mut cmd_args = vec!["reflog".into(), format!("--count={count}")];
             if let Some(r) = args.get("ref_name").and_then(|v| v.as_str()) {
-                cmd_args.push("--".into());
-                cmd_args.push(r.into());
+                cmd_args.push(format!("--ref-name={r}"));
             }
             run(&cmd_args, None)
         }
@@ -2573,7 +2667,9 @@ fn read_resource(
     registry: &RepoRegistry,
     requested_repo: Option<&str>,
     secrets: &[&str],
+    cancel: Option<&AtomicBool>,
 ) -> Result<(String, &'static str), LitError> {
+    let all_roots = registry.all_roots();
     match uri {
         "lit://ontology" => {
             let ontology = ontology::get_ontology();
@@ -2599,6 +2695,8 @@ fn read_resource(
                 None,
                 DEFAULT_COMMAND_TIMEOUT,
                 secrets,
+                &all_roots,
+                cancel,
             )?;
             let text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
             Ok((text, "application/json"))
@@ -2611,6 +2709,8 @@ fn read_resource(
                 None,
                 DEFAULT_COMMAND_TIMEOUT,
                 secrets,
+                &all_roots,
+                cancel,
             )?;
             let text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
             Ok((text, "application/json"))

@@ -1178,6 +1178,14 @@ fn run() {
             repos,
             allowed_origins,
         } => {
+            if stdio && port.is_some() {
+                run!(Err::<crate::response::McpServeResponse, _>(
+                    crate::errors::LitError::with_code(
+                        crate::errors::ErrorCode::InvalidInput,
+                        "Cannot combine --stdio with --port",
+                    )
+                ));
+            }
             if let Some(p) = port {
                 run!(commands::mcp_serve::execute_http_with_options(
                     p,
@@ -1186,7 +1194,14 @@ fn run() {
                     allowed_origins
                 ))
             } else {
-                let _ = stdio;
+                if token.is_some() || !allowed_origins.is_empty() {
+                    run!(Err::<crate::response::McpServeResponse, _>(
+                        crate::errors::LitError::with_code(
+                            crate::errors::ErrorCode::InvalidInput,
+                            "--token and --allowed-origin are only supported with --port",
+                        )
+                    ));
+                }
                 run!(
                     commands::mcp_serve::execute_stdio_with_options(repos),
                     false

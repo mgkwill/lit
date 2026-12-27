@@ -751,6 +751,69 @@ const CHILD_ENV_ALLOWLIST: &[&str] = &[
     "CARGO_BIN_EXE_lit",
 ];
 
+/// Parse a query parameter strictly, rejecting duplicate occurrences.
+pub(crate) fn parse_unique_query_param(url: &str, key: &str) -> Result<Option<String>, LitError> {
+    let Some(query) = url.split_once('?').map(|(_, q)| q) else {
+        return Ok(None);
+    };
+    let mut found: Option<String> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                if found.is_some() {
+                    return Err(LitError::with_code(
+                        ErrorCode::InvalidInput,
+                        format!("Duplicate '{key}' query parameter"),
+                    ));
+                }
+                found = Some(v.to_string());
+            }
+        } else if pair == key {
+            if found.is_some() {
+                return Err(LitError::with_code(
+                    ErrorCode::InvalidInput,
+                    format!("Duplicate '{key}' query parameter"),
+                ));
+            }
+            found = Some(String::new());
+        }
+    }
+    Ok(found)
+}
+
+/// Centralized repository selector validation rejecting non-string values
+/// and conflicting selectors across arguments, headers, and query parameters.
+pub(crate) fn resolve_repo_selector(
+    arg_value: Option<&serde_json::Value>,
+    header_repo: Option<&str>,
+    query_repo: Option<&str>,
+) -> Result<Option<String>, LitError> {
+    let arg_repo = match arg_value {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.trim()),
+        Some(_) => {
+            return Err(LitError::with_code(
+                ErrorCode::InvalidInput,
+                "Repository selector 'repo' must be a string",
+            ))
+        }
+    };
+    let mut chosen: Option<&str> = None;
+    for candidate in [arg_repo, header_repo, query_repo].into_iter().flatten() {
+        if let Some(prev) = chosen {
+            if prev != candidate {
+                return Err(LitError::with_code(
+                    ErrorCode::InvalidInput,
+                    "Conflicting repository selectors",
+                ));
+            }
+        } else {
+            chosen = Some(candidate);
+        }
+    }
+    Ok(chosen.map(str::to_owned))
+}
+
 /// Execute a `lit --json ...` subcommand strictly rooted at `ctx.root` without
 /// mutating process-wide CWD, inheriting ambient credentials, or dropping airgap policy.
 pub(crate) fn run_cli_json_in(
@@ -760,6 +823,26 @@ pub(crate) fn run_cli_json_in(
     timeout: Duration,
     secrets: &[&str],
 ) -> Result<String, LitError> {
+    run_cli_json_in_with_cancel(ctx, args, stdin_bytes, timeout, secrets, &[], None)
+}
+
+pub(crate) fn run_cli_json_in_with_cancel(
+    ctx: &RepoContext,
+    args: &[String],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    secrets: &[&str],
+    extra_roots: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+) -> Result<String, LitError> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) || shutdown_signal_received() {
+        return Err(LitError::with_code(
+            ErrorCode::GeneralError,
+            "Server shutting down",
+        ));
+    }
+    // Re-verify repository and metadata directory identity immediately prior to spawn.
+    let verified = inspect_repo_identity(&ctx.root)?;
     let binary = resolve_lit_binary()?;
     let mut cmd = Command::new(binary);
     cmd.env_clear();
@@ -773,7 +856,7 @@ pub(crate) fn run_cli_json_in(
     }
     cmd.arg("--json")
         .args(args)
-        .current_dir(&ctx.root)
+        .current_dir(&verified.root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -815,6 +898,16 @@ pub(crate) fn run_cli_json_in(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) || shutdown_signal_received() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(LitError::structured(
+                        ErrorCode::GeneralError,
+                        "Command cancelled during server shutdown",
+                        "Subprocess killed due to shutdown",
+                        true,
+                    ));
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -856,7 +949,12 @@ pub(crate) fn run_cli_json_in(
         ));
     }
 
-    let roots = [ctx.root.clone()];
+    let mut roots = vec![ctx.root.clone()];
+    for r in extra_roots {
+        if !roots.contains(r) {
+            roots.push(r.clone());
+        }
+    }
 
     if status.success() {
         let out = String::from_utf8(stdout_bytes).map_err(|_| {
@@ -872,7 +970,9 @@ pub(crate) fn run_cli_json_in(
             sanitize_json_value(&mut parsed, &roots, secrets);
             return Ok(serde_json::to_string(&parsed).unwrap_or_else(|_| trimmed.to_string()));
         }
-        return Ok(sanitize_error_message(trimmed, Some(&ctx.root), secrets));
+        let mut s = serde_json::Value::String(trimmed.to_string());
+        sanitize_json_value(&mut s, &roots, secrets);
+        return Ok(s.as_str().unwrap_or_default().to_string());
     }
 
     // Some commands (e.g. `batch --fail-on-error`, `audit verify`) emit structured JSON on stdout even with exit code 1.
@@ -896,7 +996,9 @@ pub(crate) fn run_cli_json_in(
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Command failed");
-            let safe_msg = sanitize_error_message(raw_msg, Some(&ctx.root), secrets);
+            let mut msg_val = serde_json::Value::String(raw_msg.to_string());
+            sanitize_json_value(&mut msg_val, &roots, secrets);
+            let safe_msg = msg_val.as_str().unwrap_or("Command failed").to_string();
             return Err(LitError::structured(
                 map_error_code(code_str),
                 safe_msg,
@@ -927,8 +1029,18 @@ pub(crate) fn run_cli_data_in(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     secrets: &[&str],
+    extra_roots: &[PathBuf],
+    cancel: Option<&AtomicBool>,
 ) -> Result<serde_json::Value, LitError> {
-    let raw = run_cli_json_in(ctx, args, stdin_bytes, timeout, secrets)?;
+    let raw = run_cli_json_in_with_cancel(
+        ctx,
+        args,
+        stdin_bytes,
+        timeout,
+        secrets,
+        extra_roots,
+        cancel,
+    )?;
     let mut parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
         LitError::structured(
             ErrorCode::GeneralError,
@@ -1159,19 +1271,37 @@ fn handle_http_request(
         return;
     }
 
-    let query_repo = parse_query_param(&url, "repo");
-    if let (Some(h), Some(q)) = (repo_header.as_deref(), query_repo.as_deref()) {
-        if h != q {
-            let resp = Response::from_string(
-                r#"{"status":"error","error":{"code":"INVALID_INPUT","message":"Conflicting repository selectors"}}"#,
-            )
-            .with_status_code(StatusCode(400))
-            .with_header(json_content_type());
+    let query_repo = match parse_unique_query_param(&url, "repo") {
+        Ok(q) => q,
+        Err(e) => {
+            let body = serde_json::json!({
+                "status": "error",
+                "error": {"code": e.error_code(), "message": e.user_message()}
+            })
+            .to_string();
+            let resp = Response::from_string(body)
+                .with_status_code(StatusCode(400))
+                .with_header(json_content_type());
             let _ = request.respond(resp);
             return;
         }
-    }
-    let effective_repo = repo_header.as_deref().or(query_repo.as_deref());
+    };
+    let effective_repo =
+        match resolve_repo_selector(None, repo_header.as_deref(), query_repo.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                let body = serde_json::json!({
+                    "status": "error",
+                    "error": {"code": e.error_code(), "message": e.user_message()}
+                })
+                .to_string();
+                let resp = Response::from_string(body)
+                    .with_status_code(StatusCode(400))
+                    .with_header(json_content_type());
+                let _ = request.respond(resp);
+                return;
+            }
+        };
 
     let body_str = match read_bounded_body(&mut request, MAX_BODY_SIZE) {
         Ok(body) => body,
@@ -1198,8 +1328,14 @@ fn handle_http_request(
     };
 
     let secrets: Vec<&str> = token.into_iter().collect();
-    let result =
-        route_registry_request(method, &url, &body_str, effective_repo, registry, &secrets);
+    let result = route_registry_request(
+        method,
+        &url,
+        &body_str,
+        effective_repo.as_deref(),
+        registry,
+        &secrets,
+    );
 
     match result {
         Ok((status, body)) => {

@@ -355,8 +355,27 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
     );
     assert_eq!(status, 404);
 
-    // 5. Notification returns 202 in Streamable HTTP mode
+    // 5. Notification requires valid session in Streamable HTTP mode (M-R1) and returns 202 when valid
     let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let (status, _, _) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        notif,
+        &[("Authorization", &auth_header)],
+    );
+    assert_eq!(status, 400);
+    let (status, _, _) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        notif,
+        &[
+            ("Authorization", &auth_header),
+            ("Mcp-Session-Id", "no-such-session"),
+        ],
+    );
+    assert_eq!(status, 404);
     let (status, _, _) = http_request(
         port,
         "POST",
@@ -496,6 +515,55 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
         parsed["result"]["structuredContent"]["error"]["code"],
         "AUTH_FAILED"
     );
+
+    // Allowed repo-local preference key succeeds (M-R5)
+    let ok_cfg = json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {"name": "lit_config", "arguments": {"action": "set", "key": "core.default_branch", "value": "main", "repo": "alpha"}}
+    });
+    let (_, _, body) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        &ok_cfg.to_string(),
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert!(parsed["result"].get("isError").is_none(), "{body}");
+
+    // Named lit_reflog passes --ref-name correctly (M-R4)
+    let reflog_req = json!({
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": {"name": "lit_reflog", "arguments": {"ref_name": "HEAD", "count": 5, "repo": "alpha"}}
+    });
+    let (_, _, body) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        &reflog_req.to_string(),
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert!(parsed["result"].get("isError").is_none(), "{body}");
+
+    // Conflicting repo selectors rejected on resources/read (H-R2)
+    let conflict_res = json!({
+        "jsonrpc": "2.0", "id": 13, "method": "resources/read",
+        "params": {"uri": "lit://status", "repo": "alpha"}
+    });
+    let (_, _, body) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        &conflict_res.to_string(),
+        &[
+            ("Authorization", &auth_header),
+            ("Mcp-Session-Id", &sid),
+            ("X-Lit-Repo", "beta"),
+        ],
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["error"]["data"]["code"], "INVALID_INPUT");
 
     // 9. DELETE session teardown invalidates session
     let (status, _, _) = http_request(
