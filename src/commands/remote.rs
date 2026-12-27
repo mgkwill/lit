@@ -1,5 +1,5 @@
 use crate::core::find_repo_root;
-use crate::network::{AirgapConfig, AirgapValidator, NetworkValidator};
+use crate::network::{enforce_url_policy, EffectivePolicy};
 use crate::response::{RemoteEntry, RemoteResponse};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -93,15 +93,10 @@ pub fn execute(
 
     match command {
         Some(crate::RemoteCommands::Add { name, url }) => {
-            // Check if airgap mode is enabled
-            let explicit_git = super::git_remote::explicit(&url)?.is_some();
-            if explicit_git || AirgapConfig::is_airgap_mode() {
-                let validator = AirgapValidator::new()?;
-                validator.validate_transport(&url)?;
-            } else if url.starts_with("lit://") {
-                let validator = NetworkValidator::new()?;
-                validator.validate_url(&url)?;
-            }
+            // Single policy gate BEFORE git_remote validation, discovery, or saving.
+            let policy = EffectivePolicy::load(Some(&repo_root))?;
+            enforce_url_policy(&url, &policy)?;
+            let _ = super::git_remote::explicit(&url)?;
 
             let mut config = RemoteConfig::load(&repo_root)?;
             if config.remotes.contains_key(&name) {

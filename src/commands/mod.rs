@@ -1,4 +1,5 @@
 pub mod add;
+pub mod audit;
 pub mod batch;
 pub mod bisect;
 pub mod blame;

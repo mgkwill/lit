@@ -197,3 +197,67 @@ fn test_config_set_unsupported_key() {
         "Error should mention not supported"
     );
 }
+
+#[test]
+fn test_config_get_succeeds_for_every_show_key() {
+    let temp = init_test_repo();
+    let _cwd = super::test_helpers::CwdGuard::new(temp.path());
+
+    let show = lit::commands::config::execute(Some(lit::ConfigCommands::Show)).unwrap();
+    let entries = match show {
+        lit::response::ConfigResponse::Show { entries } => entries,
+        other => panic!("Expected ConfigResponse::Show, got {:?}", other),
+    };
+    assert!(!entries.is_empty(), "Config show should return entries");
+    // Ensure two-class LitConfig keys are represented alongside airgap/network keys.
+    let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+    assert!(keys.contains(&"core.default_branch"));
+    assert!(keys.contains(&"performance.parallel_io"));
+    assert!(keys.contains(&"airgap.enabled"));
+    assert!(keys.contains(&"network.allow_loopback"));
+
+    for entry in entries {
+        let got = lit::commands::config::execute(Some(lit::ConfigCommands::Get {
+            key: entry.key.clone(),
+        }))
+        .unwrap_or_else(|e| {
+            panic!(
+                "config get '{}' failed: {}",
+                entry.key,
+                e.internal_message()
+            )
+        });
+        match got {
+            lit::response::ConfigResponse::Get { key, value } => {
+                assert_eq!(key, entry.key);
+                assert_eq!(
+                    value, entry.value,
+                    "Mismatch between config show and config get for key '{}'",
+                    key
+                );
+            }
+            other => panic!("Expected ConfigResponse::Get, got {:?}", other),
+        }
+    }
+}
+
+#[test]
+fn test_config_set_lit_preference_key() {
+    let temp = init_test_repo();
+    let _cwd = super::test_helpers::CwdGuard::new(temp.path());
+
+    lit::commands::config::execute(Some(lit::ConfigCommands::Set {
+        key: "core.default_branch".to_string(),
+        value: "trunk".to_string(),
+    }))
+    .unwrap();
+
+    let got = lit::commands::config::execute(Some(lit::ConfigCommands::Get {
+        key: "core.default_branch".to_string(),
+    }))
+    .unwrap();
+    match got {
+        lit::response::ConfigResponse::Get { value, .. } => assert_eq!(value, "trunk"),
+        other => panic!("Expected ConfigResponse::Get, got {:?}", other),
+    }
+}

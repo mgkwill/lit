@@ -69,6 +69,25 @@ pub(super) fn explicit(url: &str) -> Result<Option<GitRemote<'_>>, LitError> {
 }
 
 pub(super) fn discover(url: &str) -> Result<Option<GitRemote<'_>>, LitError> {
+    // Defense-in-depth: never initiate HTTP probes or Git subprocesses for network
+    // endpoints when airgap mode is active.
+    if crate::network::AirgapConfig::is_airgap_mode() {
+        let ep = crate::network::TypedEndpoint::parse(url).map_err(LitError::network)?;
+        match ep {
+            crate::network::TypedEndpoint::LocalPath { .. }
+            | crate::network::TypedEndpoint::RemovableMedia { .. }
+            | crate::network::TypedEndpoint::NetworkShare { .. }
+            | crate::network::TypedEndpoint::FileUrl { host: None, .. } => {}
+            _ => {
+                return Err(LitError::structured(
+                    crate::errors::ErrorCode::TransportDenied,
+                    "AIRGAP MODE: Network protocol is blocked during remote discovery.",
+                    "AIRGAP MODE: Network protocol is blocked during remote discovery.",
+                    false,
+                ));
+            }
+        }
+    }
     if let Some(remote) = explicit(url)? {
         return Ok(Some(remote));
     }

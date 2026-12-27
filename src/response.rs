@@ -1251,12 +1251,60 @@ pub struct VerifyResult {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct AuditInvalidEntry {
+    pub line: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LegacyAuditSummary {
+    pub path: String,
+    pub entries: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuditVerifyResponse {
+    pub valid: bool,
+    pub log_path: String,
+    pub log_state: String,
+    pub total_entries: usize,
+    pub valid_entries: usize,
+    pub invalid_entries: Vec<AuditInvalidEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_unsigned: Option<LegacyAuditSummary>,
+    pub message: String,
+}
+
+impl CommandResponse for AuditVerifyResponse {
+    fn command_name(&self) -> &'static str {
+        "audit"
+    }
+    fn human_readable(&self) -> String {
+        let mut out = format!("{}\n", self.message);
+        for item in &self.invalid_entries {
+            out.push_str(&format!("  [!] line {}: {}\n", item.line, item.reason));
+        }
+        if let Some(ref legacy) = self.legacy_unsigned {
+            out.push_str(&format!("  [legacy] {}: {}\n", legacy.path, legacy.message));
+        }
+        out.push_str(&format!(
+            "  state: {}, {}/{} entries valid ({})\n",
+            self.log_state, self.valid_entries, self.total_entries, self.log_path
+        ));
+        out
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct VerifyResponse {
     pub valid: bool,
     pub checks: Vec<VerifyResult>,
     pub objects_checked: usize,
     pub refs_checked: usize,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditVerifyResponse>,
 }
 
 impl CommandResponse for VerifyResponse {

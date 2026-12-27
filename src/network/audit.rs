@@ -1,246 +1,777 @@
-/// Audit Log with HMAC Integrity Protection
-/// Provides tamper-evident logging for security events
+//! Audit Log with HMAC-SHA256 hash-chained integrity protection.
+//!
+//! Format v2 (JSON Lines): each line contains `version`, monotonic `seq`,
+//! RFC 3339 `timestamp`, `event_type`, sanitized `action` (and optional
+//! sanitized `target`), `prev_mac` chained to the previous entry's `entry_mac`,
+//! and `entry_mac` computed with domain-separated length-prefixed HMAC-SHA256.
+//!
+//! Note on tail truncation: a hash chain without an external signed checkpoint
+//! detects tampering, insertion, reordering, duplication, and deletion at the
+//! start or middle of the log, but cannot independently detect silent deletion
+//! of trailing entries.
+
+use crate::network::endpoint::{home_dir, sanitize_url_for_audit};
 use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Audit log manager with HMAC signing
-pub struct AuditLog {
-    log_path: PathBuf,
-    signing_key: Zeroizing<Vec<u8>>,
+const AUDIT_VERSION: u32 = 2;
+const KEY_LEN: usize = 32;
+const GENESIS_PREV_MAC: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+static PROCESS_AUDIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Structured, sanitized audit entry stored as one JSON line in `audit.log`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub version: u32,
+    pub seq: u64,
+    pub timestamp: String,
+    pub event_type: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub prev_mac: String,
+    pub entry_mac: String,
 }
 
-impl AuditLog {
-    /// Create or load an audit log with HMAC signing
-    pub fn new(log_path: Option<&str>) -> Result<Self, String> {
-        let log_path = if let Some(path) = log_path {
-            PathBuf::from(shellexpand::tilde(path).as_ref())
-        } else {
-            Self::default_log_path()?
-        };
+/// Distinguishes a missing log file from an existing empty or populated log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogState {
+    Missing,
+    Empty,
+    Present,
+}
 
-        // Create log directory if needed
-        if let Some(parent) = log_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create log directory: {}", e))?;
+impl LogState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogState::Missing => "missing",
+            LogState::Empty => "empty",
+            LogState::Present => "present",
         }
-
-        // Load or generate signing key
-        let signing_key = Self::get_or_create_signing_key()?;
-
-        // Set restrictive permissions on log file
-        #[cfg(unix)]
-        if log_path.exists() {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&log_path)
-                .map_err(|e| format!("Failed to get log file metadata: {}", e))?
-                .permissions();
-            perms.set_mode(0o600); // Owner read/write only
-            fs::set_permissions(&log_path, perms)
-                .map_err(|e| format!("Failed to set log file permissions: {}", e))?;
-        }
-
-        Ok(AuditLog {
-            log_path,
-            signing_key,
-        })
-    }
-
-    /// Append a signed entry to the audit log
-    pub fn log(&self, event_type: &str, message: &str) -> Result<(), String> {
-        let timestamp = chrono::Utc::now().to_rfc3339();
-        let log_message = format!("{} | {} | {}", timestamp, event_type, message);
-
-        // Create HMAC signature
-        let signature = self.sign_message(&log_message)?;
-
-        // Format: timestamp | event_type | message | signature
-        let signed_entry = format!("{} | {}\n", log_message, hex::encode(signature));
-
-        // Append to log file
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-            .map_err(|e| format!("Failed to open log file: {}", e))?;
-
-        file.write_all(signed_entry.as_bytes())
-            .map_err(|e| format!("Failed to write to log: {}", e))?;
-
-        Ok(())
-    }
-
-    /// Verify the integrity of all log entries
-    pub fn verify(&self) -> Result<VerificationResult, String> {
-        if !self.log_path.exists() {
-            return Ok(VerificationResult {
-                total_entries: 0,
-                valid_entries: 0,
-                invalid_entries: vec![],
-            });
-        }
-
-        let content = fs::read_to_string(&self.log_path)
-            .map_err(|e| format!("Failed to read log file: {}", e))?;
-
-        let mut total = 0;
-        let mut valid = 0;
-        let mut invalid = vec![];
-
-        for (line_num, line) in content.lines().enumerate() {
-            total += 1;
-
-            // Parse line: timestamp | event_type | message | signature
-            let parts: Vec<&str> = line.rsplitn(2, " | ").collect();
-            if parts.len() != 2 {
-                invalid.push((line_num + 1, "Invalid format".to_string()));
-                continue;
-            }
-
-            let signature_hex = parts[0];
-            let message = parts[1];
-
-            // Decode signature
-            let stored_signature = match hex::decode(signature_hex) {
-                Ok(sig) => sig,
-                Err(_) => {
-                    invalid.push((line_num + 1, "Invalid signature encoding".to_string()));
-                    continue;
-                }
-            };
-
-            // Verify signature
-            match self.verify_signature(message, &stored_signature) {
-                Ok(true) => valid += 1,
-                Ok(false) => invalid.push((line_num + 1, "Invalid signature".to_string())),
-                Err(e) => invalid.push((line_num + 1, format!("Verification error: {}", e))),
-            }
-        }
-
-        Ok(VerificationResult {
-            total_entries: total,
-            valid_entries: valid,
-            invalid_entries: invalid,
-        })
-    }
-
-    /// Sign a message with HMAC-SHA256
-    fn sign_message(&self, message: &str) -> Result<Vec<u8>, String> {
-        let mut mac = HmacSha256::new_from_slice(&self.signing_key)
-            .map_err(|e| format!("HMAC initialization failed: {}", e))?;
-
-        mac.update(message.as_bytes());
-        Ok(mac.finalize().into_bytes().to_vec())
-    }
-
-    /// Verify a message signature
-    fn verify_signature(&self, message: &str, signature: &[u8]) -> Result<bool, String> {
-        let mut mac = HmacSha256::new_from_slice(&self.signing_key)
-            .map_err(|e| format!("HMAC initialization failed: {}", e))?;
-
-        mac.update(message.as_bytes());
-
-        match mac.verify_slice(signature) {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
-        }
-    }
-
-    /// Get or create the HMAC signing key
-    fn get_or_create_signing_key() -> Result<Zeroizing<Vec<u8>>, String> {
-        let key_path = Self::signing_key_path()?;
-
-        if key_path.exists() {
-            // Load existing key
-            let key_data =
-                fs::read(&key_path).map_err(|e| format!("Failed to read signing key: {}", e))?;
-            Ok(Zeroizing::new(key_data))
-        } else {
-            // Generate new key
-            use aes_gcm::aead::rand_core::RngCore;
-            use aes_gcm::aead::OsRng;
-
-            let mut key = vec![0u8; 32]; // 256-bit key
-            OsRng.fill_bytes(&mut key);
-
-            // Save key with restrictive permissions
-            fs::write(&key_path, &key)
-                .map_err(|e| format!("Failed to write signing key: {}", e))?;
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = fs::metadata(&key_path)
-                    .map_err(|e| format!("Failed to get key file metadata: {}", e))?
-                    .permissions();
-                perms.set_mode(0o600); // Owner read/write only
-                fs::set_permissions(&key_path, perms)
-                    .map_err(|e| format!("Failed to set key file permissions: {}", e))?;
-            }
-
-            #[cfg(windows)]
-            {
-                // SECURITY: On Windows, mark file as read-only for the owner.
-                // Full DACL restriction would require winapi; read-only is a
-                // reasonable baseline to prevent accidental writes.
-                let mut perms = fs::metadata(&key_path)
-                    .map_err(|e| format!("Failed to get key file metadata: {}", e))?
-                    .permissions();
-                perms.set_readonly(true);
-                fs::set_permissions(&key_path, perms)
-                    .map_err(|e| format!("Failed to set key file permissions: {}", e))?;
-            }
-
-            Ok(Zeroizing::new(key))
-        }
-    }
-
-    /// Get default log path
-    fn default_log_path() -> Result<PathBuf, String> {
-        let home = dirs::home_dir().ok_or("Could not determine home directory")?;
-        Ok(home.join(".lit").join("audit.log"))
-    }
-
-    /// Get signing key path
-    fn signing_key_path() -> Result<PathBuf, String> {
-        let home = dirs::home_dir().ok_or("Could not determine home directory")?;
-        Ok(home.join(".lit").join("audit.key"))
     }
 }
 
-/// Result of audit log verification
-#[derive(Debug)]
+/// Information about a legacy audit log migration boundary
+/// (either unsigned `~/.lit/airgap_audit.log` or pre-chain v1 `~/.lit/audit.log`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyAuditInfo {
+    pub path: String,
+    pub entries: usize,
+    pub message: String,
+}
+
+/// Result of audit log verification.
+#[derive(Debug, Clone)]
 pub struct VerificationResult {
+    pub state: LogState,
+    pub log_path: PathBuf,
     pub total_entries: usize,
     pub valid_entries: usize,
     pub invalid_entries: Vec<(usize, String)>, // (line_number, error)
+    pub legacy_boundary: Option<LegacyAuditInfo>,
 }
 
 impl VerificationResult {
-    /// Check if all entries are valid
+    /// Check if all present entries are valid.
     pub fn is_valid(&self) -> bool {
         self.invalid_entries.is_empty()
     }
 
-    /// Get verification summary
+    /// Get human-readable verification summary.
     pub fn summary(&self) -> String {
-        if self.is_valid() {
-            format!(
-                "✓ All {} audit log entries verified successfully",
-                self.total_entries
-            )
-        } else {
-            format!(
-                "✗ Verification failed: {}/{} entries invalid",
+        if !self.is_valid() {
+            return format!(
+                "Verification failed: {}/{} entries invalid",
                 self.invalid_entries.len(),
                 self.total_entries
-            )
+            );
         }
+        match self.state {
+            LogState::Missing => "No audit log file found (missing)".to_string(),
+            LogState::Empty => "Audit log exists and is empty (0 entries)".to_string(),
+            LogState::Present => format!(
+                "All {} audit log entries verified successfully",
+                self.total_entries
+            ),
+        }
+    }
+}
+
+/// Audit log manager with HMAC-SHA256 hash chaining and locked appends.
+pub struct AuditLog {
+    log_path: PathBuf,
+    key_path: PathBuf,
+    signing_key: Zeroizing<Vec<u8>>,
+}
+
+impl AuditLog {
+    /// Create or load an audit log using the default signing key (`~/.lit/audit.key`).
+    pub fn new(log_path: Option<&str>) -> Result<Self, String> {
+        let log_path = resolve_log_path(log_path)?;
+        let key_path = Self::signing_key_path()?;
+        Self::with_key_path_inner(log_path, key_path)
+    }
+
+    /// Create or load an audit log with an explicit signing key path (useful for
+    /// isolated tests and custom deployments).
+    pub fn with_key_path(log_path: &Path, key_path: &Path) -> Result<Self, String> {
+        Self::with_key_path_inner(log_path.to_path_buf(), key_path.to_path_buf())
+    }
+
+    fn with_key_path_inner(mut log_path: PathBuf, key_path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = log_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create log directory: {}", e))?;
+            }
+        }
+        if let Some(parent) = key_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create key directory: {}", e))?;
+            }
+        }
+
+        let signing_key = get_or_create_signing_key(&key_path)?;
+
+        // If the target path is a pre-migration legacy v1 pipe-delimited log
+        // (and NOT a corrupted v2 JSONL log), preserve it untouched and route
+        // hash-chained v2 entries to the companion `<stem>.v2.log` file.
+        if is_pure_legacy_v1_log(&log_path, &signing_key) {
+            log_path = companion_v2_log_path(&log_path);
+        }
+
+        Ok(AuditLog {
+            log_path,
+            key_path,
+            signing_key,
+        })
+    }
+
+    /// Return the path to the audit log file.
+    pub fn log_path(&self) -> &Path {
+        &self.log_path
+    }
+
+    /// Return the path to the signing key file.
+    pub fn key_path(&self) -> &Path {
+        &self.key_path
+    }
+
+    /// Append a signed, hash-chained entry to the audit log.
+    /// Raw URL credentials in `message` are sanitized before signing and writing.
+    pub fn log(&self, event_type: &str, message: &str) -> Result<(), String> {
+        let sanitized_action = sanitize_message_for_audit(message);
+        self.log_structured(event_type, &sanitized_action, None)
+    }
+
+    /// Append a structured, sanitized, hash-chained entry to the audit log.
+    pub fn log_structured(
+        &self,
+        event_type: &str,
+        action: &str,
+        target: Option<&str>,
+    ) -> Result<(), String> {
+        let sanitized_event = sanitize_control_chars(event_type);
+        let sanitized_action = sanitize_message_for_audit(action);
+        let sanitized_target = target.map(sanitize_url_for_audit);
+
+        let _proc_guard = PROCESS_AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&self.log_path)
+            .map_err(|e| format!("Failed to open log file: {}", e))?;
+
+        let _file_lock = FileLock::exclusive(&file)?;
+
+        let mut content = String::new();
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Failed to seek log file: {}", e))?;
+        file.read_to_string(&mut content)
+            .map_err(|e| format!("Failed to read existing log file: {}", e))?;
+
+        let (prev_seq, prev_mac) = if content.is_empty() {
+            (0u64, GENESIS_PREV_MAC.to_string())
+        } else {
+            if !content.ends_with('\n') {
+                return Err(
+                    "Audit log tail is truncated (missing trailing newline); refusing to append"
+                        .to_string(),
+                );
+            }
+            let last_line = content
+                .lines()
+                .last()
+                .ok_or_else(|| "Audit log is unreadable".to_string())?;
+            let last_entry: AuditEntry = serde_json::from_str(last_line).map_err(|_| {
+                "Audit log tail is not a valid v2 entry; refusing to append".to_string()
+            })?;
+            if last_entry.version != AUDIT_VERSION {
+                return Err(format!(
+                    "Audit log tail has unsupported version {}; refusing to append",
+                    last_entry.version
+                ));
+            }
+            (last_entry.seq, last_entry.entry_mac)
+        };
+
+        let seq = prev_seq
+            .checked_add(1)
+            .ok_or_else(|| "Audit log sequence overflow".to_string())?;
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        let entry_mac = compute_entry_mac(
+            &self.signing_key,
+            AUDIT_VERSION,
+            seq,
+            &timestamp,
+            &sanitized_event,
+            &sanitized_action,
+            sanitized_target.as_deref(),
+            &prev_mac,
+        )?;
+        let entry = AuditEntry {
+            version: AUDIT_VERSION,
+            seq,
+            timestamp,
+            event_type: sanitized_event,
+            action: sanitized_action,
+            target: sanitized_target,
+            prev_mac,
+            entry_mac: hex::encode(entry_mac),
+        };
+
+        let mut line = serde_json::to_string(&entry)
+            .map_err(|e| format!("Failed to serialize audit entry: {}", e))?;
+        line.push('\n');
+
+        file.seek(SeekFrom::End(0))
+            .map_err(|e| format!("Failed to seek to end of log file: {}", e))?;
+        file.write_all(line.as_bytes())
+            .map_err(|e| format!("Failed to write to log: {}", e))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush log: {}", e))?;
+        file.sync_data()
+            .map_err(|e| format!("Failed to sync log: {}", e))?;
+
+        Ok(())
+    }
+
+    /// Verify the integrity and hash chain of all log entries.
+    pub fn verify(&self) -> Result<VerificationResult, String> {
+        verify_with_key(
+            &self.log_path,
+            &self.signing_key,
+            check_legacy_boundary(&self.log_path),
+        )
+    }
+
+    /// Read-only verification that never creates a new `audit.log` or `audit.key`.
+    pub fn verify_readonly(
+        log_path: Option<&str>,
+        key_path: Option<&Path>,
+    ) -> Result<VerificationResult, String> {
+        let log_path = resolve_log_path(log_path)?;
+        let key_path = match key_path {
+            Some(p) => p.to_path_buf(),
+            None => Self::signing_key_path()?,
+        };
+        let legacy_boundary = check_legacy_boundary(&log_path);
+
+        if !log_path.exists() {
+            return Ok(VerificationResult {
+                state: LogState::Missing,
+                log_path,
+                total_entries: 0,
+                valid_entries: 0,
+                invalid_entries: vec![],
+                legacy_boundary,
+            });
+        }
+
+        let meta =
+            fs::metadata(&log_path).map_err(|e| format!("Failed to inspect audit log: {}", e))?;
+        if meta.len() == 0 {
+            return Ok(VerificationResult {
+                state: LogState::Empty,
+                log_path,
+                total_entries: 0,
+                valid_entries: 0,
+                invalid_entries: vec![],
+                legacy_boundary,
+            });
+        }
+
+        if !key_path.exists() {
+            return Err(
+                "Audit log exists and is non-empty, but signing key is missing; cannot verify integrity"
+                    .to_string(),
+            );
+        }
+        let signing_key = read_signing_key(&key_path)?;
+        if is_pure_legacy_v1_log(&log_path, &signing_key) {
+            let v1_count = fs::read_to_string(&log_path)
+                .map_err(|e| format!("Failed to read legacy audit log: {}", e))?
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            let v2_path = companion_v2_log_path(&log_path);
+            let mut result = if v2_path.exists() {
+                verify_with_key(&v2_path, &signing_key, legacy_boundary)?
+            } else {
+                VerificationResult {
+                    state: LogState::Empty,
+                    log_path: v2_path,
+                    total_entries: 0,
+                    valid_entries: 0,
+                    invalid_entries: vec![],
+                    legacy_boundary,
+                }
+            };
+            let v1_note = format!(
+                "Legacy v1 HMAC audit log detected at {} ({v1_count} verified line(s), no hash chaining); \
+                 preserved separate from v2 log.",
+                log_path.display()
+            );
+            result.legacy_boundary = Some(match result.legacy_boundary.take() {
+                Some(existing) => LegacyAuditInfo {
+                    path: existing.path,
+                    entries: existing.entries + v1_count,
+                    message: format!("{} {}", existing.message, v1_note),
+                },
+                None => LegacyAuditInfo {
+                    path: log_path.display().to_string(),
+                    entries: v1_count,
+                    message: v1_note,
+                },
+            });
+            return Ok(result);
+        }
+        verify_with_key(&log_path, &signing_key, legacy_boundary)
+    }
+
+    /// Get default log path (`~/.lit/audit.log`).
+    pub fn default_log_path() -> Result<PathBuf, String> {
+        Ok(home_dir()?.join(".lit").join("audit.log"))
+    }
+
+    /// Get default signing key path (`~/.lit/audit.key`).
+    pub fn signing_key_path() -> Result<PathBuf, String> {
+        Ok(home_dir()?.join(".lit").join("audit.key"))
+    }
+
+    /// Get legacy unsigned airgap audit log path (`~/.lit/airgap_audit.log`).
+    pub fn legacy_airgap_log_path() -> Result<PathBuf, String> {
+        Ok(home_dir()?.join(".lit").join("airgap_audit.log"))
+    }
+}
+
+fn resolve_log_path(log_path: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(path) = log_path {
+        Ok(PathBuf::from(shellexpand::tilde(path).as_ref()))
+    } else {
+        AuditLog::default_log_path()
+    }
+}
+
+fn companion_v2_log_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("audit");
+    let ext = path.extension().and_then(|s| s.to_str());
+    let file_name = match ext {
+        Some(ext) if !ext.is_empty() => format!("{stem}.v2.{ext}"),
+        _ => format!("{stem}.v2.log"),
+    };
+    path.with_file_name(file_name)
+}
+
+/// Returns `true` only when `path` is a non-empty legacy v1 pipe-delimited log
+/// whose EVERY line is a valid v1 HMAC-SHA256 entry signed with `signing_key`.
+/// This prevents attackers from spoofing a v1 header to bypass v2 verification.
+fn is_pure_legacy_v1_log(path: &Path, signing_key: &[u8]) -> bool {
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return false;
+    }
+    for line in lines {
+        if line.trim_start().starts_with('{') {
+            return false;
+        }
+        let parts: Vec<&str> = line.rsplitn(2, " | ").collect();
+        if parts.len() != 2 {
+            return false;
+        }
+        let Ok(sig) = hex::decode(parts[0]) else {
+            return false;
+        };
+        if sig.len() != KEY_LEN {
+            return false;
+        }
+        let Ok(mut mac) = HmacSha256::new_from_slice(signing_key) else {
+            return false;
+        };
+        mac.update(parts[1].as_bytes());
+        if mac.verify_slice(&sig).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_legacy_boundary(log_path: &Path) -> Option<LegacyAuditInfo> {
+    let default_log = AuditLog::default_log_path().ok()?;
+    let legacy_path = AuditLog::legacy_airgap_log_path().ok()?;
+    if log_path != default_log || !legacy_path.exists() {
+        return None;
+    }
+    let content = fs::read_to_string(&legacy_path).ok()?;
+    let entries = content.lines().filter(|l| !l.trim().is_empty()).count();
+    Some(LegacyAuditInfo {
+        path: legacy_path.display().to_string(),
+        entries,
+        message: format!(
+            "Legacy unsigned airgap_audit.log detected ({entries} line(s)); \
+             pre-migration entries are NOT HMAC-verified and remain separate from audit.log."
+        ),
+    })
+}
+
+fn verify_with_key(
+    log_path: &Path,
+    signing_key: &[u8],
+    legacy_boundary: Option<LegacyAuditInfo>,
+) -> Result<VerificationResult, String> {
+    if !log_path.exists() {
+        return Ok(VerificationResult {
+            state: LogState::Missing,
+            log_path: log_path.to_path_buf(),
+            total_entries: 0,
+            valid_entries: 0,
+            invalid_entries: vec![],
+            legacy_boundary,
+        });
+    }
+
+    let _proc_guard = PROCESS_AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .open(log_path)
+        .map_err(|e| format!("Failed to open log file: {}", e))?;
+    let _file_lock = FileLock::shared(&file)?;
+
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|e| format!("Failed to read log file: {}", e))?;
+
+    if content.is_empty() {
+        return Ok(VerificationResult {
+            state: LogState::Empty,
+            log_path: log_path.to_path_buf(),
+            total_entries: 0,
+            valid_entries: 0,
+            invalid_entries: vec![],
+            legacy_boundary,
+        });
+    }
+
+    let mut total = 0usize;
+    let mut valid = 0usize;
+    let mut invalid = Vec::new();
+    let mut expected_seq = 1u64;
+    let mut expected_prev_mac = GENESIS_PREV_MAC.to_string();
+
+    for (idx, line) in content.lines().enumerate() {
+        let line_num = idx + 1;
+        total += 1;
+
+        let entry: AuditEntry = match serde_json::from_str(line) {
+            Ok(e) => e,
+            Err(_) => {
+                invalid.push((
+                    line_num,
+                    "Invalid audit entry format (expected v2 JSONL record)".to_string(),
+                ));
+                continue;
+            }
+        };
+
+        if entry.version != AUDIT_VERSION {
+            invalid.push((
+                line_num,
+                format!("Unsupported audit entry version: {}", entry.version),
+            ));
+            continue;
+        }
+
+        if entry.seq != expected_seq {
+            invalid.push((
+                line_num,
+                format!(
+                    "Sequence mismatch: expected {}, found {} (possible deletion or reordering)",
+                    expected_seq, entry.seq
+                ),
+            ));
+            // Resync chain expectation so subsequent entries report accurately.
+            expected_seq = entry.seq.saturating_add(1);
+            expected_prev_mac = entry.entry_mac.clone();
+            continue;
+        }
+
+        if entry.prev_mac != expected_prev_mac {
+            invalid.push((
+                line_num,
+                "Hash chain broken: prev_mac does not match previous entry_mac".to_string(),
+            ));
+            expected_seq = entry.seq.saturating_add(1);
+            expected_prev_mac = entry.entry_mac.clone();
+            continue;
+        }
+
+        let stored_mac = match hex::decode(&entry.entry_mac) {
+            Ok(sig) => sig,
+            Err(_) => {
+                invalid.push((line_num, "Invalid entry_mac hex encoding".to_string()));
+                expected_seq = entry.seq.saturating_add(1);
+                expected_prev_mac = entry.entry_mac.clone();
+                continue;
+            }
+        };
+
+        match verify_entry_mac(signing_key, &entry, &stored_mac) {
+            Ok(true) => valid += 1,
+            Ok(false) => invalid.push((line_num, "Invalid HMAC signature".to_string())),
+            Err(e) => invalid.push((line_num, format!("Verification error: {}", e))),
+        }
+
+        expected_seq = entry.seq.saturating_add(1);
+        expected_prev_mac = entry.entry_mac;
+    }
+
+    if !content.ends_with('\n') {
+        invalid.push((
+            total.max(1),
+            "Audit log is missing trailing newline (possible partial write or truncation)"
+                .to_string(),
+        ));
+    }
+
+    Ok(VerificationResult {
+        state: LogState::Present,
+        log_path: log_path.to_path_buf(),
+        total_entries: total,
+        valid_entries: valid,
+        invalid_entries: invalid,
+        legacy_boundary,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_entry_mac(
+    key: &[u8],
+    version: u32,
+    seq: u64,
+    timestamp: &str,
+    event_type: &str,
+    action: &str,
+    target: Option<&str>,
+    prev_mac: &str,
+) -> Result<Vec<u8>, String> {
+    let mut mac = HmacSha256::new_from_slice(key)
+        .map_err(|e| format!("HMAC initialization failed: {}", e))?;
+    mac.update(b"openlit-audit-v2\0");
+    mac.update(&version.to_be_bytes());
+    mac.update(&seq.to_be_bytes());
+    for field in [
+        timestamp,
+        event_type,
+        action,
+        target.unwrap_or(""),
+        prev_mac,
+    ] {
+        mac.update(&(field.len() as u64).to_be_bytes());
+        mac.update(field.as_bytes());
+    }
+    mac.update(&[u8::from(target.is_some())]);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn verify_entry_mac(key: &[u8], entry: &AuditEntry, signature: &[u8]) -> Result<bool, String> {
+    let mut mac = HmacSha256::new_from_slice(key)
+        .map_err(|e| format!("HMAC initialization failed: {}", e))?;
+    mac.update(b"openlit-audit-v2\0");
+    mac.update(&entry.version.to_be_bytes());
+    mac.update(&entry.seq.to_be_bytes());
+    for field in [
+        entry.timestamp.as_str(),
+        entry.event_type.as_str(),
+        entry.action.as_str(),
+        entry.target.as_deref().unwrap_or(""),
+        entry.prev_mac.as_str(),
+    ] {
+        mac.update(&(field.len() as u64).to_be_bytes());
+        mac.update(field.as_bytes());
+    }
+    mac.update(&[u8::from(entry.target.is_some())]);
+    Ok(mac.verify_slice(signature).is_ok())
+}
+
+fn get_or_create_signing_key(key_path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    use aes_gcm::aead::rand_core::RngCore;
+    use aes_gcm::aead::OsRng;
+
+    let mut candidate = Zeroizing::new(vec![0u8; KEY_LEN]);
+    OsRng.fill_bytes(&mut candidate);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Atomically create the key with owner-only permissions (no post-write chmod race).
+        opts.mode(0o600);
+    }
+
+    match opts.open(key_path) {
+        Ok(mut file) => {
+            file.write_all(&candidate)
+                .map_err(|e| format!("Failed to write signing key: {}", e))?;
+            file.sync_all()
+                .map_err(|e| format!("Failed to sync signing key: {}", e))?;
+            #[cfg(windows)]
+            {
+                let mut perms = fs::metadata(key_path)
+                    .map_err(|e| format!("Failed to get key file metadata: {}", e))?
+                    .permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(key_path, perms)
+                    .map_err(|e| format!("Failed to set key file permissions: {}", e))?;
+            }
+            Ok(candidate)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => read_signing_key(key_path),
+        Err(e) => Err(format!("Failed to create signing key: {}", e)),
+    }
+}
+
+fn read_signing_key(key_path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(key_path)
+            .map_err(|e| format!("Failed to inspect signing key metadata: {}", e))?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "Audit signing key has overly permissive mode {:o}; expected 0600",
+                mode
+            ));
+        }
+    }
+    let key_data = fs::read(key_path).map_err(|e| format!("Failed to read signing key: {}", e))?;
+    if key_data.len() != KEY_LEN {
+        return Err(format!(
+            "Audit signing key has invalid length ({} bytes; expected {})",
+            key_data.len(),
+            KEY_LEN
+        ));
+    }
+    Ok(Zeroizing::new(key_data))
+}
+
+fn sanitize_control_chars(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn sanitize_message_for_audit(message: &str) -> String {
+    let cleaned = sanitize_control_chars(message);
+    cleaned
+        .split(' ')
+        .map(|token| {
+            if token.contains("://") || (token.contains('@') && token.contains(':')) {
+                sanitize_url_for_audit(token)
+            } else {
+                token.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct FileLock {
+    fd: std::os::unix::io::RawFd,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl FileLock {
+    fn exclusive(file: &File) -> Result<Self, String> {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "Failed to acquire exclusive audit log lock: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { fd })
+    }
+
+    fn shared(file: &File) -> Result<Self, String> {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let rc = unsafe { libc::flock(fd, libc::LOCK_SH) };
+        if rc != 0 {
+            return Err(format!(
+                "Failed to acquire shared audit log lock: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { fd })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.fd, libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+struct FileLock;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+impl FileLock {
+    fn exclusive(_file: &File) -> Result<Self, String> {
+        Ok(Self)
+    }
+    fn shared(_file: &File) -> Result<Self, String> {
+        Ok(Self)
     }
 }
 
@@ -262,6 +793,7 @@ mod tests {
 
         // Verify
         let result = audit.verify().unwrap();
+        assert_eq!(result.state, LogState::Present);
         assert_eq!(result.total_entries, 2);
         assert_eq!(result.valid_entries, 2);
         assert!(result.is_valid());
@@ -289,6 +821,93 @@ mod tests {
     }
 
     #[test]
+    fn test_deletion_and_reordering_detection() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_path = temp_dir.path().join("audit.log");
+        let key_path = temp_dir.path().join("audit.key");
+
+        let audit = AuditLog::with_key_path(&log_path, &key_path).unwrap();
+        audit.log("EV", "one").unwrap();
+        audit.log("EV", "two").unwrap();
+        audit.log("EV", "three").unwrap();
+
+        let lines: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines.len(), 3);
+
+        // Delete middle line
+        fs::write(&log_path, format!("{}\n{}\n", lines[0], lines[2])).unwrap();
+        let del_result = audit.verify().unwrap();
+        assert!(!del_result.is_valid());
+
+        // Delete first line
+        fs::write(&log_path, format!("{}\n{}\n", lines[1], lines[2])).unwrap();
+        let head_del_result = audit.verify().unwrap();
+        assert!(!head_del_result.is_valid());
+
+        // Reorder lines
+        fs::write(
+            &log_path,
+            format!("{}\n{}\n{}\n", lines[0], lines[2], lines[1]),
+        )
+        .unwrap();
+        let reorder_result = audit.verify().unwrap();
+        assert!(!reorder_result.is_valid());
+    }
+
+    #[test]
+    fn test_missing_vs_empty_log() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_path = temp_dir.path().join("missing.log");
+        let key_path = temp_dir.path().join("missing.key");
+
+        let missing =
+            AuditLog::verify_readonly(Some(log_path.to_str().unwrap()), Some(&key_path)).unwrap();
+        assert_eq!(missing.state, LogState::Missing);
+        assert!(missing.is_valid());
+        assert!(!key_path.exists());
+
+        fs::write(&log_path, "").unwrap();
+        let empty =
+            AuditLog::verify_readonly(Some(log_path.to_str().unwrap()), Some(&key_path)).unwrap();
+        assert_eq!(empty.state, LogState::Empty);
+        assert!(empty.is_valid());
+    }
+
+    #[test]
+    fn test_sanitizes_credentials_in_log() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_path = temp_dir.path().join("audit.log");
+        let key_path = temp_dir.path().join("audit.key");
+        let audit = AuditLog::with_key_path(&log_path, &key_path).unwrap();
+        audit
+            .log(
+                "NETWORK_ACCESS",
+                "https://alice:topsecret@example.com/repo.lit?token=abc",
+            )
+            .unwrap();
+        let raw = fs::read_to_string(&log_path).unwrap();
+        assert!(!raw.contains("topsecret"));
+        assert!(!raw.contains("abc"));
+        assert!(audit.verify().unwrap().is_valid());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_key_created_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_path = temp_dir.path().join("audit.log");
+        let key_path = temp_dir.path().join("audit.key");
+        let _audit = AuditLog::with_key_path(&log_path, &key_path).unwrap();
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
     fn test_signing_key_persistence() {
         let temp_dir = tempfile::tempdir().unwrap();
         let log_path = temp_dir.path().join("test.log");
@@ -302,5 +921,47 @@ mod tests {
         let result = audit2.verify().unwrap();
 
         assert!(result.is_valid());
+    }
+
+    #[test]
+    fn test_legacy_v1_boundary_and_v2_injection_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let legacy_path = temp_dir.path().join("audit.log");
+        let key_path = temp_dir.path().join("audit.key");
+
+        // Seed key and a valid legacy v1 pipe-delimited line.
+        let key = get_or_create_signing_key(&key_path).unwrap();
+        let payload = "2026-01-01T00:00:00Z | NETWORK_ACCESS | lit://192.168.1.1/repo";
+        let mut mac = HmacSha256::new_from_slice(&key).unwrap();
+        mac.update(payload.as_bytes());
+        let v1_line = format!("{payload} | {}\n", hex::encode(mac.finalize().into_bytes()));
+        fs::write(&legacy_path, &v1_line).unwrap();
+
+        // Opening preserves legacy v1 untouched and writes v2 entries to audit.v2.log.
+        let audit = AuditLog::with_key_path(&legacy_path, &key_path).unwrap();
+        assert_eq!(audit.log_path(), temp_dir.path().join("audit.v2.log"));
+        audit.log("TEST", "post-migration event").unwrap();
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), v1_line);
+
+        let verified =
+            AuditLog::verify_readonly(Some(legacy_path.to_str().unwrap()), Some(&key_path))
+                .unwrap();
+        assert!(verified.is_valid());
+        assert_eq!(verified.total_entries, 1);
+        assert!(verified.legacy_boundary.is_some());
+
+        // Injecting a v1 line into a v2 log MUST fail verification.
+        let mut v2_content = fs::read_to_string(audit.log_path()).unwrap();
+        v2_content.push_str(&v1_line);
+        fs::write(audit.log_path(), v2_content).unwrap();
+        let injected = audit.verify().unwrap();
+        assert!(!injected.is_valid());
+
+        // Tampering with legacy v1 line MUST fail verification.
+        fs::write(&legacy_path, v1_line.replace("192.168.1.1", "8.8.8.8")).unwrap();
+        let tampered_v1 =
+            AuditLog::verify_readonly(Some(legacy_path.to_str().unwrap()), Some(&key_path))
+                .unwrap();
+        assert!(!tampered_v1.is_valid());
     }
 }
