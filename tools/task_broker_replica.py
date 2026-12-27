@@ -22,6 +22,7 @@ from urllib.request import HTTPSHandler, Request, build_opener
 
 import broker_db
 import broker_observability as obs
+import forge_adapter
 import github_queue_coordinator as queue
 from github_app_credentials import InstallationToken
 from task_broker_checkpoint import staging_file, verify_checkpoint
@@ -47,6 +48,9 @@ class Authority:
     def __init__(self, root, manifest, github, reader, broker_reader):
         self.root = root
         self.manifest = manifest
+        forge_adapter.validate_target_branch(manifest.get('target_branch', 'main'))
+        if 'api_base_url' in manifest:
+            forge_adapter.validate_github_api_url(manifest['api_base_url'])
         self.github = github
         self.reader = reader
         self.broker_reader = broker_reader
@@ -156,14 +160,66 @@ class Authority:
                 return self.provider(json.loads(data))
             raise Rejected('unknown replica operation')
 
-    def provider(self, request, github=None):
+    def _verify_queue_target(self, github, node, head, target_branch, *, registered_branches=None):
+        query = """query VerifyQueueTarget($id:ID!) {
+          node(id:$id) {
+            ... on PullRequest {
+              id headRefOid headRefName baseRefName
+              repository { nameWithOwner }
+              headRepository { nameWithOwner }
+            }
+          }
+        }"""
+        result = github.api('graphql', {'operationName': 'VerifyQueueTarget', 'query': query, 'variables': {'id': node}})
+        pr = ((result or {}).get('data') or {}).get('node') if isinstance(result, dict) else None
+        head_ref = pr.get('headRefName', '') if isinstance(pr, dict) else ''
+        allowed_branch = bool(re.fullmatch(r'agents/broker/attempt/[0-9a-f]{32}', head_ref))
+        if not allowed_branch and registered_branches:
+            allowed_branch = head_ref in registered_branches
+        if (not isinstance(pr, dict)
+                or pr.get('id') != node
+                or pr.get('headRefOid') != head
+                or pr.get('baseRefName') != target_branch
+                or (pr.get('repository') or {}).get('nameWithOwner') != self.manifest['repo']
+                or (pr.get('headRepository') or {}).get('nameWithOwner') != self.manifest['repo']
+                or not allowed_branch):
+            raise Rejected('queue target does not match repository, target branch, or registered proposal')
+
+    def _registered_branches_for_head(self, head, snapshot_raw=None):
+        branches = set()
+        try:
+            raw_bytes = snapshot_raw
+            if raw_bytes is None:
+                with closing(self.db()) as db:
+                    row = db.execute('SELECT snapshot FROM authority WHERE id=1').fetchone()
+                raw_bytes = bytes(row['snapshot']) if row and row['snapshot'] else None
+            if raw_bytes:
+                with staging_file(self.root) as path:
+                    path.write_bytes(raw_bytes)
+                    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as sdb:
+                        if sdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposals'").fetchone():
+                            for (spec_raw,) in sdb.execute('SELECT spec FROM proposals'):
+                                spec = json.loads(spec_raw)
+                                if spec.get('head') == head and isinstance(spec.get('branch'), str):
+                                    branches.add(spec['branch'])
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+        return branches
+
+    def provider(self, request, github=None, snapshot_raw=None):
         if github is None:
             github = self.github()
+        target_branch = forge_adapter.validate_target_branch(self.manifest.get('target_branch', 'main'))
         if request == {'operation':'installation'}:
             return github.api('installation/repositories', writer=True)
         if request.get('operation') == 'queue':
-            if set(request) != {'operation','kind','node','head'}:
+            if (set(request) != {'operation','kind','node','head'}
+                    or request['kind'] not in ('enqueue', 'dequeue', 'close')
+                    or not isinstance(request['node'], str) or not 0 < len(request['node']) <= 256
+                    or not isinstance(request['head'], str) or not re.fullmatch(r'[0-9a-f]{40}', request['head'])):
                 raise Rejected('invalid queue operation')
+            registered = self._registered_branches_for_head(request['head'], snapshot_raw=snapshot_raw)
+            self._verify_queue_target(github, request['node'], request['head'], target_branch, registered_branches=registered)
             return github.mutate(request['kind'],request['node'],request['head'])
         if request.get('operation') != 'publish' or set(request) != {'operation','path','payload'}:
             raise Rejected('invalid publication operation')
@@ -175,7 +231,7 @@ class Authority:
         branch = r'agents/broker/attempt/[0-9a-f]{32}'
         if path == prefix+'git/refs' and not re.fullmatch('refs/heads/'+branch,payload.get('ref','')):
             raise Rejected('ref is outside the broker namespace')
-        if path == prefix+'pulls' and (payload.get('base') != 'main' or not re.fullmatch(branch,payload.get('head',''))):
+        if path == prefix+'pulls' and (payload.get('base') != target_branch or not re.fullmatch(branch,payload.get('head',''))):
             raise Rejected('pull request is outside the broker namespace')
         return github.api(path,payload,writer=True)
 
@@ -500,27 +556,31 @@ def main():
             or not all(re.fullmatch(r'[0-9a-f]{64}',fingerprint) for fingerprint in config['actors'])):
         raise ValueError('replica needs distinct manager, primary and standby identities')
     repo = config['manifest']['repo']
+    target_branch = forge_adapter.validate_target_branch(config['manifest'].get('target_branch', 'main'))
+    api_base_url = forge_adapter.validate_github_api_url(config['manifest'].get('api_base_url', 'https://api.github.com'))
     quorum = config.get('quorum')
     if args.test_api_url:
         if quorum:
             raise ValueError('live quorum requires scoped GitHub credentials')
-        if not queue.GitHub(args.test_api_url,token='test',observer_token='').local:
+        if not queue.GitHub(args.test_api_url,token='test',observer_token='',target_branch=target_branch).local:
             raise ValueError('test provider requires loopback')
         def github():
-            return queue.GitHub(args.test_api_url,token=private_file(args.test_token_file).read_text().strip(),observer_token='')
+            return queue.GitHub(args.test_api_url,token=private_file(args.test_token_file).read_text().strip(),observer_token='',target_branch=target_branch)
         reader = lambda:(private_file(args.test_read_token_file).read_text().strip(),time.time()+300)
         broker_reader = reader
     else:
         if args.test_token_file or args.test_read_token_file:
             raise ValueError('test credentials require a loopback provider')
+        if forge_adapter.is_loopback_api_url(api_base_url):
+            raise ValueError('production replica requires an HTTPS GitHub or GHES API URL')
         key = private_file(config['app_key'])
-        writer = InstallationToken(config['broker_app_id'],config['installation_id'],key,repo)
+        writer = InstallationToken(config['broker_app_id'],config['installation_id'],key,repo,api_base_url=api_base_url)
         reader = InstallationToken(config['broker_app_id'],config['installation_id'],key,repo,
-            permissions=WORKER_READ).credentials
+            permissions=WORKER_READ,api_base_url=api_base_url).credentials
         broker_reader = InstallationToken(config['broker_app_id'],config['installation_id'],key,repo,
-            permissions=BROKER_READ).credentials
+            permissions=BROKER_READ,api_base_url=api_base_url).credentials
         def github(token=None):
-            return queue.GitHub('https://api.github.com',token=token if token is not None else writer(),observer_token='')
+            return queue.GitHub(api_base_url,token=token if token is not None else writer(),observer_token='',target_branch=target_branch)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.verify_mode = ssl.CERT_REQUIRED
@@ -536,7 +596,8 @@ def main():
         if quorum:
             from task_broker_quorum import EtcdStore, QuorumAuthority
             server.authority = QuorumAuthority(root,config['manifest'],EtcdStore(quorum,repo),
-                                               lambda:writer.mint()[0],reader,broker_reader,github)
+                                               lambda:writer.mint()[0],reader,broker_reader,github,
+                                               api_base_url=api_base_url)
         else:
             server.authority = Authority(root,config['manifest'],github,reader,broker_reader)
         server.actors = config['actors']

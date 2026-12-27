@@ -36,6 +36,15 @@ class Provider:
 
     def api(self, path, payload=None, writer=False):
         self.calls.append((path,payload,writer))
+        if path == 'graphql' and isinstance(payload, dict) and payload.get('operationName') == 'VerifyQueueTarget':
+            node_id = payload['variables']['id']
+            return {'data': {'node': {
+                'id': node_id, 'headRefOid': 'a'*40,
+                'headRefName': 'agents/broker/attempt/' + '1'*32,
+                'baseRefName': 'main',
+                'repository': {'nameWithOwner': BINDING['repo']},
+                'headRepository': {'nameWithOwner': BINDING['repo']},
+            }}}
         return {'ok':True}
 
 
@@ -101,7 +110,8 @@ class ReplicaTests(unittest.TestCase):
             self.request('primary','/checkpoint',self.original)
         with self.assertRaises(replica.Rejected):
             self.request('primary','/provider',outgoing,epoch=2)
-        self.assertEqual(len(self.provider.calls),1)
+        self.assertEqual([c[0] for c in self.provider.calls], ['graphql', 'enqueue'])
+        self.assertEqual(len([c for c in self.provider.calls if c[0] != 'graphql']), 1)
 
     def test_provider_is_pinned_to_broker_namespace_and_no_writer_tokens_are_returned(self):
         for path,payload in (

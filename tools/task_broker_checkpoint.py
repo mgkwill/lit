@@ -20,7 +20,8 @@ def database_readonly(path):
 
 
 def verify_database(db, manifest):
-    if db.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:
+    checks=[tuple(row) for row in db.execute('PRAGMA quick_check').fetchall()]
+    if checks!=[('ok',)]:
         raise ValueError('checkpoint integrity check failed')
     tables={name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     required={'metadata','claims','tasks','proposals','actions','events','publications',
@@ -30,6 +31,18 @@ def verify_database(db, manifest):
     binding=db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
     if not binding or json.loads(binding[0])!=manifest:
         raise ValueError('checkpoint repository or ruleset binding differs')
+    if 'artifact_manifests' in tables:
+        external=db.execute(
+            "SELECT count(*) FROM artifact_manifests WHERE phase NOT IN ('expired','pruned','rejected','done')"
+        ).fetchone()[0]
+        if external:
+            raise ValueError('checkpoint contains external artifact references incompatible with SQLite-only checkpoints')
+    unresolved_v4=db.execute(
+        "SELECT count(*) FROM publication_jobs "
+        "WHERE coalesce(json_extract(payload,'$.api_version'),3)=4 AND phase NOT IN ('done','rejected')"
+    ).fetchone()[0]
+    if unresolved_v4:
+        raise ValueError('checkpoint contains unresolved v4 publication job referencing external artifacts')
 
 
 def verify_checkpoint(path, manifest):

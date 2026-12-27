@@ -34,23 +34,26 @@ def deliver(urls, context, payload):
         return sum(pool.map(lambda url:post_observation(url,context,payload),urls))
 
 
-def gh_get(binary, path):
-    result=subprocess.run([binary,'api',path],capture_output=True,timeout=20)
+def gh_get(binary, path, hostname='github.com'):
+    result=subprocess.run([binary,'api','--hostname',hostname,path],capture_output=True,timeout=20)
     if result.returncode:
         raise RuntimeError('policy observation unavailable')
     return json.loads(result.stdout)
 
 
-def app_source(path, repo):
+def app_source(path, repo, api_base_url='https://api.github.com', target_branch='main'):
+    import forge_adapter
+    api_url=forge_adapter.validate_github_api_url(api_base_url)
     app=json.loads(private_file(path).read_text())
     if (app['repo']!=repo or type(app['app_id']) is not int or app['app_id']<=0
             or type(app['installation_id']) is not int or app['installation_id']<=0):
         raise ValueError('observer installation binding differs')
     token=InstallationToken(app['app_id'],app['installation_id'],private_file(app['key']),repo,
-        permissions={'administration':'write','organization_administration':'read'})
+        permissions={'administration':'write','organization_administration':'read'},
+        api_base_url=api_url)
 
     def get(path):
-        return GitHub('https://api.github.com',token=token(),observer_token='').api(path)
+        return GitHub(api_url,token=token(),observer_token='',target_branch=target_branch).api(path)
 
     return get
 
@@ -90,10 +93,17 @@ def main():
     source=parser.add_mutually_exclusive_group()
     source.add_argument('--gh',default='gh')
     source.add_argument('--github-app',type=Path)
+    parser.add_argument('--api-url')
     parser.add_argument('--once',action='store_true')
     args=parser.parse_args()
     config=json.loads(Path(args.manifest).read_text())
-    get=app_source(args.github_app,config['repo']) if args.github_app else lambda path:gh_get(args.gh,path)
+    api_url=args.api_url or config.get('api_base_url','https://api.github.com')
+    parsed_api=urlsplit(api_url)
+    if not args.github_app and parsed_api.port not in (None, 443):
+        raise ValueError('--gh does not preserve non-default GHES ports; use --github-app')
+    gh_host='github.com' if parsed_api.hostname=='api.github.com' else parsed_api.hostname
+    target_branch=config.get('target_branch','main')
+    get=app_source(args.github_app,config['repo'],api_base_url=api_url,target_branch=target_branch) if args.github_app else lambda path:gh_get(args.gh,path,hostname=gh_host)
     urls=list(dict.fromkeys(args.url))
     for url in urls:
         origin=urlsplit(url)

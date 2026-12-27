@@ -7,6 +7,7 @@ the operator's credential source are trusted. No tokens are written to state.
 """
 import argparse
 from contextlib import contextmanager, ExitStack
+import forge_adapter
 import task_ownership as ownership
 import hashlib
 import http.client
@@ -47,26 +48,40 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class GitHub:
-    def __init__(self, url, token=None, observer_token=None):
+    def __init__(self, url, token=None, observer_token=None, target_branch="main",
+                 allow_ambient_for_loopback=False):
+        forge_adapter.validate_github_api_url(url)
+        self.target_branch = forge_adapter.validate_target_branch(target_branch)
         parsed = urlsplit(url)
-        if url != "https://api.github.com" and not (
-                parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
-                and parsed.port and not parsed.username and not parsed.path):
-            raise ValueError("API must be GitHub or an explicit loopback test server")
         if token is not None and not token:
             raise ValueError("explicit writer credential is empty")
         self.url = url
-        self.local = parsed.hostname == "127.0.0.1"
-        self.observer_token = (os.environ.get("LIT_QUEUE_OBSERVER_TOKEN") or None) if observer_token is None else observer_token
-        self.token = token if token is not None else os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        self.graphql_url = forge_adapter.github_graphql_url(url)
+        self.local = forge_adapter.is_loopback_api_url(url)
+        allow_ambient = self.url == "https://api.github.com" or (self.local and allow_ambient_for_loopback)
+        # Never leak ambient github.com credentials to GHES or implicit loopback origins.
+        if observer_token is not None:
+            self.observer_token = observer_token
+        elif allow_ambient:
+            self.observer_token = os.environ.get("LIT_QUEUE_OBSERVER_TOKEN") or None
+        else:
+            self.observer_token = None
+        if token is not None:
+            self.token = token
+        elif allow_ambient:
+            self.token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        else:
+            self.token = None
         if not self.token:
+            hostname = "github.com" if parsed.hostname == "api.github.com" else parsed.hostname
             self.token = subprocess.check_output(
-                ["gh", "auth", "token", "--hostname", "github.com"], text=True, timeout=20).strip()
+                ["gh", "auth", "token", "--hostname", hostname], text=True, timeout=20).strip()
         self.opener = build_opener(NoRedirect())
 
     def api(self, path, payload=None, writer=False):
         token = self.token if writer else self.observer_token or self.token
-        request = Request(self.url + "/" + path,
+        endpoint = self.graphql_url if path == "graphql" else forge_adapter.github_rest_url(self.url, path)
+        request = Request(endpoint,
                           encoded(payload).encode() if payload is not None else None,
                           {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                            "Content-Type": "application/json", "User-Agent": "lit-queue-coordinator"})
@@ -88,12 +103,14 @@ class GitHub:
                     or [r["full_name"] for r in installed["repositories"]] != [repo]):
                 raise RuntimeError("the writer installation token must be limited to this repository")
 
-    def snapshot(self, repo, number):
+    def snapshot(self, repo, number, target_branch=None):
         owner, name = repo.split("/")
+        branch = forge_adapter.validate_target_branch(target_branch or self.target_branch)
+        qualified_ref = f"refs/heads/{branch}"
         result = self.api("graphql", {"operationName": "QueueSnapshot", "query": """
-            query QueueSnapshot($owner:String!, $repo:String!, $number:Int!) {
+            query QueueSnapshot($owner:String!, $repo:String!, $number:Int!, $qualifiedRef:String!) {
               repository(owner:$owner,name:$repo) {
-                ref(qualifiedName:"refs/heads/main"){target{oid}}
+                ref(qualifiedName:$qualifiedRef){target{oid}}
                 pullRequest(number:$number) {
                   id headRefOid headRefName baseRefName merged mergedAt closed mergeable
                   headRepository{nameWithOwner} author{__typename login}
@@ -115,7 +132,7 @@ class GitHub:
                   }
                 }
               }
-            }""", "variables": {"owner": owner, "repo": name, "number": number}})
+            }""", "variables": {"owner": owner, "repo": name, "number": number, "qualifiedRef": qualified_ref}})
         return result["data"]["repository"]
 
     def mutate(self, kind, node, head):
@@ -170,8 +187,14 @@ class GitHub:
 
 
 
+def manifest_target_branch(manifest):
+    return forge_adapter.validate_target_branch(manifest.get("target_branch", "main"))
+
+
 def policies(github, manifest, specs):
     repo = manifest["repo"]
+    target_branch = manifest_target_branch(manifest)
+    target_ref = f"refs/heads/{target_branch}"
     main = github.api(f"repos/{repo}/rulesets/{manifest['main_ruleset']}")
     frozen = github.api(f"repos/{repo}/rulesets/{manifest['freeze_ruleset']}")
     for rule in (main, frozen):
@@ -179,8 +202,8 @@ def policies(github, manifest, specs):
             raise RuntimeError("bypass actors are hidden; supply a policy observer with sufficient read access")
         if rule["target"] != "branch" or rule["enforcement"] != "active" or rule["bypass_actors"]:
             raise RuntimeError("active branch rules with no bypass actors are required")
-    if main["conditions"]["ref_name"] != {"include": ["refs/heads/main"], "exclude": []}:
-        raise RuntimeError("main ruleset must target exactly main")
+    if main["conditions"]["ref_name"] != {"include": [target_ref], "exclude": []}:
+        raise RuntimeError(f"main ruleset must target exactly {target_branch}")
     types = {r["type"]: r for r in main["rules"]}
     if not {"pull_request", "deletion", "non_fast_forward", "merge_queue", "required_status_checks"} <= types.keys():
         raise RuntimeError("main protection is incomplete")
@@ -249,9 +272,9 @@ def resolve(db, number):
                    (number,))
 
 
-def identity(repo, spec, pr):
+def identity(repo, spec, pr, target_branch="main"):
     return (pr["headRefOid"] == spec["head"] and pr["headRefName"] == spec["branch"]
-            and pr["baseRefName"] == "main" and pr["headRepository"]
+            and pr["baseRefName"] == target_branch and pr["headRepository"]
             and pr["headRepository"]["nameWithOwner"] == repo
             and pr["author"] and pr["author"]["__typename"] == "Bot"
             and pr["author"]["login"].removesuffix("[bot]") == spec["author"].removesuffix("[bot]"))
@@ -268,7 +291,7 @@ def conflict_entry(pr):
 def git_mirror(github, manifest, args):
     if args.test_git_remote and not github.local:
         raise ValueError("a test Git remote is allowed only with a loopback API fixture")
-    remote = args.test_git_remote or f"https://github.com/{manifest['repo']}.git"
+    remote = args.test_git_remote or forge_adapter.github_git_origin(github.url, manifest["repo"])
     mirror = args.state.resolve() / "mirror.git"
     with tempfile.TemporaryDirectory(prefix="lit-queue-auth-") as home:
         askpass = Path(home) / "askpass"
@@ -296,8 +319,9 @@ def git_mirror(github, manifest, args):
 
 
 def conflict_proof(github, manifest, spec, main, args):
+    target_ref = f"refs/heads/{manifest_target_branch(manifest)}"
     with git_mirror(github, manifest, args) as (git, remote):
-        git("fetch", "--no-tags", remote, "refs/heads/main:refs/coordinator/main", spec["head"])
+        git("fetch", "--no-tags", remote, f"{target_ref}:refs/coordinator/main", spec["head"])
         found = git("rev-parse", "refs/coordinator/main").stdout.strip()
         if found != main:
             return None
@@ -310,10 +334,10 @@ def conflict_proof(github, manifest, spec, main, args):
                 "git_conflict_sha256": hashlib.sha256(result.stdout.encode()).hexdigest()}
 
 
-def merge_record(pr):
+def merge_record(pr, target_branch="main"):
     merges = pr.get('mergeEvents', {}).get('nodes', [])
     if merges:
-        if len(merges) == 1 and merges[0] and merges[0].get('mergeRefName') in ('main', 'refs/heads/main'):
+        if len(merges) == 1 and merges[0] and merges[0].get('mergeRefName') in (target_branch, f'refs/heads/{target_branch}'):
             return merges[0], None
         return None, None
 
@@ -342,12 +366,14 @@ def merge_record(pr):
 
 
 def integration_evidence(github, manifest, spec, snapshot, args):
-    """Prove a frozen proposal landed on main and Actions checked that exact merge."""
+    """Prove a frozen proposal landed on target branch and Actions checked that exact merge."""
     repo = manifest['repo']
+    target_branch = manifest_target_branch(manifest)
+    target_ref = f'refs/heads/{target_branch}'
     pr = snapshot['pullRequest']
-    if not pr or not identity(repo, spec, pr) or not pr['merged'] or pr['mergeQueueEntry']:
+    if not pr or not identity(repo, spec, pr, target_branch) or not pr['merged'] or pr['mergeQueueEntry']:
         return None, 'merge_identity_unconfirmed'
-    event, removal = merge_record(pr)
+    event, removal = merge_record(pr, target_branch)
     if not event or not event.get('id'):
         return None, 'merge_event_unconfirmed'
     event_commit = (event.get('commit') or {}).get('oid', '')
@@ -362,7 +388,7 @@ def integration_evidence(github, manifest, spec, snapshot, args):
     if not check or not check['check_run_id']:
         return None, 'actions_check_unconfirmed'
     with git_mirror(github, manifest, args) as (git, remote):
-        git('fetch', '--no-tags', remote, 'refs/heads/main:refs/coordinator/main')
+        git('fetch', '--no-tags', remote, f'{target_ref}:refs/coordinator/main')
         # main may advance between API observation and fetch. It must still
         # contain the observed main on its first-parent chain.
         history = git('rev-list', '--first-parent', '--parents', 'refs/coordinator/main').stdout.splitlines()
@@ -379,7 +405,7 @@ def integration_evidence(github, manifest, spec, snapshot, args):
     summary = (pr.get('mergeCommit') or {}).get('oid')
     receipt = {
         'version': 1, 'repository': repo, 'number': spec['number'],
-        'proposal': spec, 'pull_request_id': pr['id'], 'base_ref': 'refs/heads/main',
+        'proposal': spec, 'pull_request_id': pr['id'], 'base_ref': target_ref,
         'observed_main': main, 'merge_commit': merge, 'first_parent': matches[0][1],
         'merge_event_id': event['id'], 'merged_at': event.get('createdAt'),
         'forge_summary_commit': summary,
@@ -405,7 +431,8 @@ def reconcile_integration(db, github, manifest, args):
     if not row:
         return
     try:
-        snapshot = github.snapshot(manifest['repo'], row['number'])
+        target_branch = manifest_target_branch(manifest)
+        snapshot = github.snapshot(manifest['repo'], row['number'], target_branch=target_branch)
         receipt, reason = integration_evidence(github, manifest, json.loads(row['spec']), snapshot, args)
     except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
         receipt, reason = None, 'integration_evidence_unavailable'
@@ -465,8 +492,9 @@ def drain(db, github, manifest, specs, spec, claim):
     if claim['phase'] == 'retired':
         record(db, spec['number'], 'ownership_retired')
         return
-    pr = github.snapshot(manifest['repo'], spec['number'])['pullRequest']
-    if not identity(manifest['repo'], spec, pr):
+    target_branch = manifest_target_branch(manifest)
+    pr = github.snapshot(manifest['repo'], spec['number'], target_branch=target_branch)['pullRequest']
+    if not identity(manifest['repo'], spec, pr, target_branch):
         raise RuntimeError('revoked proposal identity changed; task remains fenced')
     number = spec['number']
     if (pr['closed'] or pr['merged']) and not pr['mergeQueueEntry']:
@@ -497,9 +525,10 @@ def proposal_tick(db, github, manifest, args, specs, row):
         return
     spec = json.loads(row["spec"])
     number = spec["number"]
-    snapshot = github.snapshot(manifest["repo"], number)
+    target_branch = manifest_target_branch(manifest)
+    snapshot = github.snapshot(manifest["repo"], number, target_branch=target_branch)
     pr = snapshot["pullRequest"]
-    if not identity(manifest["repo"], spec, pr):
+    if not identity(manifest["repo"], spec, pr, target_branch):
         record(db, number, "superseded")
         return
     if pr["merged"] or pr["closed"]:
@@ -534,9 +563,9 @@ def proposal_tick(db, github, manifest, args, specs, row):
         if not proof:
             return
         policies(github, manifest, specs)
-        latest = github.snapshot(manifest["repo"], number)
+        latest = github.snapshot(manifest["repo"], number, target_branch=target_branch)
         fresh = latest["pullRequest"]
-        if not identity(manifest["repo"], spec, fresh):
+        if not identity(manifest["repo"], spec, fresh, target_branch):
             record(db, number, "superseded")
             return
         current = fresh["mergeQueueEntry"]
@@ -561,8 +590,8 @@ def proposal_tick(db, github, manifest, args, specs, row):
         record(db, number, "awaiting_outcome")
     elif github.check(manifest["repo"], spec["head"]):
         policies(github, manifest, specs)
-        latest = github.snapshot(manifest["repo"], number)["pullRequest"]
-        if not identity(manifest["repo"], spec, latest):
+        latest = github.snapshot(manifest["repo"], number, target_branch=target_branch)["pullRequest"]
+        if not identity(manifest["repo"], spec, latest, target_branch):
             record(db, number, "superseded")
         elif not latest["mergeQueueEntry"] and not latest["merged"] and not latest["closed"]:
             action(db, github, number, "enqueue", latest)
@@ -610,8 +639,10 @@ def register(db, path, capabilities):
 
 
 def validate_registration(manifest, specs):
-    if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", manifest["repo"]):
-        raise ValueError("expected owner/repository")
+    forge_adapter.validate_repo_slug(manifest["repo"])
+    target_branch = manifest_target_branch(manifest)
+    if "api_base_url" in manifest:
+        forge_adapter.validate_github_api_url(manifest["api_base_url"])
     for key in ("main_ruleset", "freeze_ruleset"):
         if type(manifest[key]) is not int or manifest[key] <= 0:
             raise ValueError("expected positive ruleset IDs")
@@ -621,7 +652,7 @@ def validate_registration(manifest, specs):
         if (type(spec["number"]) is not int or spec["number"] <= 0
                 or not re.fullmatch(r"[0-9a-f]{40}", spec["head"])
                 or not re.fullmatch(r"[A-Za-z0-9-]+\[bot\]", spec["author"])
-                or spec["branch"] == "main"):
+                or spec["branch"] == target_branch):
             raise ValueError("invalid proposal identity")
         result = subprocess.run(["git", "check-ref-format", "refs/heads/" + spec["branch"]],
                                 capture_output=True)
@@ -721,11 +752,22 @@ def main():
                             locks.enter_context(ownership.fence(args.state, task))
                         register(db, args.manifest, capabilities)
                 else:
-                    github = GitHub(args.api_url)
                     saved = db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
                     if not saved:
                         raise ValueError("register a manifest before running the coordinator")
                     manifest = json.loads(saved[0])
+                    if args.api_url == "https://api.github.com" and "api_base_url" in manifest:
+                        manifest_url = manifest["api_base_url"]
+                        if forge_adapter.is_loopback_api_url(manifest_url):
+                            raise ValueError("loopback fixture API requires explicit --api-url")
+                        api_url = manifest_url
+                    else:
+                        api_url = args.api_url
+                    github = GitHub(
+                        api_url,
+                        target_branch=manifest_target_branch(manifest),
+                        allow_ambient_for_loopback=forge_adapter.is_loopback_api_url(args.api_url),
+                    )
                     deadline = time.monotonic() + args.max_seconds
                     while True:
                         try:

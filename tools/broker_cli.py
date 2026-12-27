@@ -400,10 +400,18 @@ def cmd_doctor(args):
 
     try:
         manifest = config['manifest']
-        if (set(manifest) != {'repo', 'main_ruleset', 'freeze_ruleset'}
-                or not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+', manifest['repo'])
+        import forge_adapter
+        required_manifest = {'repo', 'main_ruleset', 'freeze_ruleset'}
+        optional_manifest = {'target_branch', 'api_base_url'}
+        if (not isinstance(manifest, dict)
+                or not required_manifest <= set(manifest)
+                or not set(manifest) <= (required_manifest | optional_manifest)
                 or any(type(manifest[k]) is not int or manifest[k] <= 0 for k in ('main_ruleset', 'freeze_ruleset'))):
             raise ValueError('invalid manifest')
+        forge_adapter.validate_repo_slug(manifest['repo'])
+        forge_adapter.validate_target_branch(manifest.get('target_branch', 'main'))
+        if 'api_base_url' in manifest:
+            forge_adapter.validate_github_api_url(manifest['api_base_url'])
         task_broker.validate_principals(config['principals'])
         ok('config_schema', {'principals': len(config['principals'])})
     except (KeyError, TypeError, ValueError) as error:

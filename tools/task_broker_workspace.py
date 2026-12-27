@@ -77,6 +77,111 @@ def proposal_from_workspace(binary, workspace, expected_base):
             "lit_base": pin["base"], "lit_head": pin["head"], "files": files}
 
 
+def v4_proposal_from_workspace(binary, workspace, expected_base, *, kind="patchset", max_commits=64):
+    """Build a versioned v4 multi-commit or larger proposal payload from a pinned Lit workspace.
+
+    Leaves the v3 single-commit / 32-file / 64 KiB contract in proposal_from_workspace()
+    completely untouched. Returns (metadata_dict, artifact_bytes).
+    """
+    expected_base = git_id(expected_base)
+    if kind not in ("lit_bundle", "patchset"):
+        raise ValueError("Unsupported v4 artifact kind")
+    if type(max_commits) is not int or not 1 <= max_commits <= 1024:
+        raise ValueError("max_commits must be an integer between 1 and 1024")
+    pin = run_lit(binary, workspace, "workspace", "info")
+    if pin["head"] == pin["base"]:
+        raise ValueError("Workspace has no commits above its pin")
+
+    if kind == "lit_bundle":
+        with tempfile.TemporaryDirectory(prefix="lit-broker-bundle-") as directory:
+            bundle_path = Path(directory) / "proposal.litbundle"
+            commit_range = f"{pin['base']}..{pin['head']}"
+            run_lit(binary, workspace, "bundle", "create", str(bundle_path), commit_range)
+            artifact_bytes = bundle_path.read_bytes()
+        history = run_lit(binary, workspace, "log", "--count", str(max_commits + 1))["commits"]
+        hashes = [entry["hash"] for entry in history]
+        if pin["base"] not in hashes:
+            raise ValueError(f"Workspace exceeds maximum of {max_commits} proposal commits")
+        commit_count = hashes.index(pin["base"])
+        if commit_count < 1:
+            raise ValueError("Workspace must contain at least one commit above its pin")
+        with tempfile.TemporaryDirectory(prefix="lit-broker-export-") as directory:
+            exported = Path(directory) / "candidate.git"
+            run_lit(binary, workspace, "export-git", str(exported))
+            head = git_id(git(exported, "rev-parse", "HEAD^{commit}").decode().strip())
+            rev_list = git(exported, "rev-list", "--first-parent", "--reverse", f"{expected_base}..{head}").decode().splitlines()
+            if not rev_list:
+                raise ValueError("Workspace pin does not match the broker assignment")
+            parents = git(exported, "rev-list", "--parents", "-n", "1", rev_list[0]).decode().split()
+            if len(parents) != 2 or parents[1] != expected_base:
+                raise ValueError("Workspace pin does not match the broker assignment")
+            files = committed_changes(exported, expected_base, head)
+        import hashlib
+        return ({
+            "api_version": 4,
+            "kind": "lit_bundle",
+            "git_base": expected_base,
+            "git_head": head,
+            "lit_base": pin["base"],
+            "lit_head": pin["head"],
+            "commit_count": commit_count,
+            "files_count": len(files),
+            "size_bytes": len(artifact_bytes),
+            "artifact_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+        }, artifact_bytes)
+
+    with tempfile.TemporaryDirectory(prefix="lit-broker-export-") as directory:
+        exported = Path(directory) / "candidate.git"
+        run_lit(binary, workspace, "export-git", str(exported))
+        head = git_id(git(exported, "rev-parse", "HEAD^{commit}").decode().strip())
+        rev_list = git(exported, "rev-list", "--first-parent", "--reverse", f"{expected_base}..{head}").decode().splitlines()
+        if not 1 <= len(rev_list) <= max_commits:
+            raise ValueError(f"Workspace must contain between 1 and {max_commits} commits above its pin")
+        parents = git(exported, "rev-list", "--parents", "-n", "1", rev_list[0]).decode().split()
+        if len(parents) != 2 or parents[1] != expected_base:
+            raise ValueError("Workspace pin does not match the broker assignment")
+        commits = []
+        all_paths = set()
+        for commit_oid in rev_list:
+            commit_oid = git_id(commit_oid)
+            parent_oid = git(exported, "rev-parse", f"{commit_oid}^").decode().strip()
+            tree_oid = git_id(git(exported, "rev-parse", f"{commit_oid}^{{tree}}").decode().strip())
+            message = git(exported, "log", "-1", "--format=%B", commit_oid).decode("utf-8", errors="replace")
+            changes = committed_changes(exported, parent_oid, commit_oid)
+            for entry in changes:
+                all_paths.add(entry["path"])
+            commits.append({
+                "oid": commit_oid,
+                "parent": parent_oid,
+                "tree": tree_oid,
+                "message": message,
+                "files": changes,
+            })
+        payload = {
+            "api_version": 4,
+            "kind": "patchset",
+            "git_base": expected_base,
+            "git_head": head,
+            "lit_base": pin["base"],
+            "lit_head": pin["head"],
+            "commits": commits,
+        }
+        artifact_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        import hashlib
+        return ({
+            "api_version": 4,
+            "kind": "patchset",
+            "git_base": expected_base,
+            "git_head": head,
+            "lit_base": pin["base"],
+            "lit_head": pin["head"],
+            "commit_count": len(commits),
+            "files_count": len(all_paths),
+            "size_bytes": len(artifact_bytes),
+            "artifact_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+        }, artifact_bytes)
+
+
 def committed_changes(repo, base, head):
     raw = git(repo, "diff-tree", "--no-commit-id", "--raw", "--no-renames", "-r", "-z", base, head)
     fields = raw.split(b"\0")

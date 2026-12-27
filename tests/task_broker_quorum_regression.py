@@ -99,6 +99,17 @@ class QuorumTests(unittest.TestCase):
     def github(self,token):
         outer=self
         class GitHub:
+            def api(self, path, payload=None, writer=False):
+                if path == 'graphql' and isinstance(payload, dict) and payload.get('operationName') == 'VerifyQueueTarget':
+                    return {'data': {'node': {
+                        'id': payload['variables']['id'], 'headRefOid': 'b'*40,
+                        'headRefName': 'agents/broker/attempt/' + '2'*32,
+                        'baseRefName': 'main',
+                        'repository': {'nameWithOwner': BINDING['repo']},
+                        'headRepository': {'nameWithOwner': BINDING['repo']},
+                    }}}
+                return {'ok': True}
+
             def mutate(self,kind,node,head):
                 if token in outer.revoked:
                     raise queue.ApiError(401)

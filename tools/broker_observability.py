@@ -24,6 +24,8 @@ KNOWN_ROUTES = frozenset((
     '/registration',
     '/repository-token',
     '/status',
+    '/v4/artifacts',
+    '/v4/propose',
 ))
 
 REPLICA_ROUTES = frozenset((
