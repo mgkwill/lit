@@ -1,6 +1,7 @@
 use super::audit::AuditLog;
 use super::endpoint::{
-    home_dir, validate_network_share_path, validate_removable_media_path, TypedEndpoint,
+    home_dir, is_legacy_airgap_log_path, validate_network_share_path,
+    validate_removable_media_path, TypedEndpoint,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -172,6 +173,18 @@ impl AirgapValidator {
             });
         }
 
+        // Defense-in-depth across ALL endpoint variants: reject anything the legacy
+        // transport dispatcher would route over a network transport (SSH/HTTPS/lit://).
+        if super::transport::detect_transport(endpoint.raw())
+            != super::transport::TransportKind::Local
+        {
+            return Err(
+                "AIRGAP MODE: Endpoint could be dispatched over a network transport and is blocked. \
+                 Disable airgap mode with 'lit config set airgap.enabled false' or omit --airgapped."
+                    .to_string(),
+            );
+        }
+
         if !self.config.allowed_transports.contains(&transport_type) {
             return Err(format!(
                 "AIRGAP MODE: Transport type {:?} is blocked. \
@@ -273,7 +286,7 @@ impl AirgapValidator {
         transport_type: &TransportType,
     ) -> Result<(), String> {
         let log_path = match self.config.audit_log_path.as_deref() {
-            Some(p) if p.ends_with("airgap_audit.log") => None, // Keep legacy file separate.
+            Some(p) if is_legacy_airgap_log_path(p) => None, // Keep actual legacy file separate.
             other => other,
         };
         let audit = AuditLog::new(log_path)?;
@@ -405,6 +418,15 @@ mod tests {
             .is_err());
         assert!(validator
             .validate_transport("git://example.com/repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("/Volumes/user@host:repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("//server/user@host:repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("user@host:a@b/repo.git")
             .is_err());
     }
 

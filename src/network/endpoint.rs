@@ -1198,6 +1198,19 @@ pub fn enforce_endpoint_policy(
 
         // Write sanitized airgap access event to the hardened audit log (only if configured).
         if policy.airgap_audit_log {
+            if let Some(ref p) = policy.audit_log_path {
+                AuditLog::check_no_competing_default_history(Path::new(
+                    shellexpand::tilde(p).as_ref(),
+                ))
+                .map_err(|e| {
+                    LitError::structured(
+                        ErrorCode::ConfigError,
+                        "Ambiguous audit history: default audit log contains entries while a different audit_log_path is configured.",
+                        e,
+                        false,
+                    )
+                })?;
+            }
             let audit = AuditLog::new(policy.audit_log_path.as_deref()).map_err(|e| {
                 LitError::structured(
                     ErrorCode::IoError,

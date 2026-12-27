@@ -492,7 +492,36 @@ impl AuditLog {
             None | Some("~/.lit/audit.log") => airgap_custom.or(net_path),
             Some(_) => net_path,
         };
-        resolve_log_path(selected.as_deref())
+        let resolved = resolve_log_path(selected.as_deref())?;
+        // Only check competing default history when using the configured path
+        // (an explicit `--log` override is the documented way to inspect one file).
+        Self::check_no_competing_default_history(&resolved)?;
+        Ok(resolved)
+    }
+
+    /// Strict fail-closed check: when using a custom configured audit path distinct
+    /// from `~/.lit/audit.log` and `~/.lit/audit.v2.log`, refuse if either default
+    /// candidate is non-empty, non-regular (e.g. symlink), or unreadable.
+    pub fn check_no_competing_default_history(resolved: &Path) -> Result<(), String> {
+        let default_log = Self::default_log_path()?;
+        let default_v2 = companion_v2_log_path(&default_log);
+        if resolved == default_log || resolved == default_v2 {
+            return Ok(());
+        }
+        for candidate in [&default_log, &default_v2] {
+            match inspect_regular_file(candidate)? {
+                FileInspection::Missing => {}
+                FileInspection::Exists(meta) if meta.len() > 0 => {
+                    return Err(format!(
+                        "Ambiguous audit history: default audit log '{}' contains entries while configured path is '{}'",
+                        candidate.display(),
+                        resolved.display()
+                    ));
+                }
+                FileInspection::Exists(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// Get default log path (`~/.lit/audit.log`).
@@ -1203,6 +1232,44 @@ mod tests {
         fs::write(&log_path, bad).unwrap();
 
         assert!(audit.log("TEST", "second").is_err());
+    }
+
+    #[test]
+    fn test_append_rejects_corrupted_interior_entry_and_preserves_bytes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_path = temp_dir.path().join("audit.log");
+        let key_path = temp_dir.path().join("audit.key");
+        let audit = AuditLog::with_key_path(&log_path, &key_path).unwrap();
+        audit.log("TEST", "entry one").unwrap();
+        audit.log("TEST", "entry two").unwrap();
+        audit.log("TEST", "entry three").unwrap();
+
+        let original = fs::read_to_string(&log_path).unwrap();
+        let mut lines: Vec<String> = original.lines().map(String::from).collect();
+        // Delete interior entry two while keeping valid entry one and authentic entry three!
+        lines.remove(1);
+        let corrupted = format!("{}\n", lines.join("\n"));
+        fs::write(&log_path, &corrupted).unwrap();
+        let before_bytes = fs::read(&log_path).unwrap();
+
+        assert!(audit.log("TEST", "entry four").is_err());
+        assert_eq!(fs::read(&log_path).unwrap(), before_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_competing_default_symlink_fails_closed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let custom_home = temp_dir.path().join("home");
+        let lit_dir = custom_home.join(".lit");
+        fs::create_dir_all(&lit_dir).unwrap();
+        let target = temp_dir.path().join("real.log");
+        fs::write(&target, "").unwrap();
+        let symlink = lit_dir.join("audit.log");
+        std::os::unix::fs::symlink(&target, &symlink).unwrap();
+
+        // Directly inspect via helper logic mirroring check_no_competing_default_history.
+        assert!(inspect_regular_file(&symlink).is_err());
     }
 
     #[cfg(unix)]

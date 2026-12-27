@@ -5,33 +5,14 @@ use crate::network::audit::AuditLog;
 use crate::response::{AuditInvalidEntry, AuditVerifyResponse, LegacyAuditSummary};
 
 pub fn verify(log_path: Option<String>) -> Result<AuditVerifyResponse, LitError> {
-    let resolved = AuditLog::configured_log_path(log_path.as_deref())
-        .map_err(|e| LitError::structured(ErrorCode::ConfigError, e.clone(), e, false))?;
-    // When using the configured destination (no explicit `--log`), fail closed if
-    // a different previously active default audit log (`~/.lit/audit.log` or `.v2.log`)
-    // also contains history so configuration changes cannot silently abandon logs.
-    if log_path.is_none() {
-        let default_log = AuditLog::default_log_path()
-            .map_err(|e| LitError::structured(ErrorCode::ConfigError, e.clone(), e, false))?;
-        if resolved != default_log {
-            let default_v2 = default_log.with_file_name("audit.v2.log");
-            let has_default = [default_log.as_path(), default_v2.as_path()].iter().any(
-                |p| matches!(std::fs::symlink_metadata(p), Ok(m) if m.is_file() && m.len() > 0),
-            );
-            if has_default {
-                return Err(LitError::structured(
-                    ErrorCode::ConfigError,
-                    "Ambiguous audit history: default audit log contains entries while a different audit_log_path is configured. Migrate explicitly or pass --log.",
-                    format!(
-                        "Default audit log '{}' (or companion v2 log) exists alongside configured path '{}'",
-                        default_log.display(),
-                        resolved.display()
-                    ),
-                    false,
-                ));
-            }
-        }
-    }
+    let resolved = AuditLog::configured_log_path(log_path.as_deref()).map_err(|e| {
+        let public = if e.starts_with("Ambiguous audit history") {
+            "Ambiguous audit history: default audit log contains entries while a different audit_log_path is configured. Migrate explicitly or pass --log."
+        } else {
+            "Audit log configuration or path inspection failed. Check audit_log_path and permissions."
+        };
+        LitError::structured(ErrorCode::ConfigError, public, e, false)
+    })?;
     let resolved_str = resolved.to_str().ok_or_else(|| {
         LitError::structured(
             ErrorCode::ConfigError,
@@ -40,8 +21,20 @@ pub fn verify(log_path: Option<String>) -> Result<AuditVerifyResponse, LitError>
             false,
         )
     })?;
-    let result = AuditLog::verify_readonly(Some(resolved_str), None)
-        .map_err(|e| LitError::structured(ErrorCode::CryptoError, e.clone(), e, false))?;
+    let result = AuditLog::verify_readonly(Some(resolved_str), None).map_err(|e| {
+        let public = if e.contains("signing key is missing") {
+            "Audit log exists and is non-empty, but signing key is missing."
+        } else if e.contains("overly permissive") {
+            "Audit signing key permissions are overly permissive; expected 0600."
+        } else if e.contains("invalid length") {
+            "Audit signing key has an invalid length."
+        } else if e.starts_with("Ambiguous audit history") {
+            "Ambiguous audit history detected. Migrate explicitly or pass --log."
+        } else {
+            "Audit log verification failed due to an unreadable or invalid audit file."
+        };
+        LitError::structured(ErrorCode::CryptoError, public, e, false)
+    })?;
 
     let valid = result.is_valid();
     let legacy_unsigned = result
