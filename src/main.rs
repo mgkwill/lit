@@ -51,6 +51,10 @@ enum Commands {
         #[arg(long)]
         bare: bool,
 
+        /// Enable AES-256-GCM at-rest encryption with a managed key
+        #[arg(long)]
+        encrypt: bool,
+
         /// Path to initialize (defaults to current directory)
         path: Option<String>,
     },
@@ -70,6 +74,18 @@ enum Commands {
         /// Author name (optional)
         #[arg(short, long)]
         author: Option<String>,
+
+        /// Sign commit with persistent ML-DSA-87 signing key
+        #[arg(long)]
+        sign: bool,
+
+        /// Signing key name (overrides default / LIT_SIGNING_KEY)
+        #[arg(long)]
+        key: Option<String>,
+
+        /// Use a one-shot ephemeral signing key (explicit opt-in only)
+        #[arg(long)]
+        ephemeral: bool,
     },
 
     /// Show the working tree status
@@ -151,6 +167,18 @@ enum Commands {
         /// Abort the active merge and restore its changes
         #[arg(long, conflicts_with_all = ["branch", "strategy", "markers", "no_ff", "ff_only", "message"])]
         abort: bool,
+
+        /// Sign merge commit with persistent ML-DSA-87 signing key
+        #[arg(long)]
+        sign: bool,
+
+        /// Signing key name (overrides default / LIT_SIGNING_KEY)
+        #[arg(long)]
+        key: Option<String>,
+
+        /// Use a one-shot ephemeral signing key (explicit opt-in only)
+        #[arg(long)]
+        ephemeral: bool,
     },
 
     /// Resolve merge conflicts
@@ -290,6 +318,30 @@ enum Commands {
         /// Target commit (defaults to HEAD)
         #[arg(long)]
         commit: Option<String>,
+
+        /// Use a one-shot ephemeral signing key (explicit opt-in only)
+        #[arg(long)]
+        ephemeral: bool,
+
+        /// Signing key name (overrides default / LIT_SIGNING_KEY)
+        #[arg(long)]
+        key: Option<String>,
+
+        /// Explicit operator allowed_signers path for --verify
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
+    },
+
+    /// Manage ML-DSA-87 signing keys, trust store, and encryption recipients
+    Key {
+        #[command(subcommand)]
+        command: CliKeyCommands,
+    },
+
+    /// Manage repository encryption lifecycle
+    Encrypt {
+        #[command(subcommand)]
+        command: CliEncryptCommands,
     },
 
     /// Rotate encryption passphrase
@@ -427,6 +479,18 @@ enum Commands {
         /// Agent metadata as JSON string
         #[arg(long)]
         metadata: Option<String>,
+
+        /// Sign snapshot commit with persistent ML-DSA-87 signing key
+        #[arg(long)]
+        sign: bool,
+
+        /// Signing key name (overrides default / LIT_SIGNING_KEY)
+        #[arg(long)]
+        key: Option<String>,
+
+        /// Use a one-shot ephemeral signing key (explicit opt-in only)
+        #[arg(long)]
+        ephemeral: bool,
     },
 
     /// Search file contents, commit messages, or metadata
@@ -463,6 +527,10 @@ enum Commands {
         /// Also verify the tamper-evident audit log
         #[arg(long)]
         audit: bool,
+
+        /// Explicit operator allowed_signers path for signature trust checks
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
     },
 
     /// Inspect and verify tamper-evident security audit logs
@@ -705,6 +773,79 @@ enum CliSwarmCommands {
 }
 
 #[derive(Subcommand)]
+enum CliKeyCommands {
+    /// Generate a new encrypted ML-DSA-87 signing key
+    Generate {
+        /// Key identifier (stored in ~/.lit/signing-keys/<name>.key)
+        #[arg(long, default_value = "default")]
+        name: String,
+        /// Set this key as the default signing key
+        #[arg(long)]
+        default: bool,
+    },
+    /// List local signing keys and their trust status
+    List {
+        /// Explicit operator allowed_signers path
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
+    },
+    /// Export the public half of a signing key as JSON
+    Export {
+        /// Key name (defaults to configured default key)
+        name: Option<String>,
+    },
+    /// Trust a signer public key in the operator allowed_signers store
+    Trust {
+        /// Signer identity label
+        #[arg(long)]
+        identity: String,
+        /// Trust a key from ~/.lit/signing-keys by name
+        #[arg(long)]
+        local_key: Option<String>,
+        /// Trust a raw hex-encoded ML-DSA-87 public key
+        #[arg(long)]
+        public_key: Option<String>,
+        /// Trust a public key JSON/hex file
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Explicit operator allowed_signers path
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
+    },
+    /// Revoke a signer in the operator allowed_signers store
+    Revoke {
+        /// Identity, full fingerprint, or >= 16-char fingerprint prefix
+        selector: String,
+        /// Optional revocation reason
+        #[arg(long)]
+        reason: Option<String>,
+        /// Explicit operator allowed_signers path
+        #[arg(long)]
+        allowed_signers: Option<std::path::PathBuf>,
+    },
+    /// Enable encryption on an existing plaintext repository
+    EnableEncryption,
+    /// Add a wrapped-DEK recipient to the repository encryption key
+    AddRecipient {
+        /// Recipient identifier
+        recipient: String,
+    },
+    /// Remove a wrapped-DEK recipient from the repository encryption key
+    RemoveRecipient {
+        /// Recipient identifier
+        recipient: String,
+    },
+    /// List recipients configured in the repository encryption key
+    ListRecipients,
+}
+
+#[derive(Subcommand)]
+enum CliEncryptCommands {
+    /// Enable encryption on an existing plaintext repository
+    Enable,
+}
+
+#[derive(Subcommand)]
 enum CliLfsCommands {
     /// Track file patterns for LFS
     Track {
@@ -765,6 +906,10 @@ fn main() {
 }
 
 fn run() {
+    // Scope per-process DEK memoization to the lifetime of this command so all
+    // memoized key material is immediately zeroized on exit.
+    let _dek_scope = crypto::encryption::DekMemoScope::new();
+
     // FIPS 140-3 IG 9.6: Run power-on self-tests before any crypto operations
     let crypto_config = crypto::CryptoConfig::load();
     if crypto_config.enable_self_tests {
@@ -881,9 +1026,41 @@ fn run() {
     }
 
     match cli.command {
-        Commands::Init { bare, path } => run!(commands::init::execute(bare, path)),
+        Commands::Init {
+            bare,
+            encrypt,
+            path,
+        } => run!(commands::init::execute_with_options(bare, path, encrypt)),
         Commands::Add { files } => run!(commands::add::execute(files)),
-        Commands::Commit { message, author } => run!(commands::commit::execute(message, author)),
+        Commands::Commit {
+            message,
+            author,
+            sign,
+            key,
+            ephemeral,
+        } => {
+            let want_sign = sign || loaded_config.agent.auto_sign;
+            let sign_opts = commands::key::SigningOptions {
+                sign: want_sign,
+                key,
+                ephemeral,
+            };
+            let result = (|| -> Result<response::CommitResponse, errors::LitError> {
+                if want_sign {
+                    commands::key::ensure_signing_key_available(&sign_opts)?;
+                }
+                let mut resp = commands::commit::execute(message, author)?;
+                if want_sign {
+                    let root = core::find_repo_root()?;
+                    let signed_hash =
+                        commands::key::sign_commit_at_head(&root, &resp.hash, &sign_opts)?;
+                    resp.short_hash = signed_hash.short();
+                    resp.hash = signed_hash.to_string();
+                }
+                Ok(resp)
+            })();
+            run!(result);
+        }
         Commands::Status => run!(commands::status::execute()),
         Commands::Log { count, oneline } => run!(commands::log::execute(count, oneline)),
         Commands::Branch {
@@ -908,20 +1085,44 @@ fn run() {
             ff_only,
             message,
             abort,
+            sign,
+            key,
+            ephemeral,
         } => {
             if abort {
                 run!(commands::merge::abort())
             } else {
-                run!(commands::merge::execute_with_options(
-                    branch.expect("branch required for merge"),
-                    strategy,
-                    commands::merge::MergeOptions {
-                        markers,
-                        no_ff,
-                        ff_only,
-                        message,
-                    },
-                ))
+                let want_sign = sign || loaded_config.agent.auto_sign;
+                let sign_opts = commands::key::SigningOptions {
+                    sign: want_sign,
+                    key,
+                    ephemeral,
+                };
+                let result = (|| -> Result<response::MergeResponse, errors::LitError> {
+                    if want_sign {
+                        commands::key::ensure_signing_key_available(&sign_opts)?;
+                    }
+                    let mut resp = commands::merge::execute_with_options(
+                        branch.expect("branch required for merge"),
+                        strategy,
+                        commands::merge::MergeOptions {
+                            markers,
+                            no_ff,
+                            ff_only,
+                            message,
+                        },
+                    )?;
+                    if want_sign && resp.merged && !resp.fast_forward && !resp.has_conflicts {
+                        if let Some(hash) = resp.commit_hash.clone() {
+                            let root = core::find_repo_root()?;
+                            let signed_hash =
+                                commands::key::sign_commit_at_head(&root, &hash, &sign_opts)?;
+                            resp.commit_hash = Some(signed_hash.to_string());
+                        }
+                    }
+                    Ok(resp)
+                })();
+                run!(result);
             }
         }
         Commands::Resolve {
@@ -981,9 +1182,68 @@ fn run() {
             verify,
             list,
             commit,
-        } => run!(commands::tag::execute(
-            name, message, annotate, delete, sign, verify, list, commit
-        )),
+            ephemeral,
+            key,
+            allowed_signers,
+        } => {
+            let want_sign = sign
+                || (loaded_config.agent.auto_sign && !verify && !delete && !list && name.is_some());
+            run!(commands::tag::execute_with_options(
+                name,
+                message,
+                annotate,
+                delete,
+                want_sign,
+                verify,
+                list,
+                commit,
+                ephemeral,
+                key,
+                allowed_signers,
+            ))
+        }
+        Commands::Key { command } => match command {
+            CliKeyCommands::Generate { name, default } => {
+                run!(commands::key::execute_generate(name, default))
+            }
+            CliKeyCommands::List { allowed_signers } => {
+                run!(commands::key::execute_list(allowed_signers))
+            }
+            CliKeyCommands::Export { name } => run!(commands::key::execute_export(name)),
+            CliKeyCommands::Trust {
+                identity,
+                local_key,
+                public_key,
+                file,
+                allowed_signers,
+            } => run!(commands::key::execute_trust(
+                identity,
+                local_key,
+                public_key,
+                file,
+                allowed_signers,
+            )),
+            CliKeyCommands::Revoke {
+                selector,
+                reason,
+                allowed_signers,
+            } => run!(commands::key::execute_revoke(
+                selector,
+                reason,
+                allowed_signers
+            )),
+            CliKeyCommands::EnableEncryption => run!(commands::key::execute_enable_encryption()),
+            CliKeyCommands::AddRecipient { recipient } => {
+                run!(commands::key::execute_add_recipient(recipient))
+            }
+            CliKeyCommands::RemoveRecipient { recipient } => {
+                run!(commands::key::execute_remove_recipient(recipient))
+            }
+            CliKeyCommands::ListRecipients => run!(commands::key::execute_list_recipients()),
+        },
+        Commands::Encrypt { command } => match command {
+            CliEncryptCommands::Enable => run!(commands::key::execute_enable_encryption()),
+        },
         Commands::RotateKey => run!(commands::rotate_key::rotate_key()),
 
         // Phase 1.5-1.8
@@ -1058,6 +1318,9 @@ fn run() {
             message,
             author,
             metadata,
+            sign,
+            key,
+            ephemeral,
         } => {
             let meta = match metadata
                 .map(|s| serde_json::from_str::<serde_json::Value>(&s))
@@ -1074,7 +1337,27 @@ fn run() {
                     process::exit(1);
                 }
             };
-            run!(commands::snapshot::execute(message, author, meta))
+            let want_sign = sign || loaded_config.agent.auto_sign;
+            let sign_opts = commands::key::SigningOptions {
+                sign: want_sign,
+                key,
+                ephemeral,
+            };
+            let result = (|| -> Result<response::SnapshotResponse, errors::LitError> {
+                if want_sign {
+                    commands::key::ensure_signing_key_available(&sign_opts)?;
+                }
+                let mut resp = commands::snapshot::execute(message, author, meta)?;
+                if want_sign {
+                    let root = core::find_repo_root()?;
+                    let signed_hash =
+                        commands::key::sign_commit_at_head(&root, &resp.hash, &sign_opts)?;
+                    resp.short_hash = signed_hash.short();
+                    resp.hash = signed_hash.to_string();
+                }
+                Ok(resp)
+            })();
+            run!(result);
         }
         Commands::Search {
             query,
@@ -1090,7 +1373,13 @@ fn run() {
             ))
         }
         Commands::Watch { debounce, filter } => run!(commands::watch::execute(debounce, filter)),
-        Commands::Verify { audit } => run!(commands::verify::execute_with_options(audit)),
+        Commands::Verify {
+            audit,
+            allowed_signers,
+        } => run!(commands::verify::execute_with_full_options(
+            audit,
+            allowed_signers.as_deref()
+        )),
         Commands::Audit { command } => match command {
             CliAuditCommands::Verify { log } => {
                 let mut valid = true;
@@ -1243,6 +1532,8 @@ fn cli_command_name(command: &Commands) -> &'static str {
         Commands::Config { .. } => "config",
         Commands::Diff { .. } => "diff",
         Commands::Tag { .. } => "tag",
+        Commands::Key { .. } => "key",
+        Commands::Encrypt { .. } => "encrypt",
         Commands::RotateKey => "rotate-key",
         Commands::Stash { .. } => "stash",
         Commands::Reset { .. } => "reset",

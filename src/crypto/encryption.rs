@@ -10,19 +10,20 @@ use super::key_state::{sync_directory, KeyState};
 /// - DRBG (NIST SP 800-90A Rev. 1) - Deterministic Random Bit Generation
 /// - Key Management (NIST SP 800-57 Part 1 Rev. 5) - Cryptographic Key Management
 use aes_gcm::{
-    aead::{Aead, KeyInit, OsRng},
+    aead::{Aead, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
 };
 use lazy_static::lazy_static;
 use pbkdf2::pbkdf2_hmac;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+use subtle::ConstantTimeEq;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// AES-256 key size in bytes
@@ -41,7 +42,338 @@ struct CachedPassphrase {
 lazy_static! {
     /// Global passphrase cache with thread-safe access
     static ref PASSPHRASE_CACHE: Mutex<HashMap<String, CachedPassphrase>> = Mutex::new(HashMap::new());
+    /// Scoped per-process DEK memoization cache (keyed by canonical key path,
+    /// exact key-file SHA-256 + length, and SHA-256 credential digest).
+    static ref DEK_CACHE: Mutex<HashMap<DekCacheKey, MemoizedDek>> = Mutex::new(HashMap::new());
+}
 
+/// Multi-recipient wrapped-DEK envelope magic header (v3).
+pub(crate) const KEY_ENVELOPE_MAGIC: &[u8; 8] = b"LITKEY3\0";
+const KEY_ENVELOPE_VERSION: u32 = 3;
+const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+const MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
+const MAX_RECIPIENTS: usize = 32;
+const DEFAULT_PRIMARY_RECIPIENT: &str = "primary";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DekCacheKey {
+    path: PathBuf,
+    file_len: u64,
+    file_sha256: [u8; 32],
+    cred_digest: [u8; 32],
+}
+
+#[derive(ZeroizeOnDrop)]
+struct MemoizedDek {
+    key_bytes: [u8; KEY_SIZE],
+    #[zeroize(skip)]
+    salt: [u8; SALT_SIZE],
+    #[zeroize(skip)]
+    managed: bool,
+}
+
+/// RAII scope that clears memoized DEKs when dropped (e.g., at command exit).
+pub struct DekMemoScope {
+    _private: (),
+}
+
+impl DekMemoScope {
+    pub fn new() -> Self {
+        Self { _private: () }
+    }
+}
+
+impl Default for DekMemoScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DekMemoScope {
+    fn drop(&mut self) {
+        clear_dek_cache();
+    }
+}
+
+/// Clear all memoized DEKs from memory (zeroizing every entry on drop).
+pub fn clear_dek_cache() {
+    if let Ok(mut cache) = DEK_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+/// Invalidate any memoized DEKs associated with the given key file path.
+pub fn invalidate_dek_cache_for_key(key_file: &Path) {
+    let canonical = canonical_key_path(key_file);
+    if let Ok(mut cache) = DEK_CACHE.lock() {
+        cache.retain(|k, _| k.path != canonical);
+    }
+}
+
+fn canonical_key_path(key_file: &Path) -> PathBuf {
+    fs::canonicalize(key_file).unwrap_or_else(|_| key_file.to_path_buf())
+}
+
+fn file_sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn credential_digest(passphrase: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"lit-dek-memo-cred-v1\0");
+    hash.update(passphrase.as_bytes());
+    hash.finalize().into()
+}
+
+fn lookup_memoized_dek(
+    key_file: &Path,
+    raw_bytes: &[u8],
+    passphrase: &str,
+) -> Option<EncryptionKey> {
+    let canonical = canonical_key_path(key_file);
+    let sha = file_sha256(raw_bytes);
+    let file_len = raw_bytes.len() as u64;
+    let cred = credential_digest(passphrase);
+    let mut cache = DEK_CACHE.lock().ok()?;
+    // Immediately evict stale entries for this path if the key file bytes changed.
+    cache.retain(|k, _| k.path != canonical || (k.file_len == file_len && k.file_sha256 == sha));
+    let key = DekCacheKey {
+        path: canonical,
+        file_len,
+        file_sha256: sha,
+        cred_digest: cred,
+    };
+    let entry = cache.get(&key)?;
+    Some(EncryptionKey {
+        key_bytes: entry.key_bytes,
+        salt: entry.salt,
+        origin: if entry.managed {
+            KeyOrigin::Managed
+        } else {
+            KeyOrigin::Legacy(None)
+        },
+    })
+}
+
+fn store_memoized_dek(key_file: &Path, raw_bytes: &[u8], passphrase: &str, key: &EncryptionKey) {
+    let managed = match key.origin {
+        KeyOrigin::Managed | KeyOrigin::Fresh => true,
+        KeyOrigin::Legacy(None) => false,
+        // Never memoize salt-only legacy keys that have not yet been AEAD-authenticated.
+        KeyOrigin::Legacy(Some(_)) => return,
+    };
+    let canonical = canonical_key_path(key_file);
+    let sha = file_sha256(raw_bytes);
+    let file_len = raw_bytes.len() as u64;
+    let cred = credential_digest(passphrase);
+    if let Ok(mut cache) = DEK_CACHE.lock() {
+        cache
+            .retain(|k, _| k.path != canonical || (k.file_len == file_len && k.file_sha256 == sha));
+        cache.insert(
+            DekCacheKey {
+                path: canonical,
+                file_len,
+                file_sha256: sha,
+                cred_digest: cred,
+            },
+            MemoizedDek {
+                key_bytes: key.key_bytes,
+                salt: key.salt,
+                managed,
+            },
+        );
+    }
+}
+
+/// Multi-recipient wrapped-DEK envelope stored in `.lit/keys/*.key` (v3 format).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyEnvelope {
+    pub version: u32,
+    pub verifier: String,
+    pub recipients: Vec<RecipientSlot>,
+}
+
+/// Single recipient slot wrapping the shared 256-bit DEK under a recipient passphrase.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipientSlot {
+    pub id: String,
+    pub salt: String,
+    pub iterations: u32,
+    pub nonce: String,
+    pub wrapped_dek: String,
+}
+
+fn recipient_aad(
+    envelope_version: u32,
+    verifier: &[u8; VERIFIER_SIZE],
+    recipient_id: &str,
+) -> Vec<u8> {
+    let mut aad = Vec::new();
+    aad.extend_from_slice(b"lit-dek-wrap-v3\0");
+    aad.extend_from_slice(&envelope_version.to_be_bytes());
+    aad.extend_from_slice(verifier);
+    aad.extend_from_slice(&(recipient_id.len() as u64).to_be_bytes());
+    aad.extend_from_slice(recipient_id.as_bytes());
+    aad
+}
+
+fn wrap_dek_for_recipient(
+    dek: &[u8; KEY_SIZE],
+    verifier: &[u8; VERIFIER_SIZE],
+    recipient_id: &str,
+    passphrase: &str,
+) -> Result<RecipientSlot, String> {
+    super::signatures::validate_key_name(recipient_id)?;
+    validate_passphrase_strength(passphrase)?;
+    use aes_gcm::aead::rand_core::RngCore;
+    let salt = EncryptionKey::generate_salt();
+    let mut kek = Zeroizing::new([0u8; KEY_SIZE]);
+    pbkdf2_hmac::<Sha512>(passphrase.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut *kek);
+    let mut nonce_bytes = [0u8; NONCE_SIZE];
+    OsRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .map_err(|e| format!("Could not generate wrap nonce: {e}"))?;
+    let cipher = Aes256Gcm::new_from_slice(&*kek)
+        .map_err(|e| format!("Failed to create wrap cipher: {e}"))?;
+    let aad = recipient_aad(KEY_ENVELOPE_VERSION, verifier, recipient_id);
+    #[allow(deprecated)]
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let wrapped = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: dek,
+                aad: &aad,
+            },
+        )
+        .map_err(|e| format!("Failed to wrap DEK for recipient '{recipient_id}': {e}"))?;
+    Ok(RecipientSlot {
+        id: recipient_id.to_string(),
+        salt: hex::encode(salt),
+        iterations: PBKDF2_ITERATIONS,
+        nonce: hex::encode(nonce_bytes),
+        wrapped_dek: hex::encode(wrapped),
+    })
+}
+
+fn parse_and_validate_envelope(data: &[u8]) -> Result<(KeyEnvelope, [u8; VERIFIER_SIZE]), String> {
+    if data.len() > MAX_ENVELOPE_BYTES {
+        return Err("Key envelope exceeds maximum allowed size".into());
+    }
+    let json_bytes = data
+        .strip_prefix(KEY_ENVELOPE_MAGIC)
+        .ok_or("Not a multi-recipient key envelope")?;
+    let envelope: KeyEnvelope =
+        serde_json::from_slice(json_bytes).map_err(|e| format!("Invalid key envelope: {e}"))?;
+    if envelope.version != KEY_ENVELOPE_VERSION {
+        return Err(format!(
+            "Unsupported key envelope version: {}",
+            envelope.version
+        ));
+    }
+    if envelope.recipients.is_empty() {
+        return Err("Key envelope contains no recipients".into());
+    }
+    if envelope.recipients.len() > MAX_RECIPIENTS {
+        return Err("Key envelope exceeds maximum recipient count".into());
+    }
+    let verifier_bytes =
+        hex::decode(&envelope.verifier).map_err(|_| "Invalid verifier hex in key envelope")?;
+    let verifier: [u8; VERIFIER_SIZE] = verifier_bytes
+        .try_into()
+        .map_err(|_| "Invalid verifier length in key envelope")?;
+    let mut seen = HashSet::new();
+    for slot in &envelope.recipients {
+        super::signatures::validate_key_name(&slot.id)?;
+        if !seen.insert(slot.id.as_str()) {
+            return Err(format!(
+                "Duplicate recipient ID '{}' in key envelope",
+                slot.id
+            ));
+        }
+        if !(PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&slot.iterations) {
+            return Err(format!(
+                "Recipient '{}' uses out-of-range PBKDF2 iterations ({})",
+                slot.id, slot.iterations
+            ));
+        }
+        let salt_len = hex::decode(&slot.salt)
+            .map_err(|_| "Invalid salt hex in key envelope")?
+            .len();
+        if salt_len != SALT_SIZE {
+            return Err("Invalid salt length in key envelope".into());
+        }
+        let nonce_len = hex::decode(&slot.nonce)
+            .map_err(|_| "Invalid nonce hex in key envelope")?
+            .len();
+        if nonce_len != NONCE_SIZE {
+            return Err("Invalid nonce length in key envelope".into());
+        }
+        let wrapped_len = hex::decode(&slot.wrapped_dek)
+            .map_err(|_| "Invalid wrapped_dek hex in key envelope")?
+            .len();
+        if wrapped_len != KEY_SIZE + 16 {
+            return Err("Invalid wrapped_dek length in key envelope".into());
+        }
+    }
+    Ok((envelope, verifier))
+}
+
+fn serialize_envelope(envelope: &KeyEnvelope) -> Result<Vec<u8>, String> {
+    let mut out = Vec::from(KEY_ENVELOPE_MAGIC.as_slice());
+    let json = serde_json::to_vec_pretty(envelope)
+        .map_err(|e| format!("Failed to serialize key envelope: {e}"))?;
+    out.extend_from_slice(&json);
+    Ok(out)
+}
+
+fn reject_key_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            Err("Encryption key path must be a regular file (symlinks refused)".into())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot inspect encryption key file: {e}")),
+    }
+}
+
+fn set_private_dir_mode(dir: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| format!("Create key directory: {e}"))
+}
+
+fn write_envelope_file(key_file: &Path, envelope: &KeyEnvelope) -> Result<(), String> {
+    reject_key_symlink(key_file)?;
+    let bytes = serialize_envelope(envelope)?;
+    let parent = key_file
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    set_private_dir_mode(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Set key file permissions: {e}"))?;
+    }
+    temp.write_all(&bytes).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(key_file)
+        .map_err(|e| format!("Publish key envelope: {}", e.error))?;
+    sync_directory(parent).map_err(|e| format!("Sync encryption key directory: {e}"))?;
+    invalidate_dek_cache_for_key(key_file);
+    Ok(())
 }
 
 /// AES-GCM nonce size in bytes (96 bits recommended)
@@ -186,10 +518,68 @@ impl EncryptionKey {
         salt
     }
 
-    /// Authenticate a passphrase against the stored key verifier.
+    /// Authenticate a passphrase against the stored key verifier or v3 multi-recipient envelope.
     pub fn load(key_file: &Path, passphrase: &str) -> Result<Self, String> {
+        reject_key_symlink(key_file)?;
         let data =
             fs::read(key_file).map_err(|e| format!("Failed to read encryption key file: {e}"))?;
+
+        if let Some(cached) = lookup_memoized_dek(key_file, &data, passphrase) {
+            return Ok(cached);
+        }
+
+        if data.starts_with(KEY_ENVELOPE_MAGIC) {
+            let (envelope, verifier) = parse_and_validate_envelope(&data)?;
+            let state = KeyState::new(&verifier)?;
+            let attempt = state.authenticate()?;
+            let mut matched: Option<EncryptionKey> = None;
+            for slot in &envelope.recipients {
+                let salt_vec = hex::decode(&slot.salt).map_err(|_| "Invalid salt hex")?;
+                let salt: [u8; SALT_SIZE] =
+                    salt_vec.try_into().map_err(|_| "Invalid salt length")?;
+                let nonce_vec = hex::decode(&slot.nonce).map_err(|_| "Invalid nonce hex")?;
+                let nonce_bytes: [u8; NONCE_SIZE] =
+                    nonce_vec.try_into().map_err(|_| "Invalid nonce length")?;
+                let wrapped =
+                    hex::decode(&slot.wrapped_dek).map_err(|_| "Invalid wrapped_dek hex")?;
+                let mut kek = Zeroizing::new([0u8; KEY_SIZE]);
+                pbkdf2_hmac::<Sha512>(passphrase.as_bytes(), &salt, slot.iterations, &mut *kek);
+                let cipher = Aes256Gcm::new_from_slice(&*kek)
+                    .map_err(|e| format!("Failed to create unwrap cipher: {e}"))?;
+                let aad = recipient_aad(envelope.version, &verifier, &slot.id);
+                #[allow(deprecated)]
+                let nonce = Nonce::from_slice(&nonce_bytes);
+                if let Ok(mut raw_dek) = cipher.decrypt(
+                    nonce,
+                    Payload {
+                        msg: &wrapped,
+                        aad: &aad,
+                    },
+                ) {
+                    if raw_dek.len() == KEY_SIZE {
+                        let mut key_bytes = [0u8; KEY_SIZE];
+                        key_bytes.copy_from_slice(&raw_dek);
+                        zeroize::Zeroize::zeroize(&mut raw_dek);
+                        let candidate = EncryptionKey {
+                            key_bytes,
+                            salt,
+                            origin: KeyOrigin::Managed,
+                        };
+                        if bool::from(candidate.verifier().ct_eq(&verifier)) {
+                            matched = Some(candidate);
+                            break;
+                        }
+                    }
+                    zeroize::Zeroize::zeroize(&mut raw_dek);
+                }
+            }
+            let authenticated = matched.is_some();
+            attempt.finish(authenticated)?;
+            let key = matched.ok_or_else(|| "Invalid passphrase".to_string())?;
+            store_memoized_dek(key_file, &data, passphrase, &key);
+            return Ok(key);
+        }
+
         let version = *data.get(SALT_SIZE).ok_or("Invalid key file format")?;
         let salt = &data[..SALT_SIZE];
         let verifier: Option<[u8; VERIFIER_SIZE]> = match (version, data.len()) {
@@ -217,7 +607,6 @@ impl EncryptionKey {
         // including a weak one, goes through the same verifier and backoff.
         let mut key = Self::derive(passphrase, salt)?;
         if let Some(verifier) = verifier {
-            use subtle::ConstantTimeEq;
             let authenticated = bool::from(key.verifier().ct_eq(&verifier));
             attempt.finish(authenticated)?;
             if !authenticated {
@@ -228,6 +617,7 @@ impl EncryptionKey {
             } else {
                 KeyOrigin::Legacy(None)
             };
+            store_memoized_dek(key_file, &data, passphrase, &key);
         } else {
             // Salt-only keys can only prove authentication by decrypting
             // ciphertext. Consume the attempt until AEAD verifies it.
@@ -235,6 +625,113 @@ impl EncryptionKey {
             key.origin = KeyOrigin::Legacy(Some(state));
         }
         Ok(key)
+    }
+
+    /// Add a recipient to a managed key file (seamlessly upgrading v2 to v3 envelope
+    /// without re-encrypting repository data).
+    pub fn add_recipient(
+        key_file: &Path,
+        current_passphrase: &str,
+        recipient_id: &str,
+        recipient_passphrase: &str,
+    ) -> Result<Vec<String>, String> {
+        super::signatures::validate_key_name(recipient_id)?;
+        validate_passphrase_strength(recipient_passphrase)?;
+        reject_key_symlink(key_file)?;
+        let data =
+            fs::read(key_file).map_err(|e| format!("Failed to read encryption key file: {e}"))?;
+        let key = Self::load(key_file, current_passphrase)?;
+        if !matches!(key.origin, KeyOrigin::Managed) {
+            return Err(
+                "Legacy key does not support multi-recipient envelopes. Run 'lit rotate-key' first."
+                    .into(),
+            );
+        }
+        let verifier = key.verifier();
+        let mut envelope = if data.starts_with(KEY_ENVELOPE_MAGIC) {
+            let (env, _) = parse_and_validate_envelope(&data)?;
+            env
+        } else {
+            // Upgrade v2 single-passphrase key into v3 multi-recipient envelope
+            // wrapping the exact same DEK so verifier and nonce ledger stay intact.
+            let primary_id = if recipient_id == DEFAULT_PRIMARY_RECIPIENT {
+                return Err(format!(
+                    "Recipient ID '{}' is reserved when upgrading a single-passphrase key",
+                    DEFAULT_PRIMARY_RECIPIENT
+                ));
+            } else {
+                DEFAULT_PRIMARY_RECIPIENT
+            };
+            let primary_slot =
+                wrap_dek_for_recipient(&key.key_bytes, &verifier, primary_id, current_passphrase)?;
+            KeyEnvelope {
+                version: KEY_ENVELOPE_VERSION,
+                verifier: hex::encode(verifier),
+                recipients: vec![primary_slot],
+            }
+        };
+
+        if envelope.recipients.iter().any(|r| r.id == recipient_id) {
+            return Err(format!("Recipient '{}' already exists", recipient_id));
+        }
+        if envelope.recipients.len() >= MAX_RECIPIENTS {
+            return Err(format!(
+                "Cannot exceed maximum of {} recipients",
+                MAX_RECIPIENTS
+            ));
+        }
+        let new_slot = wrap_dek_for_recipient(
+            &key.key_bytes,
+            &verifier,
+            recipient_id,
+            recipient_passphrase,
+        )?;
+        envelope.recipients.push(new_slot);
+        write_envelope_file(key_file, &envelope)?;
+        Ok(envelope.recipients.into_iter().map(|r| r.id).collect())
+    }
+
+    /// Remove a recipient from a v3 multi-recipient key envelope.
+    /// NOTE: Removing a slot alone does not invalidate prior copies of the DEK
+    /// or old key files; callers should run `lit rotate-key` to replace the DEK.
+    pub fn remove_recipient(
+        key_file: &Path,
+        current_passphrase: &str,
+        recipient_id: &str,
+    ) -> Result<Vec<String>, String> {
+        super::signatures::validate_key_name(recipient_id)?;
+        reject_key_symlink(key_file)?;
+        let data =
+            fs::read(key_file).map_err(|e| format!("Failed to read encryption key file: {e}"))?;
+        if !data.starts_with(KEY_ENVELOPE_MAGIC) {
+            return Err("Key file is not a multi-recipient envelope".into());
+        }
+        // Require valid authentication against this key before modifying recipients.
+        let _key = Self::load(key_file, current_passphrase)?;
+        let (mut envelope, _) = parse_and_validate_envelope(&data)?;
+        let before = envelope.recipients.len();
+        envelope.recipients.retain(|r| r.id != recipient_id);
+        if envelope.recipients.len() == before {
+            return Err(format!("Recipient '{}' not found", recipient_id));
+        }
+        if envelope.recipients.is_empty() {
+            return Err("Cannot remove the last remaining recipient from key envelope".into());
+        }
+        write_envelope_file(key_file, &envelope)?;
+        Ok(envelope.recipients.into_iter().map(|r| r.id).collect())
+    }
+
+    /// List recipient IDs configured in a key file.
+    pub fn list_recipients(key_file: &Path) -> Result<Vec<String>, String> {
+        reject_key_symlink(key_file)?;
+        let data =
+            fs::read(key_file).map_err(|e| format!("Failed to read encryption key file: {e}"))?;
+        if data.starts_with(KEY_ENVELOPE_MAGIC) {
+            let (envelope, _) = parse_and_validate_envelope(&data)?;
+            Ok(envelope.recipients.into_iter().map(|r| r.id).collect())
+        } else {
+            Ok(vec![DEFAULT_PRIMARY_RECIPIENT.to_string()])
+        }
     }
 
     fn verifier(&self) -> [u8; VERIFIER_SIZE] {
@@ -260,12 +757,20 @@ impl EncryptionKey {
         let verifier = self.verifier();
         KeyState::new(&verifier)?.issue()?;
 
+        reject_key_symlink(key_file)?;
         let parent = key_file
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| format!("Create key directory: {e}"))?;
+        set_private_dir_mode(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Set key file permissions: {e}"))?;
+        }
         temp.write_all(&self.salt)
             .and_then(|_| temp.write_all(&[MANAGED_KEY_VERSION]))
             .and_then(|_| temp.write_all(&verifier))
@@ -281,6 +786,7 @@ impl EncryptionKey {
             return Err(format!("Publish key verifier: {}", error.error));
         }
         sync_directory(parent).map_err(|e| format!("Sync encryption key directory: {e}"))?;
+        invalidate_dek_cache_for_key(key_file);
         Ok(true)
     }
 
@@ -456,11 +962,12 @@ pub fn get_cached_passphrase(repo_path: &str) -> Option<Zeroizing<String>> {
     None
 }
 
-/// Clear all cached passphrases
+/// Clear all cached passphrases and memoized DEKs
 pub fn clear_passphrase_cache() {
     if let Ok(mut cache) = PASSPHRASE_CACHE.lock() {
         cache.clear();
     }
+    clear_dek_cache();
 }
 
 /// Clear cached passphrase for specific repository
@@ -475,7 +982,7 @@ pub fn clear_cached_passphrase(repo_path: &str) {
 /// Priority: LIT_PASSPHRASE env var > LIT_PASSPHRASE_FILE env var > cache
 /// Returns None if no non-interactive source is available.
 /// SECURITY: Returns Zeroizing<String> to ensure passphrase is cleared from memory.
-fn get_passphrase_non_interactive(
+pub(crate) fn get_passphrase_non_interactive(
     repo_path: &str,
     config: &EncryptionConfig,
 ) -> Option<Zeroizing<String>> {
@@ -538,7 +1045,7 @@ const MIN_PASSPHRASE_LENGTH: usize = 16;
 /// Requirements:
 /// - Minimum 16 characters (NIST SP 800-63B)
 /// - At least 3 of: uppercase, lowercase, digits, special characters
-fn validate_passphrase_strength(passphrase: &str) -> Result<(), String> {
+pub(crate) fn validate_passphrase_strength(passphrase: &str) -> Result<(), String> {
     if passphrase.len() < MIN_PASSPHRASE_LENGTH {
         return Err(format!(
             "Passphrase must be at least {} characters (recommended: 20+)",

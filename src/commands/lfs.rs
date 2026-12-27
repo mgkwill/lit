@@ -1,15 +1,24 @@
 use crate::core::{find_repo_root, ObjectHash};
+use crate::crypto::encryption::{
+    lock_key_writes, require_rotation_complete, EncryptionConfig, EncryptionManager,
+};
 use crate::response::{LfsMigrateResponse, LfsTrackResponse};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Canonical Lit LFS pointer specification version.
+pub const LFS_SPEC_VERSION: &str = "https://lit-lfs.spec/v1";
+/// Maximum allowed byte length of a valid LFS pointer file.
+pub const MAX_LFS_POINTER_BYTES: usize = 1024;
 
 /// LFS pointer file content format
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LfsPointer {
     /// LFS spec version
     pub version: String,
-    /// SHA3+BLAKE3 hash of the original content
+    /// SHA3-512 + BLAKE3 composite lowercase hex hash (192 chars) of original content
     pub oid: String,
     /// Original file size in bytes
     pub size: u64,
@@ -18,12 +27,24 @@ pub struct LfsPointer {
 impl LfsPointer {
     /// Create a new LFS pointer from content
     pub fn from_content(content: &[u8]) -> Self {
-        let hash = ObjectHash::from_bytes(content);
+        let hash = ObjectHash::from_content_bytes(content);
         LfsPointer {
-            version: "https://lit-lfs.spec/v1".to_string(),
-            oid: hash.as_str().to_string(),
+            version: LFS_SPEC_VERSION.to_string(),
+            oid: hash,
             size: content.len() as u64,
         }
+    }
+
+    /// Strictly validate version, OID format, and canonical fields.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != LFS_SPEC_VERSION {
+            return Err(format!(
+                "Unsupported LFS pointer version '{}': expected '{}'",
+                self.version, LFS_SPEC_VERSION
+            ));
+        }
+        validate_lfs_oid(&self.oid)?;
+        Ok(())
     }
 
     /// Serialize to pointer file text
@@ -34,37 +55,137 @@ impl LfsPointer {
         )
     }
 
-    /// Parse from pointer file text
+    /// Strictly parse from pointer file text.
+    /// Rejects oversized payloads, unknown lines, duplicate keys, non-canonical
+    /// sizes, unsupported versions, and malformed OIDs.
     pub fn from_pointer_text(text: &str) -> Option<Self> {
-        let mut version = None;
-        let mut oid = None;
-        let mut size = None;
+        if text.len() > MAX_LFS_POINTER_BYTES {
+            return None;
+        }
+        let mut version: Option<String> = None;
+        let mut oid: Option<String> = None;
+        let mut size: Option<u64> = None;
 
         for line in text.lines() {
             if let Some(v) = line.strip_prefix("version ") {
+                if version.is_some() || v != LFS_SPEC_VERSION {
+                    return None;
+                }
                 version = Some(v.to_string());
             } else if let Some(o) = line.strip_prefix("oid sha3-blake3:") {
+                if oid.is_some() || validate_lfs_oid(o).is_err() {
+                    return None;
+                }
                 oid = Some(o.to_string());
-            } else if let Some(s) = line.strip_prefix("size ") {
-                size = s.parse::<u64>().ok();
+            } else {
+                let s = line.strip_prefix("size ")?;
+                if size.is_some() {
+                    return None;
+                }
+                let parsed = s.parse::<u64>().ok()?;
+                if parsed.to_string() != s {
+                    return None;
+                }
+                size = Some(parsed);
             }
         }
 
-        Some(LfsPointer {
+        let ptr = LfsPointer {
             version: version?,
             oid: oid?,
             size: size?,
-        })
+        };
+        ptr.validate().ok()?;
+        Some(ptr)
     }
 
-    /// Check if a byte slice looks like an LFS pointer
+    /// Check if a byte slice is a valid LFS pointer
     pub fn is_pointer(data: &[u8]) -> bool {
-        if let Ok(text) = std::str::from_utf8(data) {
-            text.starts_with("version ") && text.contains("oid sha3-blake3:")
-        } else {
-            false
+        if data.len() > MAX_LFS_POINTER_BYTES {
+            return false;
+        }
+        std::str::from_utf8(data)
+            .ok()
+            .and_then(Self::from_pointer_text)
+            .is_some()
+    }
+}
+
+trait HashHelper {
+    fn from_content_bytes(content: &[u8]) -> String;
+}
+
+impl HashHelper for ObjectHash {
+    fn from_content_bytes(content: &[u8]) -> String {
+        ObjectHash::from_bytes(content).as_str().to_string()
+    }
+}
+
+/// Validate that an LFS OID is an exact 192-character lowercase hexadecimal digest.
+/// Prevents path traversal, separator injection, and case-aliasing bugs.
+pub(crate) fn validate_lfs_oid(oid: &str) -> Result<(), String> {
+    if oid.len() != 192
+        || !oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("Invalid LFS OID: expected 192 lowercase hexadecimal characters".to_string());
+    }
+    Ok(())
+}
+
+/// Resolve a path-confined LFS object path under `.lit/lfs/objects/`,
+/// rejecting any symlink along the path.
+pub(crate) fn lfs_object_path(repo_root: &Path, oid: &str) -> Result<PathBuf, String> {
+    validate_lfs_oid(oid)?;
+    let lit_dir = repo_root.join(".lit");
+    let parts = ["lfs", "objects", &oid[..4], &oid[4..]];
+    let mut path = lit_dir;
+    for part in parts {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing symlink in LFS storage path: {}",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot inspect LFS path: {e}")),
         }
     }
+    Ok(path)
+}
+
+fn atomic_write_lfs(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "LFS object path has no parent directory".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed to create LFS dir: {e}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Failed to create temp LFS object: {e}"))?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to set LFS object permissions: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("Failed to write LFS object: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed to sync LFS object: {e}"))?;
+    tmp.persist(path)
+        .map_err(|e| format!("Failed to publish LFS object: {}", e.error))?;
+    #[cfg(unix)]
+    {
+        let _ = File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 /// Get LFS tracking patterns from .litattributes
@@ -76,7 +197,6 @@ fn load_track_patterns(repo_root: &Path) -> Vec<String> {
             .filter_map(|line| {
                 let line = line.trim();
                 if line.contains("filter=lfs") {
-                    // Format: "pattern filter=lfs diff=lfs merge=lfs -text"
                     line.split_whitespace().next().map(|s| s.to_string())
                 } else {
                     None
@@ -95,7 +215,6 @@ fn save_track_patterns(
 ) -> Result<(), crate::errors::LitError> {
     let attrs_path = repo_root.join(".litattributes");
 
-    // Read existing non-LFS lines
     let existing = if attrs_path.exists() {
         fs::read_to_string(&attrs_path).unwrap_or_default()
     } else {
@@ -108,7 +227,6 @@ fn save_track_patterns(
         .map(|s| s.to_string())
         .collect();
 
-    // Add LFS patterns
     for pat in patterns {
         lines.push(format!("{} filter=lfs diff=lfs merge=lfs -text", pat));
     }
@@ -120,9 +238,8 @@ fn save_track_patterns(
 /// Check if a file matches any LFS pattern
 fn matches_lfs_pattern(file_path: &str, patterns: &[String]) -> bool {
     for pattern in patterns {
-        if pattern.starts_with("*.") {
-            let ext = &pattern[1..]; // ".ext"
-            if file_path.ends_with(ext) {
+        if let Some(ext) = pattern.strip_prefix("*.") {
+            if file_path.ends_with(&format!(".{ext}")) {
                 return true;
             }
         } else if file_path == pattern {
@@ -132,53 +249,67 @@ fn matches_lfs_pattern(file_path: &str, patterns: &[String]) -> bool {
     false
 }
 
-/// Store a large file in LFS storage
-fn store_lfs_object(
+/// Store a large file in path-confined LFS storage, encrypting its payload
+/// whenever repository encryption is enabled.
+pub fn store_lfs_object(
     repo_root: &Path,
     content: &[u8],
 ) -> Result<LfsPointer, crate::errors::LitError> {
+    require_rotation_complete(repo_root)?;
     let pointer = LfsPointer::from_content(content);
+    let obj_path = lfs_object_path(repo_root, &pointer.oid)?;
 
-    // Store in .lit/lfs/objects/{oid[..4]}/{oid[4..]}
-    let lfs_dir = repo_root
-        .join(".lit")
-        .join("lfs")
-        .join("objects")
-        .join(&pointer.oid[..4.min(pointer.oid.len())]);
-    fs::create_dir_all(&lfs_dir).map_err(|e| format!("Failed to create LFS dir: {}", e))?;
-
-    let oid_rest = if pointer.oid.len() > 4 {
-        &pointer.oid[4..]
+    let config = EncryptionConfig::load(repo_root)?;
+    if config.enabled {
+        let _key_guard =
+            lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+        let manager = EncryptionManager::for_repository(repo_root, None, true)?;
+        let ciphertext = manager.encrypt(content)?;
+        atomic_write_lfs(&obj_path, &ciphertext, true)?;
     } else {
-        "data"
-    };
-    let obj_path = lfs_dir.join(oid_rest);
-
-    // Write raw (uncompressed) for direct streaming access
-    fs::write(&obj_path, content).map_err(|e| format!("Failed to write LFS object: {}", e))?;
+        atomic_write_lfs(&obj_path, content, false)?;
+    }
 
     Ok(pointer)
 }
 
-/// Retrieve a large file from LFS storage
+/// Retrieve and verify a large file from path-confined LFS storage,
+/// decrypting its payload when repository encryption is enabled.
 pub fn read_lfs_object(
     repo_root: &Path,
     pointer: &LfsPointer,
 ) -> Result<Vec<u8>, crate::errors::LitError> {
-    let oid_prefix = &pointer.oid[..4.min(pointer.oid.len())];
-    let oid_rest = if pointer.oid.len() > 4 {
-        &pointer.oid[4..]
-    } else {
-        "data"
-    };
-    let obj_path = repo_root
-        .join(".lit")
-        .join("lfs")
-        .join("objects")
-        .join(oid_prefix)
-        .join(oid_rest);
+    require_rotation_complete(repo_root)?;
+    pointer.validate()?;
+    let obj_path = lfs_object_path(repo_root, &pointer.oid)?;
+    let meta = fs::symlink_metadata(&obj_path)
+        .map_err(|e| format!("Failed to inspect LFS object: {e}"))?;
+    if !meta.is_file() {
+        return Err("LFS object path is not a regular file".into());
+    }
+    let stored = fs::read(&obj_path).map_err(|e| format!("Failed to read LFS object: {e}"))?;
 
-    fs::read(&obj_path).map_err(|e| format!("Failed to read LFS object: {}", e).into())
+    let config = EncryptionConfig::load(repo_root)?;
+    let plaintext = if config.enabled {
+        let manager = EncryptionManager::for_repository(repo_root, None, false)?;
+        manager.decrypt(&stored)?
+    } else {
+        stored
+    };
+
+    if plaintext.len() as u64 != pointer.size {
+        return Err(format!(
+            "LFS object size mismatch: expected {}, got {}",
+            pointer.size,
+            plaintext.len()
+        )
+        .into());
+    }
+    let actual_oid = ObjectHash::from_bytes(&plaintext);
+    if actual_oid.as_str() != pointer.oid {
+        return Err("LFS object content does not match pointer OID".into());
+    }
+    Ok(plaintext)
 }
 
 /// Execute `lfs track` — add tracking patterns for large files
@@ -212,14 +343,14 @@ pub fn execute_migrate(
     threshold: Option<u64>,
 ) -> Result<LfsMigrateResponse, crate::errors::LitError> {
     let repo_root = find_repo_root()?;
-    let threshold = threshold.unwrap_or(10 * 1024 * 1024); // 10MB default
+    let threshold = threshold.unwrap_or(10 * 1024 * 1024);
 
     let patterns = load_track_patterns(&repo_root);
     let mut files_migrated = 0u64;
     let mut bytes_saved = 0u64;
 
-    // Walk the working tree
     for entry in walkdir::WalkDir::new(&repo_root)
+        .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
@@ -242,40 +373,36 @@ pub fn execute_migrate(
             .to_string_lossy()
             .replace('\\', "/");
 
-        // Check size threshold or pattern match
-        let meta = match fs::metadata(path) {
-            Ok(m) => m,
-            Err(_) => continue,
+        if rel_path == ".litattributes" {
+            continue;
+        }
+
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
         };
 
         let should_migrate = meta.len() >= threshold || matches_lfs_pattern(&rel_path, &patterns);
-
         if !should_migrate {
             continue;
         }
 
-        // Read file content
         let content = match fs::read(path) {
             Ok(c) => c,
             Err(_) => continue,
         };
 
-        // Skip if already an LFS pointer
         if LfsPointer::is_pointer(&content) {
             continue;
         }
 
         let original_size = content.len() as u64;
-
-        // Store in LFS
         let pointer = store_lfs_object(&repo_root, &content)?;
-
-        // Replace file with pointer
         let pointer_text = pointer.to_pointer_text();
         fs::write(path, &pointer_text)
             .map_err(|e| format!("Failed to write pointer for {}: {}", rel_path, e))?;
 
-        bytes_saved += original_size - pointer_text.len() as u64;
+        bytes_saved += original_size.saturating_sub(pointer_text.len() as u64);
         files_migrated += 1;
     }
 
@@ -287,4 +414,52 @@ pub fn execute_migrate(
             files_migrated, bytes_saved
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lfs_pointer_strict_validation() {
+        let valid = LfsPointer::from_content(b"hello lfs");
+        let text = valid.to_pointer_text();
+        assert_eq!(LfsPointer::from_pointer_text(&text), Some(valid.clone()));
+        assert!(LfsPointer::is_pointer(text.as_bytes()));
+
+        // Path traversal OID rejected
+        let traversal =
+            format!("version {LFS_SPEC_VERSION}\noid sha3-blake3:../../etc/passwd\nsize 10\n");
+        assert!(LfsPointer::from_pointer_text(&traversal).is_none());
+        assert!(!LfsPointer::is_pointer(traversal.as_bytes()));
+
+        // Wrong version rejected
+        let bad_ver = format!(
+            "version https://evil.example/v1\noid sha3-blake3:{}\nsize 9\n",
+            valid.oid
+        );
+        assert!(LfsPointer::from_pointer_text(&bad_ver).is_none());
+
+        // Extra unknown line rejected
+        let extra = format!("{text}ext https://evil\n");
+        assert!(LfsPointer::from_pointer_text(&extra).is_none());
+
+        // Duplicate field rejected
+        let dup = format!("{text}size 9\n");
+        assert!(LfsPointer::from_pointer_text(&dup).is_none());
+
+        // Non-canonical size rejected
+        let leading_zero = format!(
+            "version {LFS_SPEC_VERSION}\noid sha3-blake3:{}\nsize 09\n",
+            valid.oid
+        );
+        assert!(LfsPointer::from_pointer_text(&leading_zero).is_none());
+
+        // Uppercase OID rejected
+        let upper = format!(
+            "version {LFS_SPEC_VERSION}\noid sha3-blake3:{}\nsize 9\n",
+            valid.oid.to_uppercase()
+        );
+        assert!(LfsPointer::from_pointer_text(&upper).is_none());
+    }
 }

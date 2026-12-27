@@ -1,4 +1,7 @@
-use crate::crypto::encryption::{require_rotation_complete, EncryptionManager, ENCRYPTION_VERSION};
+use crate::crypto::encryption::{
+    lock_key_writes, require_rotation_complete, EncryptionConfig, EncryptionManager,
+    ENCRYPTION_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,18 +95,22 @@ pub(crate) fn encode_ref_file(
     text: &str,
 ) -> Result<Vec<u8>, String> {
     require_rotation_complete(repo)?;
-    match fs::read(destination) {
-        Ok(bytes) if is_encrypted_ref(&bytes) => {
-            let manager = EncryptionManager::for_repository(repo, None, false)?;
-            if !manager.is_enabled() {
-                return Err("Encrypted ref requires repository encryption".into());
-            }
-            manager.encrypt(text.as_bytes())
-        }
-        Ok(_) => Ok(text.as_bytes().to_owned()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(text.as_bytes().to_owned()),
-        Err(e) => Err(format!("Cannot inspect existing ref: {e}")),
+    let config = EncryptionConfig::load(repo)?;
+    let existing_encrypted = match fs::read(destination) {
+        Ok(bytes) => is_encrypted_ref(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("Cannot inspect existing ref: {e}")),
+    };
+    if existing_encrypted && !config.enabled {
+        return Err("Encrypted ref requires repository encryption".into());
     }
+    if config.enabled {
+        let _key_guard =
+            lock_key_writes(repo, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+        let manager = EncryptionManager::for_repository(repo, None, true)?;
+        return manager.encrypt(text.as_bytes());
+    }
+    Ok(text.as_bytes().to_owned())
 }
 
 /// Read a reference file
@@ -176,6 +183,13 @@ fn atomic_write_file(repo_root: &Path, path: &Path, bytes: &[u8]) -> Result<(), 
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed to create staging directory: {e}"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
         .map_err(|e| format!("Failed to create temp reference: {e}"))?;
+    #[cfg(unix)]
+    if is_encrypted_ref(bytes) {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to set reference permissions: {e}"))?;
+    }
     tmp.write_all(bytes)
         .map_err(|e| format!("Failed to write temp reference: {e}"))?;
     tmp.as_file()
@@ -342,11 +356,8 @@ pub fn write_ref_encrypted(
     hash: &str,
     encryption: &Arc<Mutex<EncryptionManager>>,
 ) -> Result<(), String> {
+    validate_ref_name(ref_name)?;
     let ref_path = get_lit_dir(repo_path).join("refs").join(ref_name);
-
-    if let Some(parent) = ref_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create ref directory: {}", e))?;
-    }
 
     let data = format!("{}\n", hash);
 
@@ -357,7 +368,7 @@ pub fn write_ref_encrypted(
     let encrypted = enc_guard.encrypt(data.as_bytes())?;
     drop(enc_guard);
 
-    fs::write(&ref_path, encrypted).map_err(|e| format!("Failed to write reference: {}", e))
+    atomic_write_file(repo_path, &ref_path, &encrypted)
 }
 
 /// Delete a reference
@@ -466,6 +477,7 @@ pub fn update_head_encrypted(
     branch: &str,
     encryption: &Arc<Mutex<EncryptionManager>>,
 ) -> Result<(), String> {
+    validate_ref_name(branch)?;
     let head_path = get_lit_dir(repo_path).join("HEAD");
 
     let data = format!("ref: refs/heads/{}\n", branch);
@@ -477,7 +489,7 @@ pub fn update_head_encrypted(
     let encrypted = enc_guard.encrypt(data.as_bytes())?;
     drop(enc_guard);
 
-    fs::write(&head_path, encrypted).map_err(|e| format!("Failed to update HEAD: {}", e))
+    atomic_write_file(repo_path, &head_path, &encrypted)
 }
 
 /// Set HEAD to a specific commit (detached)
@@ -505,7 +517,7 @@ pub fn set_head_detached_encrypted(
     let encrypted = enc_guard.encrypt(data.as_bytes())?;
     drop(enc_guard);
 
-    fs::write(&head_path, encrypted).map_err(|e| format!("Failed to set HEAD: {}", e))
+    atomic_write_file(repo_path, &head_path, &encrypted)
 }
 
 /// Read HEAD reference (encrypted)

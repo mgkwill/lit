@@ -57,7 +57,7 @@ mod adversarial_tests {
         }
 
         println!("\n[✓] DEFENSE: All {} nonces unique", count);
-        println!("    Counter-based generation prevents collisions");
+        println!("    Random 96-bit OS-CSPRNG nonces + reservation ledger prevent collisions");
     }
 
     /// ATTACK 3: Data tampering
@@ -178,7 +178,7 @@ mod adversarial_tests {
         println!("  Attack Vector              | Defense Status");
         println!("  ─────────────────────────────────────────────────────");
         println!("  Brute-force attacks        | ✓ MITIGATED (rate limiting)");
-        println!("  Nonce collision attacks    | ✓ PREVENTED (counter-based)");
+        println!("  Nonce collision attacks    | ✓ MITIGATED (96-bit CSPRNG + ledger)");
         println!("  Ciphertext tampering       | ✓ DETECTED (AES-GCM auth)");
         println!("  Information leakage        | ✓ PREVENTED (sanitized errors)");
         println!("  Weak passphrases           | ✓ BLOCKED (validation rules)");

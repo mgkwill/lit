@@ -1,0 +1,619 @@
+//! End-to-end tests for Wave 2C: persistent signing identity, operator trust
+//! store, canonical v2 signing payloads, complete encryption lifecycle,
+//! LFS encryption & validation, multi-recipient envelopes, and key rotation.
+
+use lit::commands::lfs::{read_lfs_object, LfsPointer};
+use lit::core::{Commit, Object, ObjectHash, Tag};
+use lit::crypto::encryption::{
+    clear_dek_cache, clear_passphrase_cache, DekMemoScope, EncryptionConfig, EncryptionEngine,
+    EncryptionKey,
+};
+use lit::crypto::signatures::{PQKeyPair, MLDSA87_ALGORITHM};
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+use walkdir::WalkDir;
+
+fn lit_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_lit")
+}
+
+fn write_secret_file(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn run_lit(home: &Path, cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> (bool, Value, String) {
+    let mut cmd = Command::new(lit_bin());
+    cmd.arg("--json")
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home);
+    for (key, _) in std::env::vars() {
+        if key.starts_with("LIT_") {
+            cmd.env_remove(&key);
+        }
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("run lit binary");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let json = serde_json::from_str::<Value>(&stdout).unwrap_or(Value::Null);
+    (output.status.success(), json, stderr)
+}
+
+fn scan_dir_for_needle(dir: &Path, needle: &[u8]) -> Vec<String> {
+    let mut hits = Vec::new();
+    if !dir.exists() {
+        return hits;
+    }
+    for entry in WalkDir::new(dir).into_iter().filter_map(Result::ok) {
+        if entry.file_type().is_file() {
+            let bytes = fs::read(entry.path()).unwrap();
+            if bytes.windows(needle.len()).any(|w| w == needle) {
+                hits.push(entry.path().display().to_string());
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn signing_lifecycle_and_trust_boundaries() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let key_pass = "Signing-Identity-Pass-2026!";
+    let key_pass_file = tmp.path().join("sig.pass");
+    write_secret_file(&key_pass_file, key_pass);
+    let sig_env = [(
+        "LIT_SIGNING_PASSPHRASE_FILE",
+        key_pass_file.to_str().unwrap(),
+    )];
+
+    let (ok, _, err) = run_lit(&home, &repo, &["init"], &[]);
+    assert!(ok, "init failed: {err}");
+
+    fs::write(repo.join("hello.txt"), "signed release payload\n").unwrap();
+    let (ok, _, err) = run_lit(&home, &repo, &["add", "hello.txt"], &[]);
+    assert!(ok, "add failed: {err}");
+    let (ok, commit_json, err) = run_lit(&home, &repo, &["commit", "-m", "initial"], &[]);
+    assert!(ok, "commit failed: {err}");
+    let initial_hash = commit_json["hash"].as_str().unwrap().to_string();
+
+    // `lit tag --sign` without a persistent key MUST fail closed (no silent ephemeral keygen).
+    let (ok, _, err) = run_lit(
+        &home,
+        &repo,
+        &["tag", "--sign", "-m", "must fail", "v0-nokey"],
+        &sig_env,
+    );
+    assert!(!ok, "tag --sign should fail without persistent key");
+    assert!(
+        err.contains("No persistent signing key"),
+        "unexpected error: {err}"
+    );
+
+    // Explicit `--ephemeral` opt-in still succeeds when requested.
+    let (ok, _, err) = run_lit(
+        &home,
+        &repo,
+        &["tag", "--sign", "--ephemeral", "-m", "one-shot", "v0-eph"],
+        &[],
+    );
+    assert!(ok, "tag --sign --ephemeral failed: {err}");
+
+    // Generate persistent encrypted signing key with 0600 permissions.
+    let (ok, gen_json, err) = run_lit(
+        &home,
+        &repo,
+        &["key", "generate", "--name", "alice", "--default"],
+        &sig_env,
+    );
+    assert!(ok, "key generate failed: {err}");
+    let fingerprint = gen_json["key"]["fingerprint"].as_str().unwrap().to_string();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key_path = home.join(".lit/signing-keys/alice.key");
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "signing key must be 0600");
+        let raw_key = fs::read_to_string(&key_path).unwrap();
+        assert!(
+            !raw_key.contains("secret_key"),
+            "secret key must be encrypted"
+        );
+    }
+
+    // Export public key must not contain secret material.
+    let (ok, export_json, err) = run_lit(&home, &repo, &["key", "export", "alice"], &[]);
+    assert!(ok, "key export failed: {err}");
+    assert_eq!(
+        export_json["key"]["fingerprint"].as_str().unwrap(),
+        fingerprint
+    );
+    assert!(export_json["key"].get("secret_key").is_none());
+
+    // Refuse putting allowed_signers inside the repository's .lit directory.
+    let repo_trust = repo.join(".lit/allowed_signers");
+    let (ok, _, err) = run_lit(
+        &home,
+        &repo,
+        &[
+            "key",
+            "trust",
+            "--identity",
+            "evil",
+            "--local-key",
+            "alice",
+            "--allowed-signers",
+            repo_trust.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!ok, "repo-local allowed_signers must be refused");
+    assert!(err.contains(".lit"), "unexpected error: {err}");
+
+    // Signed commit with persistent key.
+    fs::write(repo.join("signed.txt"), "commit sig test\n").unwrap();
+    let (ok, _, err) = run_lit(&home, &repo, &["add", "signed.txt"], &[]);
+    assert!(ok, "add failed: {err}");
+    let (ok, signed_commit, err) = run_lit(
+        &home,
+        &repo,
+        &["commit", "--sign", "-m", "signed commit"],
+        &sig_env,
+    );
+    assert!(ok, "signed commit failed: {err}");
+    assert_ne!(signed_commit["hash"].as_str().unwrap(), initial_hash);
+
+    // Lightweight and annotated unsigned tags -> status = unsigned.
+    let (ok, _, err) = run_lit(&home, &repo, &["tag", "v-light"], &[]);
+    assert!(ok, "lightweight tag failed: {err}");
+    let (ok, v_light, err) = run_lit(&home, &repo, &["tag", "--verify", "v-light"], &[]);
+    assert!(ok, "verify lightweight tag failed: {err}");
+    assert_eq!(v_light["status"].as_str().unwrap(), "unsigned");
+    assert!(!v_light["valid"].as_bool().unwrap());
+
+    let (ok, _, err) = run_lit(&home, &repo, &["tag", "-a", "-m", "plain", "v-annot"], &[]);
+    assert!(ok, "annotated tag failed: {err}");
+    let (ok, v_annot, err) = run_lit(&home, &repo, &["tag", "--verify", "v-annot"], &[]);
+    assert!(ok, "verify annotated tag failed: {err}");
+    assert_eq!(v_annot["status"].as_str().unwrap(), "unsigned");
+
+    // Signed tag -> valid_untrusted before trust.
+    let (ok, _, err) = run_lit(
+        &home,
+        &repo,
+        &["tag", "--sign", "-m", "release v1", "v1.0"],
+        &sig_env,
+    );
+    assert!(ok, "signed tag failed: {err}");
+    let (ok, v_untrusted, err) = run_lit(&home, &repo, &["tag", "--verify", "v1.0"], &[]);
+    assert!(ok, "verify v1.0 failed: {err}");
+    assert_eq!(v_untrusted["status"].as_str().unwrap(), "valid_untrusted");
+    assert!(v_untrusted["valid"].as_bool().unwrap());
+    assert_eq!(v_untrusted["scheme"].as_str().unwrap(), "v2");
+    assert_eq!(v_untrusted["fingerprint"].as_str().unwrap(), fingerprint);
+
+    // Repository verify should pass with untrusted signatures counted.
+    let (ok, ver_untrusted, err) = run_lit(&home, &repo, &["verify"], &[]);
+    assert!(ok, "verify failed: {err}");
+    assert!(ver_untrusted["valid"].as_bool().unwrap());
+    assert!(
+        ver_untrusted["signatures"]["valid_untrusted"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+
+    // Trust signer in operator trust store -> valid_trusted.
+    let (ok, _, err) = run_lit(
+        &home,
+        &repo,
+        &[
+            "key",
+            "trust",
+            "--identity",
+            "alice",
+            "--local-key",
+            "alice",
+        ],
+        &[],
+    );
+    assert!(ok, "key trust failed: {err}");
+    let (ok, v_trusted, err) = run_lit(&home, &repo, &["tag", "--verify", "v1.0"], &[]);
+    assert!(ok, "verify trusted failed: {err}");
+    assert_eq!(v_trusted["status"].as_str().unwrap(), "valid_trusted");
+    assert_eq!(v_trusted["identity"].as_str().unwrap(), "alice");
+
+    // Revoke signer -> revoked.
+    let (ok, _, err) = run_lit(
+        &home,
+        &repo,
+        &["key", "revoke", "alice", "--reason", "compromised"],
+        &[],
+    );
+    assert!(ok, "key revoke failed: {err}");
+    let (ok, v_revoked, err) = run_lit(&home, &repo, &["tag", "--verify", "v1.0"], &[]);
+    assert!(ok, "verify revoked failed: {err}");
+    assert_eq!(v_revoked["status"].as_str().unwrap(), "revoked");
+    assert!(!v_revoked["valid"].as_bool().unwrap());
+
+    // Repository verify MUST flag revoked signer as error.
+    let (ok, ver_revoked, err) = run_lit(&home, &repo, &["verify"], &[]);
+    assert!(ok, "verify command failed: {err}");
+    assert!(!ver_revoked["valid"].as_bool().unwrap());
+    assert!(ver_revoked["signatures"]["revoked"].as_u64().unwrap() >= 1);
+
+    // Tampered signature inside a valid content-addressed tag object -> invalid.
+    let kp = PQKeyPair::generate();
+    let mut bad_tag = Tag::new(
+        ObjectHash::from_hex(initial_hash),
+        "commit".to_string(),
+        "v-tampered".to_string(),
+        "attacker".to_string(),
+        "tampered".to_string(),
+    );
+    bad_tag.sign(&kp);
+    bad_tag.pq_signature.as_mut().unwrap().signature[0] ^= 0xff;
+    let store = lit::storage::ObjectStore::new(&repo);
+    let bad_hash = store.write(&Object::Tag(bad_tag)).unwrap();
+    lit::core::refs::write_ref(&repo, "tags/v-tampered", bad_hash.as_str()).unwrap();
+    let (ok, v_invalid, err) = run_lit(&home, &repo, &["tag", "--verify", "v-tampered"], &[]);
+    assert!(ok, "verify tampered tag failed: {err}");
+    assert_eq!(v_invalid["status"].as_str().unwrap(), "invalid");
+    assert!(!v_invalid["valid"].as_bool().unwrap());
+}
+
+#[test]
+fn init_encrypt_full_lifecycle_no_plaintext_leaks() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("enc-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let pass1 = "Master-Encrypt-Pass-2026!";
+    let pass2 = "Rotated-Encrypt-Pass-2027!";
+    let pass1_file = tmp.path().join("p1.pass");
+    let pass2_file = tmp.path().join("p2.pass");
+    write_secret_file(&pass1_file, pass1);
+    write_secret_file(&pass2_file, pass2);
+
+    let env1 = [("LIT_PASSPHRASE_FILE", pass1_file.to_str().unwrap())];
+    let env2 = [("LIT_PASSPHRASE_FILE", pass2_file.to_str().unwrap())];
+    let rot_env = [
+        ("LIT_PASSPHRASE_FILE", pass1_file.to_str().unwrap()),
+        ("LIT_NEW_PASSPHRASE_FILE", pass2_file.to_str().unwrap()),
+    ];
+
+    let (ok, _, err) = run_lit(&home, &repo, &["init", "--encrypt"], &env1);
+    assert!(ok, "init --encrypt failed: {err}");
+    assert!(repo.join(".lit/encryption.toml").is_file());
+    assert!(repo.join(".lit/keys/master.key").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(repo.join(".lit/keys/master.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let secret_file = "ULTRA_SECRET_BLOB_TOKEN_987654321";
+    let secret_msg = "SUPER_SECRET_COMMIT_MSG_123456";
+    let secret_lfs = "ULTRA_SECRET_LFS_PAYLOAD_555666777";
+    let secret_branch = "secret-feature";
+
+    fs::write(repo.join("classified.txt"), format!("{secret_file}\n")).unwrap();
+    let (ok, _, err) = run_lit(&home, &repo, &["add", "classified.txt"], &env1);
+    assert!(ok, "add failed: {err}");
+    let (ok, commit_json, err) = run_lit(&home, &repo, &["commit", "-m", secret_msg], &env1);
+    assert!(ok, "commit failed: {err}");
+    let tip = commit_json["hash"].as_str().unwrap().to_string();
+
+    // Create new branch (must be encrypted on disk!).
+    let (ok, _, err) = run_lit(&home, &repo, &["branch", secret_branch], &env1);
+    assert!(ok, "branch failed: {err}");
+
+    // Store LFS object inside encrypted repo.
+    let (ok, _, err) = run_lit(&home, &repo, &["lfs", "track", "*.secret"], &env1);
+    assert!(ok, "lfs track failed: {err}");
+    let lfs_bytes = format!("{secret_lfs}\n{}", "Z".repeat(2048)).into_bytes();
+    fs::write(repo.join("vault.secret"), &lfs_bytes).unwrap();
+    let (ok, lfs_json, err) = run_lit(
+        &home,
+        &repo,
+        &["lfs", "migrate", "--threshold", "1000000"],
+        &env1,
+    );
+    assert!(ok, "lfs migrate failed: {err}");
+    assert_eq!(lfs_json["files_migrated"].as_u64().unwrap(), 1);
+    let ptr_text = fs::read_to_string(repo.join("vault.secret")).unwrap();
+    let ptr = LfsPointer::from_pointer_text(&ptr_text).expect("valid LFS pointer");
+
+    // Byte-level leak scan before key rotation.
+    for dir in [
+        repo.join(".lit/objects"),
+        repo.join(".lit/refs"),
+        repo.join(".lit/lfs/objects"),
+    ] {
+        assert!(
+            scan_dir_for_needle(&dir, secret_file.as_bytes()).is_empty(),
+            "blob secret leaked in {}",
+            dir.display()
+        );
+        assert!(
+            scan_dir_for_needle(&dir, secret_msg.as_bytes()).is_empty(),
+            "commit message leaked in {}",
+            dir.display()
+        );
+        assert!(
+            scan_dir_for_needle(&dir, secret_lfs.as_bytes()).is_empty(),
+            "LFS secret leaked in {}",
+            dir.display()
+        );
+        assert!(
+            scan_dir_for_needle(&dir, tip.as_bytes()).is_empty(),
+            "plaintext commit hash leaked in {}",
+            dir.display()
+        );
+    }
+    let raw_index = fs::read(repo.join(".lit/index")).unwrap();
+    assert!(
+        !raw_index
+            .windows(b"classified.txt".len())
+            .any(|w| w == b"classified.txt"),
+        "index leaked filename"
+    );
+    let raw_head = fs::read(repo.join(".lit/HEAD")).unwrap();
+    assert!(
+        !raw_head
+            .windows(b"refs/heads".len())
+            .any(|w| w == b"refs/heads"),
+        "HEAD leaked branch name"
+    );
+    assert_eq!(
+        fs::read(repo.join(".lit/refs/heads").join(secret_branch)).unwrap()[0],
+        1
+    );
+
+    // Active bisect must block key rotation.
+    fs::write(repo.join(".lit/bisect.json"), "{}").unwrap();
+    let (ok, _, err) = run_lit(&home, &repo, &["rotate-key"], &rot_env);
+    assert!(
+        !ok && err.contains("bisect"),
+        "expected bisect guard: {err}"
+    );
+    fs::remove_file(repo.join(".lit/bisect.json")).unwrap();
+
+    // Rotate key including encrypted LFS object + encrypted refs + HEAD.
+    let (ok, rot_json, err) = run_lit(&home, &repo, &["rotate-key"], &rot_env);
+    assert!(ok, "rotate-key failed: {err}");
+    assert_eq!(rot_json["lfs_objects_rotated"].as_u64().unwrap(), 1);
+    assert!(rot_json["refs_rotated"].as_u64().unwrap() >= 3);
+
+    // Old passphrase rejected; new passphrase works (wait out rate-limit backoff).
+    let (ok, _, _) = run_lit(&home, &repo, &["log"], &env1);
+    assert!(!ok, "old passphrase must fail after rotation");
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let (ok, ver_json, err) = run_lit(&home, &repo, &["verify"], &env2);
+    assert!(ok, "verify with new passphrase failed: {err}");
+    assert!(
+        ver_json["valid"].as_bool().unwrap(),
+        "verify reported invalid: {ver_json}"
+    );
+
+    // Decrypt and verify LFS payload under rotated key.
+    std::env::set_var("HOME", &home);
+    std::env::set_var("LIT_PASSPHRASE_FILE", &pass2_file);
+    let recovered = read_lfs_object(&repo, &ptr).expect("read rotated LFS object");
+    std::env::remove_var("LIT_PASSPHRASE_FILE");
+    assert_eq!(recovered, lfs_bytes);
+
+    // Post-rotation byte-level scan confirms zero plaintext secrets.
+    for (dir, needle) in [
+        (repo.join(".lit/objects"), secret_file.as_bytes()),
+        (repo.join(".lit/lfs/objects"), secret_lfs.as_bytes()),
+        (repo.join(".lit/refs"), tip.as_bytes()),
+    ] {
+        assert!(scan_dir_for_needle(&dir, needle).is_empty());
+    }
+}
+
+#[test]
+fn multi_recipient_envelope_and_enable_encryption() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("plain-to-enc");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let alice_pass = "Alice-Primary-Pass-2026!";
+    let bob_pass = "Bob-Recipient-Pass-2026!";
+    let alice_file = tmp.path().join("alice.pass");
+    let bob_file = tmp.path().join("bob.pass");
+    write_secret_file(&alice_file, alice_pass);
+    write_secret_file(&bob_file, bob_pass);
+
+    let alice_env = [("LIT_PASSPHRASE_FILE", alice_file.to_str().unwrap())];
+    let bob_env = [("LIT_PASSPHRASE_FILE", bob_file.to_str().unwrap())];
+    let add_bob_env = [
+        ("LIT_PASSPHRASE_FILE", alice_file.to_str().unwrap()),
+        ("LIT_RECIPIENT_PASSPHRASE_FILE", bob_file.to_str().unwrap()),
+    ];
+
+    // Initialize plaintext repo with a commit and LFS object, then enable encryption.
+    let (ok, _, err) = run_lit(&home, &repo, &["init"], &[]);
+    assert!(ok, "init failed: {err}");
+    fs::write(repo.join("doc.txt"), "PLAIN_BEFORE_ENCRYPT_MARKER").unwrap();
+    assert!(run_lit(&home, &repo, &["add", "doc.txt"], &[]).0);
+    assert!(run_lit(&home, &repo, &["commit", "-m", "before encrypt"], &[]).0);
+
+    let (ok, en_json, err) = run_lit(&home, &repo, &["encrypt", "enable"], &alice_env);
+    assert!(ok, "encrypt enable failed: {err}");
+    assert!(en_json["objects_encrypted"].as_u64().unwrap() >= 3);
+    assert!(
+        scan_dir_for_needle(&repo.join(".lit/objects"), b"PLAIN_BEFORE_ENCRYPT_MARKER").is_empty()
+    );
+
+    // Add recipient bob (upgrades v2 -> v3 envelope without re-encrypting objects).
+    let (ok, add_json, err) = run_lit(&home, &repo, &["key", "add-recipient", "bob"], &add_bob_env);
+    assert!(ok, "add-recipient failed: {err}");
+    assert_eq!(add_json["recipients"].as_array().unwrap().len(), 2);
+
+    // Both primary and bob can read repository.
+    let (ok, _, err) = run_lit(&home, &repo, &["verify"], &bob_env);
+    assert!(ok, "bob should verify repo: {err}");
+    let (ok, _, err) = run_lit(&home, &repo, &["verify"], &alice_env);
+    assert!(ok, "alice should verify repo: {err}");
+
+    // Remove bob.
+    let (ok, rem_json, err) = run_lit(
+        &home,
+        &repo,
+        &["key", "remove-recipient", "bob"],
+        &alice_env,
+    );
+    assert!(ok, "remove-recipient failed: {err}");
+    assert_eq!(rem_json["recipients"].as_array().unwrap().len(), 1);
+    assert!(rem_json["message"].as_str().unwrap().contains("rotate-key"));
+
+    // Cannot remove the last remaining recipient.
+    let (ok, _, err) = run_lit(
+        &home,
+        &repo,
+        &["key", "remove-recipient", "primary"],
+        &alice_env,
+    );
+    assert!(
+        !ok && err.contains("last remaining"),
+        "unexpected error: {err}"
+    );
+
+    // Bob can no longer unlock; wait out shared rate-limit backoff and confirm alice still can.
+    let (ok, _, _) = run_lit(&home, &repo, &["log"], &bob_env);
+    assert!(!ok, "removed recipient must not unlock");
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let (ok, _, err) = run_lit(&home, &repo, &["log"], &alice_env);
+    assert!(ok, "primary must still unlock: {err}");
+}
+
+#[test]
+fn canonical_v2_domain_separation_and_legacy_v1_compat() {
+    let kp = PQKeyPair::generate();
+    let tree = ObjectHash::from_hex("a".repeat(192));
+    let unsigned = Commit::new(tree.clone(), vec![], "alice".into(), "msg".into());
+    // Unsigned objects carry no lit_signature_version marker.
+    assert!(unsigned.metadata.is_none());
+
+    let mut signed = unsigned.clone();
+    signed.sign(&kp);
+    assert_eq!(signed.verify_signature_with_scheme().unwrap(), "v2");
+
+    // Cross-domain attack: copying a Commit signature onto a Tag must fail.
+    let mut forged_tag = Tag::new(
+        tree.clone(),
+        "commit".into(),
+        "v1".into(),
+        "alice".into(),
+        "msg".into(),
+    );
+    forged_tag.timestamp = signed.timestamp;
+    forged_tag.metadata = signed.metadata.clone();
+    forged_tag.pq_signature = signed.pq_signature.clone();
+    assert!(forged_tag.verify_signature().is_err());
+
+    // Downgrade attack: stripping lit_signature_version from a v2-signed commit must fail.
+    let mut downgraded = signed.clone();
+    downgraded
+        .metadata
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("lit_signature_version");
+    assert!(downgraded.verify_signature().is_err());
+
+    // Unknown signature version must fail closed.
+    let mut unknown = signed.clone();
+    unknown
+        .metadata
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .insert("lit_signature_version".into(), serde_json::json!(99));
+    assert!(unknown.verify_signature().is_err());
+
+    // Algorithm mismatch must fail closed.
+    let mut bad_alg = signed.clone();
+    bad_alg.pq_signature.as_mut().unwrap().algorithm = "ED25519".into();
+    assert!(bad_alg.verify_signature().is_err());
+    assert_eq!(
+        signed.pq_signature.as_ref().unwrap().algorithm,
+        MLDSA87_ALGORITHM
+    );
+
+    // Legacy v1 JSON-signed commit still verifies as "v1-legacy".
+    let mut legacy = unsigned;
+    let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+    legacy.pq_signature = Some(kp.sign(&legacy_bytes));
+    assert_eq!(legacy.verify_signature_with_scheme().unwrap(), "v1-legacy");
+}
+
+#[test]
+fn dek_memoization_invalidates_on_key_change_and_scope_drop() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    std::env::set_var("HOME", &home);
+
+    let key_path = tmp.path().join("repo.key");
+    let pass1 = "Memo-Test-Pass-First-2026!";
+    let pass2 = "Memo-Test-Pass-Second-2026!";
+
+    {
+        let _scope = DekMemoScope::new();
+        let k1 = EncryptionKey::from_passphrase(pass1, &EncryptionKey::generate_salt()).unwrap();
+        k1.save(key_path.to_str().unwrap(), pass1).unwrap();
+
+        let loaded_a = EncryptionKey::load(&key_path, pass1).unwrap();
+        let loaded_b = EncryptionKey::load(&key_path, pass1).unwrap();
+        let eng_a = EncryptionEngine::new(&loaded_a).unwrap();
+        let eng_b = EncryptionEngine::new(&loaded_b).unwrap();
+        let ct = eng_a.encrypt(b"memo payload").unwrap();
+        assert_eq!(eng_b.decrypt(&ct).unwrap(), b"memo payload");
+
+        // Replace key file on disk: memoized entry MUST be invalidated immediately.
+        let k2 = EncryptionKey::from_passphrase(pass2, &EncryptionKey::generate_salt()).unwrap();
+        k2.save(key_path.to_str().unwrap(), pass2).unwrap();
+        let err = EncryptionKey::load(&key_path, pass1).err().unwrap();
+        assert!(
+            err.contains("Invalid passphrase"),
+            "unexpected error: {err}"
+        );
+        // Wait out the 2s backoff triggered by the failed passphrase attempt above.
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        assert!(EncryptionKey::load(&key_path, pass2).is_ok());
+
+        let _ = EncryptionConfig::default();
+    }
+
+    clear_passphrase_cache();
+    clear_dek_cache();
+}

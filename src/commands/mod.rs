@@ -17,6 +17,7 @@ mod git_interop;
 mod git_remote;
 pub mod import_git;
 pub mod init;
+pub mod key;
 pub mod lfs;
 pub mod log;
 pub mod mcp_serve;

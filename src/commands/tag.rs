@@ -1,6 +1,8 @@
 use crate::core::{find_repo_root, read_head, read_ref, write_ref, Object, ObjectHash, Tag};
+use crate::crypto::signatures::{AllowedSigners, SignatureStatus};
 use crate::response::TagResponse;
 use crate::storage::ObjectStore;
+use std::path::PathBuf;
 
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
@@ -13,6 +15,25 @@ pub fn execute(
     list: bool,
     commit: Option<String>,
 ) -> Result<TagResponse, crate::errors::LitError> {
+    execute_with_options(
+        name, message, annotate, delete, sign, verify, list, commit, false, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_with_options(
+    name: Option<String>,
+    message: Option<String>,
+    annotate: bool,
+    delete: bool,
+    sign: bool,
+    verify: bool,
+    list: bool,
+    commit: Option<String>,
+    ephemeral: bool,
+    key: Option<String>,
+    allowed_signers: Option<PathBuf>,
+) -> Result<TagResponse, crate::errors::LitError> {
     let repo_root = find_repo_root()?;
 
     // List tags: `lit tag` with no args, or `lit tag --list`
@@ -23,7 +44,7 @@ pub fn execute(
     let tag_name = name.ok_or("Tag name is required")?;
 
     if verify && !delete {
-        return verify_tag(&repo_root, &tag_name);
+        return verify_tag(&repo_root, &tag_name, allowed_signers.as_deref());
     }
     let _guard = super::transaction::lock_writes(&repo_root)?;
     if delete {
@@ -34,7 +55,15 @@ pub fn execute(
     let target_hash = resolve_target(&repo_root, commit)?;
 
     if annotate || sign || message.is_some() {
-        create_annotated_tag(&repo_root, &tag_name, &target_hash, message, sign)
+        create_annotated_tag(
+            &repo_root,
+            &tag_name,
+            &target_hash,
+            message,
+            sign,
+            ephemeral,
+            key.as_deref(),
+        )
     } else {
         create_lightweight_tag(&repo_root, &tag_name, &target_hash)
     }
@@ -45,19 +74,15 @@ fn resolve_target(
     commit: Option<String>,
 ) -> Result<String, crate::errors::LitError> {
     match commit {
-        Some(rev) => {
-            // Try as branch ref first, then as raw hash
-            read_ref(repo_root, &format!("heads/{}", rev))
-                .or_else(|_| read_ref(repo_root, &format!("tags/{}", rev)))
-                .or_else(|_| {
-                    // Verify it looks like a hash
-                    if rev.len() >= 16 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
-                        Ok(rev)
-                    } else {
-                        Err(format!("Cannot resolve '{}' to a commit", rev).into())
-                    }
-                })
-        }
+        Some(rev) => read_ref(repo_root, &format!("heads/{}", rev))
+            .or_else(|_| read_ref(repo_root, &format!("tags/{}", rev)))
+            .or_else(|_| {
+                if rev.len() >= 16 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
+                    Ok(rev)
+                } else {
+                    Err(format!("Cannot resolve '{}' to a commit", rev).into())
+                }
+            }),
         None => Ok(read_head(repo_root)?),
     }
 }
@@ -67,7 +92,6 @@ fn create_lightweight_tag(
     tag_name: &str,
     target_hash: &str,
 ) -> Result<TagResponse, crate::errors::LitError> {
-    // Check tag doesn't already exist
     if crate::core::refs::read_ref(repo_root, &format!("tags/{}", tag_name)).is_ok() {
         return Err(format!("tag '{}' already exists", tag_name).into());
     }
@@ -89,8 +113,9 @@ fn create_annotated_tag(
     target_hash: &str,
     message: Option<String>,
     sign: bool,
+    ephemeral: bool,
+    key_name: Option<&str>,
 ) -> Result<TagResponse, crate::errors::LitError> {
-    // Check tag doesn't already exist
     if crate::core::refs::read_ref(repo_root, &format!("tags/{}", tag_name)).is_ok() {
         return Err(format!("tag '{}' already exists", tag_name).into());
     }
@@ -110,10 +135,18 @@ fn create_annotated_tag(
         msg,
     );
 
-    if sign {
-        let keypair = crate::crypto::signatures::PQKeyPair::generate();
+    let signed_label = if sign {
+        let (label, keypair, is_ephemeral) =
+            super::key::resolve_signing_keypair(key_name, ephemeral)?;
         tag.sign(&keypair);
-    }
+        if is_ephemeral {
+            Some(format!("ephemeral key {}", label))
+        } else {
+            Some(format!("key '{}'", label))
+        }
+    } else {
+        None
+    };
 
     let tag_obj = Object::Tag(tag);
     let tag_hash = store.write(&tag_obj)?;
@@ -125,10 +158,9 @@ fn create_annotated_tag(
         hash: tag_hash.as_str().to_string(),
         annotated: true,
         signed: sign,
-        message: if sign {
-            format!("Created signed tag '{}' (PQ: ML-DSA-87)", tag_name)
-        } else {
-            format!("Created annotated tag '{}'", tag_name)
+        message: match signed_label {
+            Some(label) => format!("Created signed tag '{}' (ML-DSA-87, {})", tag_name, label),
+            None => format!("Created annotated tag '{}'", tag_name),
         },
     })
 }
@@ -153,34 +185,132 @@ fn delete_tag(
 fn verify_tag(
     repo_root: &std::path::Path,
     tag_name: &str,
+    allowed_signers: Option<&std::path::Path>,
 ) -> Result<TagResponse, crate::errors::LitError> {
     let hash_str = crate::core::refs::read_ref(repo_root, &format!("tags/{}", tag_name))?;
     let hash = ObjectHash::from_hex(hash_str);
     let store = ObjectStore::new(repo_root);
-    let obj = store.read(&hash)?;
+    let obj = store.read_verified(&hash)?;
 
     match obj {
         Object::Tag(tag) => {
-            let result = tag.verify_signature();
-            match result {
-                Ok(()) => Ok(TagResponse::Verify {
-                    name: tag_name.to_string(),
-                    valid: true,
-                    algorithm: tag
-                        .pq_signature
-                        .as_ref()
-                        .map(|s| s.algorithm.clone())
-                        .unwrap_or_default(),
-                    message: format!("Good signature on tag '{}' (PQ)", tag_name),
-                }),
-                Err(e) => Ok(TagResponse::Verify {
+            if tag.pq_signature.is_none() {
+                return Ok(TagResponse::Verify {
                     name: tag_name.to_string(),
                     valid: false,
                     algorithm: String::new(),
-                    message: format!("Bad signature on tag '{}': {}", tag_name, e),
-                }),
+                    message: format!("Tag '{}' is unsigned", tag_name),
+                    status: Some("unsigned".to_string()),
+                    fingerprint: None,
+                    identity: None,
+                    scheme: None,
+                });
             }
+            let trust = AllowedSigners::load(allowed_signers, Some(repo_root))?;
+            let status = match tag.verify_signature_with_scheme() {
+                Ok(scheme) => {
+                    let sig = tag.pq_signature.as_ref().expect("checked is_some");
+                    trust.classify_verified(sig, scheme)
+                }
+                Err(reason) => SignatureStatus::Invalid { reason },
+            };
+            let (valid, algorithm, fingerprint, identity, scheme, message) = match &status {
+                SignatureStatus::ValidTrusted {
+                    fingerprint,
+                    algorithm,
+                    identity,
+                    scheme,
+                } => (
+                    true,
+                    algorithm.clone(),
+                    Some(fingerprint.clone()),
+                    identity.clone(),
+                    Some(scheme.clone()),
+                    format!(
+                        "Good trusted signature on tag '{}' ({}, {})",
+                        tag_name,
+                        algorithm,
+                        identity.as_deref().unwrap_or(&fingerprint[..16])
+                    ),
+                ),
+                SignatureStatus::ValidUntrusted {
+                    fingerprint,
+                    algorithm,
+                    scheme,
+                } => (
+                    true,
+                    algorithm.clone(),
+                    Some(fingerprint.clone()),
+                    None,
+                    Some(scheme.clone()),
+                    format!(
+                        "Valid but untrusted signature on tag '{}' ({}, {})",
+                        tag_name,
+                        algorithm,
+                        &fingerprint[..16]
+                    ),
+                ),
+                SignatureStatus::Revoked {
+                    fingerprint,
+                    algorithm,
+                    identity,
+                    reason,
+                } => (
+                    false,
+                    algorithm.clone(),
+                    Some(fingerprint.clone()),
+                    identity.clone(),
+                    None,
+                    format!(
+                        "REVOKED signer on tag '{}' ({}{})",
+                        tag_name,
+                        identity.as_deref().unwrap_or(&fingerprint[..16]),
+                        reason
+                            .as_deref()
+                            .map(|r| format!(": {r}"))
+                            .unwrap_or_default()
+                    ),
+                ),
+                SignatureStatus::Unsigned => (
+                    false,
+                    String::new(),
+                    None,
+                    None,
+                    None,
+                    format!("Tag '{}' is unsigned", tag_name),
+                ),
+                SignatureStatus::Invalid { reason } => (
+                    false,
+                    tag.pq_signature
+                        .as_ref()
+                        .map(|s| s.algorithm.clone())
+                        .unwrap_or_default(),
+                    None,
+                    None,
+                    None,
+                    format!("Bad signature on tag '{}': {}", tag_name, reason),
+                ),
+            };
+            Ok(TagResponse::Verify {
+                name: tag_name.to_string(),
+                valid,
+                algorithm,
+                message,
+                status: Some(status.status_str().to_string()),
+                fingerprint,
+                identity,
+                scheme,
+            })
         }
-        _ => Err(format!("Tag '{}' is a lightweight tag (not signed)", tag_name).into()),
+        _ => Ok(TagResponse::Verify {
+            name: tag_name.to_string(),
+            valid: false,
+            algorithm: String::new(),
+            message: format!("Tag '{}' is a lightweight tag (unsigned)", tag_name),
+            status: Some("unsigned".to_string()),
+            fingerprint: None,
+            identity: None,
+            scheme: None,
+        }),
     }
 }
