@@ -7,7 +7,43 @@ use std::path::Path;
 use std::{fs, io};
 
 pub fn execute() -> Result<VerifyResponse, crate::errors::LitError> {
-    Ok(at(&find_repo_root()?, None))
+    execute_with_options(false)
+}
+
+pub fn execute_with_options(
+    include_audit: bool,
+) -> Result<VerifyResponse, crate::errors::LitError> {
+    let mut response = at(&find_repo_root()?, None);
+    if include_audit {
+        match super::audit::verify(None) {
+            Ok(audit_resp) => {
+                let status = if audit_resp.valid { "ok" } else { "error" };
+                response.checks.push(VerifyResult {
+                    check: "audit_log".into(),
+                    status: status.into(),
+                    details: Some(audit_resp.message.clone()),
+                });
+                if !audit_resp.valid {
+                    response.valid = false;
+                }
+                response.audit = Some(audit_resp);
+            }
+            Err(err) => {
+                response.checks.push(VerifyResult {
+                    check: "audit_log".into(),
+                    status: "error".into(),
+                    details: Some(err.user_message().to_string()),
+                });
+                response.valid = false;
+            }
+        }
+        response.message = if response.valid {
+            "Repository is valid".to_string()
+        } else {
+            "Repository has errors".to_string()
+        };
+    }
+    Ok(response)
 }
 
 pub(super) fn at(
@@ -56,6 +92,7 @@ pub(super) fn at(
         objects_checked,
         refs_checked,
         message,
+        audit: None,
     }
 }
 

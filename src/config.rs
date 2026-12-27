@@ -276,24 +276,41 @@ impl LitConfig {
         let mut policy = TrustedPolicy::default();
 
         // Layer 1: Legacy user-global network config (~/.litconfig)
-        if let Ok(net) = crate::network::NetworkConfig::load() {
-            policy.allowed_networks = net.allowed_networks;
-            policy.allowed_hosts = net.allowed_hosts;
-            policy.audit_log = net.audit_log;
-        }
+        let net = crate::network::NetworkConfig::load().map_err(|e| {
+            LitError::structured(
+                ErrorCode::ConfigError,
+                "Malformed network configuration file",
+                e,
+                false,
+            )
+        })?;
+        policy.allowed_networks = net.allowed_networks;
+        policy.allowed_hosts = net.allowed_hosts;
+        policy.audit_log = net.audit_log;
+        policy.allow_loopback = net.allow_loopback;
 
         // Layer 2: Legacy user-global airgap config (~/.lit/airgap.toml)
-        if let Ok(airgap) = crate::network::AirgapConfig::load() {
-            if airgap.enabled {
-                policy.airgap_enabled = true;
-            }
-            if airgap.strict_mode {
-                policy.airgap_strict_mode = true;
-            }
+        let airgap = crate::network::AirgapConfig::load().map_err(|e| {
+            LitError::structured(
+                ErrorCode::ConfigError,
+                "Malformed airgap configuration file",
+                e,
+                false,
+            )
+        })?;
+        if airgap.enabled {
+            policy.airgap_enabled = true;
+        }
+        if airgap.strict_mode {
+            policy.airgap_strict_mode = true;
         }
 
         // Layer 3: User-global unified config (~/.litconfig.toml)
-        if let Some(home) = dirs::home_dir() {
+        let home_opt = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(dirs::home_dir);
+        if let Some(home) = home_opt {
             if let Some(global) = read_overlay_file(&home.join(".litconfig.toml"))? {
                 if let Some(v) = global.security.fips_mode {
                     policy.fips_mode = v;
@@ -413,7 +430,11 @@ impl LitConfig {
 
     /// Save user-global configuration (preserving unknown keys in existing TOML).
     pub fn save_global(&self) -> Result<(), String> {
-        let home = dirs::home_dir().ok_or("Could not determine home directory")?;
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(dirs::home_dir)
+            .ok_or("Could not determine home directory")?;
         let config_path = home.join(".litconfig.toml");
         save_preserving_unknown(&config_path, self)
     }

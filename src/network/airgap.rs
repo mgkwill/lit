@@ -1,7 +1,10 @@
+use super::audit::AuditLog;
+use super::endpoint::{
+    home_dir, is_legacy_airgap_log_path, validate_network_share_path,
+    validate_removable_media_path, TypedEndpoint,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
-#[cfg(target_os = "windows")]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,7 +33,7 @@ pub struct AirgapConfig {
     /// Audit logging for transport access
     pub audit_log: bool,
 
-    /// Audit log path
+    /// Audit log path (signed hash-chained audit log)
     pub audit_log_path: Option<String>,
 }
 
@@ -79,7 +82,7 @@ impl Default for AirgapConfig {
             allowed_shares: vec![],
             strict_mode: false,
             audit_log: true,
-            audit_log_path: Some("~/.lit/airgap_audit.log".to_string()),
+            audit_log_path: Some("~/.lit/audit.log".to_string()),
         }
     }
 }
@@ -101,15 +104,13 @@ impl AirgapConfig {
 
     /// Get the config file path
     fn config_path() -> Result<PathBuf, String> {
-        let home = dirs::home_dir().ok_or("Could not find home directory")?;
-        Ok(home.join(".lit").join("airgap.toml"))
+        Ok(home_dir()?.join(".lit").join("airgap.toml"))
     }
 
     /// Save configuration to file
     pub fn save(&self) -> Result<(), String> {
         let config_path = Self::config_path()?;
 
-        // Create parent directory if needed
         if let Some(parent) = config_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create config directory: {}", e))?;
@@ -147,7 +148,6 @@ impl AirgapValidator {
     pub fn new() -> Result<Self, String> {
         let config = AirgapConfig::load()?;
 
-        // Apply global airgap mode if configured
         if config.enabled {
             AirgapConfig::enable_airgap_mode();
         }
@@ -155,290 +155,146 @@ impl AirgapValidator {
         Ok(AirgapValidator { config })
     }
 
+    /// Create a validator with an explicit `AirgapConfig`.
+    pub fn from_config(config: AirgapConfig) -> Self {
+        AirgapValidator { config }
+    }
+
     /// Validate a path/URL for airgapped access
     pub fn validate_transport(&self, path: &str) -> Result<TransportInfo, String> {
-        // If airgap mode is not enabled, allow everything
+        let endpoint = TypedEndpoint::parse(path)?;
+        let transport_type = endpoint.transport_type();
+
         if !self.config.enabled && !AirgapConfig::is_airgap_mode() {
             return Ok(TransportInfo {
-                transport_type: self.detect_transport_type(path)?,
+                transport_type,
                 normalized_path: path.to_string(),
                 is_allowed: true,
             });
         }
 
-        // Detect transport type
-        let transport_type = self.detect_transport_type(path)?;
+        // Defense-in-depth across ALL endpoint variants: reject anything the legacy
+        // transport dispatcher would route over a network transport (SSH/HTTPS/lit://).
+        if super::transport::detect_transport(endpoint.raw())
+            != super::transport::TransportKind::Local
+        {
+            return Err(
+                "AIRGAP MODE: Endpoint could be dispatched over a network transport and is blocked. \
+                 Disable airgap mode with 'lit config set airgap.enabled false' or omit --airgapped."
+                    .to_string(),
+            );
+        }
 
-        // Check if transport type is allowed
         if !self.config.allowed_transports.contains(&transport_type) {
             return Err(format!(
-                "🚫 AIRGAP MODE: Transport type {:?} is blocked. \
+                "AIRGAP MODE: Transport type {:?} is blocked. \
                  Only physical transports allowed (USB, network shares, local filesystem). \
-                 Use --airgapped=false to disable airgap mode.",
+                 Disable airgap mode with 'lit config set airgap.enabled false' or omit --airgapped.",
                 transport_type
             ));
         }
 
-        // Additional validation based on transport type
-        match &transport_type {
-            TransportType::RemovableMedia => {
-                self.validate_removable_media(path)?;
+        match &endpoint {
+            TypedEndpoint::RemovableMedia { path: media_path } => {
+                validate_removable_media_path(media_path, &self.config.allowed_media)?;
             }
-            TransportType::NetworkShare => {
+            TypedEndpoint::NetworkShare { path: share_path } => {
                 if self.config.strict_mode {
                     return Err(
-                        "🚫 AIRGAP STRICT MODE: Network shares are blocked in strict mode. \
+                        "AIRGAP STRICT MODE: Network shares are blocked in strict mode. \
                          Use USB/removable media only."
                             .to_string(),
                     );
                 }
-                self.validate_network_share(path)?;
+                validate_network_share_path(share_path, &self.config.allowed_shares)?;
             }
-            TransportType::Http
-            | TransportType::Ssh
-            | TransportType::LitProtocol
-            | TransportType::Ftp
-            | TransportType::Other => {
+            TypedEndpoint::FileUrl {
+                host,
+                path: file_path,
+                ..
+            } => {
+                if let Some(h) = host {
+                    if self.config.strict_mode {
+                        return Err(
+                            "AIRGAP STRICT MODE: Network shares are blocked in strict mode. \
+                             Use USB/removable media only."
+                                .to_string(),
+                        );
+                    }
+                    let unc = format!("//{h}{file_path}");
+                    validate_network_share_path(&unc, &self.config.allowed_shares)?;
+                } else if file_path.starts_with("//") && !file_path.starts_with("///") {
+                    if self.config.strict_mode {
+                        return Err(
+                            "AIRGAP STRICT MODE: Network shares are blocked in strict mode. \
+                             Use USB/removable media only."
+                                .to_string(),
+                        );
+                    }
+                    validate_network_share_path(file_path, &self.config.allowed_shares)?;
+                } else if transport_type == TransportType::RemovableMedia {
+                    validate_removable_media_path(file_path, &self.config.allowed_media)?;
+                }
+            }
+            TypedEndpoint::Http { .. }
+            | TypedEndpoint::GitHttp { .. }
+            | TypedEndpoint::Ssh { .. }
+            | TypedEndpoint::ScpSsh { .. }
+            | TypedEndpoint::GitSsh { .. }
+            | TypedEndpoint::LitProtocol { .. }
+            | TypedEndpoint::Ftp { .. }
+            | TypedEndpoint::Other { .. } => {
                 return Err(format!(
-                    "🚫 AIRGAP MODE: Network protocol {:?} is blocked. \
-                     Use file://, USB drives, or network shares only.",
+                    "AIRGAP MODE: Network protocol {:?} is blocked. \
+                     Use file://, USB drives, or network shares only. \
+                     Disable airgap mode with 'lit config set airgap.enabled false' or omit --airgapped.",
                     transport_type
                 ));
             }
-            _ => {}
+            TypedEndpoint::LocalPath { .. } => {}
         }
 
-        // Log if enabled
         if self.config.audit_log {
-            self.log_transport_access(path, &transport_type)?;
+            self.log_transport_access(&endpoint.sanitized_display(), &transport_type)?;
         }
 
         Ok(TransportInfo {
-            transport_type: transport_type.clone(),
+            transport_type,
             normalized_path: self.normalize_path(path)?,
             is_allowed: true,
         })
     }
 
-    /// Detect the transport type from a path/URL
+    /// Detect the transport type from a path/URL using `TypedEndpoint`.
+    #[cfg(test)]
     fn detect_transport_type(&self, path: &str) -> Result<TransportType, String> {
-        // Protocol-based detection
-        let protocol_path = path.strip_prefix("git+").unwrap_or(path);
-        if protocol_path.starts_with("https://") || protocol_path.starts_with("http://") {
-            return Ok(TransportType::Http);
-        }
-        if protocol_path.starts_with("ssh://") || protocol_path.starts_with("scp://") {
-            return Ok(TransportType::Ssh);
-        }
-        if path.starts_with("lit://") {
-            return Ok(TransportType::LitProtocol);
-        }
-        if path.starts_with("ftp://") || path.starts_with("ftps://") {
-            return Ok(TransportType::Ftp);
-        }
-        if path.starts_with("file://") {
-            return Ok(TransportType::FileProtocol);
-        }
-
-        // Path-based detection
-        #[cfg(target_os = "windows")]
-        let path_obj = Path::new(path);
-
-        // Windows network share detection (\\server\share or //server/share)
-        if path.starts_with(r"\\") || path.starts_with("//") {
-            return Ok(TransportType::NetworkShare);
-        }
-
-        // Windows drive letter detection
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(first_component) = path_obj.components().next() {
-                use std::path::Component;
-                if let Component::Prefix(prefix) = first_component {
-                    use std::path::Prefix;
-                    match prefix.kind() {
-                        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
-                            // Check if it's a removable drive
-                            if self.is_removable_drive(path)? {
-                                return Ok(TransportType::RemovableMedia);
-                            }
-                            return Ok(TransportType::LocalFilesystem);
-                        }
-                        Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => {
-                            return Ok(TransportType::NetworkShare);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        // Unix absolute path
-        if path.starts_with('/') {
-            // Check if it's a mount point for removable media
-            if self.is_removable_mount(path)? {
-                return Ok(TransportType::RemovableMedia);
-            }
-            return Ok(TransportType::LocalFilesystem);
-        }
-
-        // Relative path - treat as local filesystem
-        Ok(TransportType::LocalFilesystem)
-    }
-
-    /// Check if a Windows drive is removable (USB, etc.)
-    #[cfg(target_os = "windows")]
-    fn is_removable_drive(&self, path: &str) -> Result<bool, String> {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-
-        // Extract drive letter
-        let path_obj = Path::new(path);
-        let drive = if let Some(first_component) = path_obj.components().next() {
-            first_component.as_os_str().to_string_lossy().to_string()
-        } else {
-            return Ok(false);
-        };
-
-        // Add backslash if not present
-        let drive_root = if drive.ends_with('\\') {
-            drive
-        } else {
-            format!("{}\\", drive)
-        };
-
-        // Convert to wide string for Windows API
-        let wide: Vec<u16> = OsStr::new(&drive_root)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        // SAFETY: `wide` is a valid null-terminated UTF-16 string from OsStr conversion.
-        #[cfg(target_os = "windows")]
-        unsafe {
-            use windows::core::PCWSTR;
-            use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-
-            let drive_type = GetDriveTypeW(PCWSTR::from_raw(wide.as_ptr()));
-            // DRIVE_REMOVABLE = 2
-            Ok(drive_type == 2)
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        Ok(false)
-    }
-
-    /// Check if a Unix path is a mount point for removable media
-    fn is_removable_mount(&self, path: &str) -> Result<bool, String> {
-        // Common removable media mount points
-        let removable_paths = vec![
-            "/media/",
-            "/mnt/",
-            "/Volumes/", // macOS
-            "/run/media/",
-        ];
-
-        for mount_prefix in removable_paths {
-            if path.starts_with(mount_prefix) {
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
-    }
-
-    /// Validate removable media access
-    fn validate_removable_media(&self, path: &str) -> Result<(), String> {
-        // If no specific media paths are configured, allow all removable media
-        if self.config.allowed_media.is_empty() {
-            return Ok(());
-        }
-
-        // Check if path starts with any allowed media path
-        for allowed in &self.config.allowed_media {
-            if path.starts_with(allowed) {
-                return Ok(());
-            }
-        }
-
-        Err(format!(
-            "🚫 AIRGAP MODE: Removable media path '{}' is not in the allowed list. \
-             Configure allowed media in ~/.lit/airgap.toml",
-            path
-        ))
-    }
-
-    /// Validate network share access
-    fn validate_network_share(&self, path: &str) -> Result<(), String> {
-        // If no specific shares are configured, allow all network shares
-        if self.config.allowed_shares.is_empty() {
-            return Ok(());
-        }
-
-        // Check if path starts with any allowed share path
-        for allowed in &self.config.allowed_shares {
-            if path.starts_with(allowed) {
-                return Ok(());
-            }
-        }
-
-        Err(format!(
-            "🚫 AIRGAP MODE: Network share '{}' is not in the allowed list. \
-             Configure allowed shares in ~/.lit/airgap.toml",
-            path
-        ))
+        Ok(TypedEndpoint::parse(path)?.transport_type())
     }
 
     /// Normalize a path for consistent handling
     fn normalize_path(&self, path: &str) -> Result<String, String> {
-        // Remove file:// prefix if present
-        let path = if let Some(stripped) = path.strip_prefix("file://") {
-            stripped
-        } else {
-            path
-        };
-
-        // SECURITY: Only expand tilde (~), not arbitrary environment variables,
-        // to prevent injection via crafted paths containing e.g. ${MALICIOUS}
-        let expanded = shellexpand::tilde(path);
-
-        Ok(expanded.to_string())
+        let path = path.strip_prefix("file://").unwrap_or(path);
+        // SECURITY: Only expand tilde (~), not arbitrary environment variables.
+        Ok(shellexpand::tilde(path).to_string())
     }
 
-    /// Log a transport access attempt
+    /// Record a sanitized transport access event in the signed, hash-chained audit log.
+    /// Legacy unsigned `~/.lit/airgap_audit.log` is intentionally kept separate.
     fn log_transport_access(
         &self,
-        path: &str,
+        sanitized_target: &str,
         transport_type: &TransportType,
     ) -> Result<(), String> {
-        if let Some(log_path) = &self.config.audit_log_path {
-            let expanded_path = shellexpand::tilde(log_path);
-            let log_path = PathBuf::from(expanded_path.as_ref());
-
-            // Create parent directory if needed
-            if let Some(parent) = log_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create log directory: {}", e))?;
-            }
-
-            let timestamp = chrono::Utc::now().to_rfc3339();
-            let log_entry = format!(
-                "{} | AIRGAP TRANSPORT | {:?} | {}\n",
-                timestamp, transport_type, path
-            );
-
-            use std::io::Write;
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .map_err(|e| format!("Failed to open log file: {}", e))?;
-
-            file.write_all(log_entry.as_bytes())
-                .map_err(|e| format!("Failed to write to log: {}", e))?;
-        }
-
-        Ok(())
+        let log_path = match self.config.audit_log_path.as_deref() {
+            Some(p) if is_legacy_airgap_log_path(p) => None, // Keep actual legacy file separate.
+            other => other,
+        };
+        let audit = AuditLog::open_configured(log_path)?;
+        audit.log_structured(
+            "AIRGAP_TRANSPORT",
+            &format!("allowed {:?}", transport_type),
+            Some(sanitized_target),
+        )
     }
 
     /// Get current configuration
@@ -466,10 +322,7 @@ mod tests {
 
     #[test]
     fn test_transport_detection_http() {
-        let validator = AirgapValidator {
-            config: AirgapConfig::default(),
-        };
-
+        let validator = AirgapValidator::from_config(AirgapConfig::default());
         assert_eq!(
             validator
                 .detect_transport_type("http://example.com")
@@ -485,11 +338,8 @@ mod tests {
     }
 
     #[test]
-    fn test_transport_detection_ssh() {
-        let validator = AirgapValidator {
-            config: AirgapConfig::default(),
-        };
-
+    fn test_transport_detection_ssh_and_scp() {
+        let validator = AirgapValidator::from_config(AirgapConfig::default());
         assert_eq!(
             validator
                 .detect_transport_type("ssh://server/repo")
@@ -502,14 +352,17 @@ mod tests {
                 .unwrap(),
             TransportType::Ssh
         );
+        assert_eq!(
+            validator
+                .detect_transport_type("git@github.com:org/repo.git")
+                .unwrap(),
+            TransportType::Ssh
+        );
     }
 
     #[test]
     fn test_transport_detection_lit() {
-        let validator = AirgapValidator {
-            config: AirgapConfig::default(),
-        };
-
+        let validator = AirgapValidator::from_config(AirgapConfig::default());
         assert_eq!(
             validator
                 .detect_transport_type("lit://192.168.1.100/repo")
@@ -520,10 +373,7 @@ mod tests {
 
     #[test]
     fn test_transport_detection_network_share() {
-        let validator = AirgapValidator {
-            config: AirgapConfig::default(),
-        };
-
+        let validator = AirgapValidator::from_config(AirgapConfig::default());
         assert_eq!(
             validator
                 .detect_transport_type(r"\\server\share\repo")
@@ -540,10 +390,7 @@ mod tests {
 
     #[test]
     fn test_transport_detection_file_protocol() {
-        let validator = AirgapValidator {
-            config: AirgapConfig::default(),
-        };
-
+        let validator = AirgapValidator::from_config(AirgapConfig::default());
         assert_eq!(
             validator
                 .detect_transport_type("file:///path/to/repo")
@@ -553,22 +400,33 @@ mod tests {
     }
 
     #[test]
-    fn test_airgap_blocks_network_protocols() {
+    fn test_airgap_blocks_network_protocols_including_scp() {
         let config = AirgapConfig {
             enabled: true,
+            audit_log: false,
             ..Default::default()
         };
-        let validator = AirgapValidator { config };
+        let validator = AirgapValidator::from_config(config);
 
-        // Should block HTTP
         assert!(validator.validate_transport("http://example.com").is_err());
-
-        // Should block SSH
         assert!(validator.validate_transport("ssh://server/repo").is_err());
-
-        // Should block lit:// protocol
+        assert!(validator
+            .validate_transport("git@github.com:org/repo.git")
+            .is_err());
         assert!(validator
             .validate_transport("lit://192.168.1.100/repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("git://example.com/repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("/Volumes/user@host:repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("//server/user@host:repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("user@host:a@b/repo.git")
             .is_err());
     }
 
@@ -576,11 +434,11 @@ mod tests {
     fn test_airgap_allows_local_filesystem() {
         let config = AirgapConfig {
             enabled: true,
+            audit_log: false,
             ..Default::default()
         };
-        let validator = AirgapValidator { config };
+        let validator = AirgapValidator::from_config(config);
 
-        // Should allow local paths
         assert!(validator.validate_transport("/path/to/repo").is_ok());
         assert!(validator.validate_transport("./relative/path").is_ok());
         assert!(validator.validate_transport("file:///path/to/repo").is_ok());
@@ -591,23 +449,68 @@ mod tests {
         let config = AirgapConfig {
             enabled: true,
             strict_mode: true,
+            audit_log: false,
             ..Default::default()
         };
-        let validator = AirgapValidator { config };
+        let validator = AirgapValidator::from_config(config);
 
-        // Should block network shares in strict mode
         assert!(validator.validate_transport(r"\\server\share").is_err());
+        assert!(validator
+            .validate_transport("file://server/share/repo")
+            .is_err());
+    }
+
+    #[test]
+    fn test_airgap_component_allowlists() {
+        let config = AirgapConfig {
+            enabled: true,
+            audit_log: false,
+            allowed_media: vec!["/Volumes/ALLOWED".to_string()],
+            allowed_shares: vec!["//server/allowed".to_string()],
+            ..Default::default()
+        };
+        let validator = AirgapValidator::from_config(config);
+
+        assert!(validator
+            .validate_transport("/Volumes/ALLOWED/repo")
+            .is_ok());
+        assert!(validator
+            .validate_transport("/Volumes/ALLOWED2/repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("/Volumes/ALLOWED/../SECRET/repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("//server/allowed/repo")
+            .is_ok());
+        assert!(validator
+            .validate_transport("//server/allowed2/repo")
+            .is_err());
+        assert!(validator
+            .validate_transport("//server/allowed/../secret/repo")
+            .is_err());
     }
 
     #[test]
     fn test_path_normalization() {
-        let validator = AirgapValidator {
-            config: AirgapConfig::default(),
-        };
-
+        let validator = AirgapValidator::from_config(AirgapConfig::default());
         assert_eq!(
             validator.normalize_path("file:///tmp/test").unwrap(),
             "/tmp/test"
         );
+    }
+
+    #[test]
+    fn test_error_hint_is_accurate() {
+        let config = AirgapConfig {
+            enabled: true,
+            audit_log: false,
+            ..Default::default()
+        };
+        let validator = AirgapValidator::from_config(config);
+        let err = validator
+            .validate_transport("https://example.com/repo")
+            .unwrap_err();
+        assert!(!err.contains("--airgapped=false"));
     }
 }

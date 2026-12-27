@@ -1,7 +1,7 @@
 use crate::core::find_repo_root;
 use crate::core::ObjectHash;
 use crate::network::transport::RemoteRepo;
-use crate::network::AirgapValidator;
+use crate::network::{enforce_url_policy, EffectivePolicy};
 use crate::response::PushResponse;
 use crate::storage::ObjectStore;
 use std::collections::HashSet;
@@ -15,8 +15,8 @@ pub fn execute(
     let remote_url = super::remote::url(&repo_root, &remote)?;
     super::remote::validate_ref(&branch)?;
 
-    let validator = AirgapValidator::new()?;
-    validator.validate_transport(&remote_url)?;
+    let policy = EffectivePolicy::load(Some(&repo_root))?;
+    enforce_url_policy(&remote_url, &policy)?;
 
     if let Some(endpoint) = super::git_remote::discover(&remote_url)? {
         return super::git_remote::push(&repo_root, remote, &endpoint, branch, force);

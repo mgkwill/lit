@@ -426,7 +426,17 @@ enum Commands {
     },
 
     /// Run full repository integrity check
-    Verify,
+    Verify {
+        /// Also verify the tamper-evident audit log
+        #[arg(long)]
+        audit: bool,
+    },
+
+    /// Inspect and verify tamper-evident security audit logs
+    Audit {
+        #[command(subcommand)]
+        command: CliAuditCommands,
+    },
 
     // --- Phase 3: API Server & MCP ---
     /// Start the OpenLit REST API server
@@ -542,6 +552,16 @@ enum CliRemoteCommands {
         /// Show URLs
         #[arg(short, long)]
         verbose: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CliAuditCommands {
+    /// Verify the HMAC hash-chained audit log integrity
+    Verify {
+        /// Optional path to an audit log file (defaults to ~/.lit/audit.log)
+        #[arg(long)]
+        log: Option<String>,
     },
 }
 
@@ -1014,7 +1034,18 @@ fn run() {
             ))
         }
         Commands::Watch { debounce, filter } => run!(commands::watch::execute(debounce, filter)),
-        Commands::Verify => run!(commands::verify::execute()),
+        Commands::Verify { audit } => run!(commands::verify::execute_with_options(audit)),
+        Commands::Audit { command } => match command {
+            CliAuditCommands::Verify { log } => {
+                let mut valid = true;
+                run!(commands::audit::verify(log).inspect(|response| {
+                    valid = response.valid;
+                }));
+                if !valid {
+                    process::exit(1);
+                }
+            }
+        },
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Commands::MigrateRepo { command } => run!(commands::migrate_repo::execute(command)),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1170,7 +1201,8 @@ fn cli_command_name(command: &Commands) -> &'static str {
         Commands::Snapshot { .. } => "snapshot",
         Commands::Search { .. } => "search",
         Commands::Watch { .. } => "watch",
-        Commands::Verify => "verify",
+        Commands::Verify { .. } => "verify",
+        Commands::Audit { .. } => "audit",
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Commands::MigrateRepo { .. } => "migrate-repo",
         #[cfg(any(target_os = "linux", target_os = "macos"))]

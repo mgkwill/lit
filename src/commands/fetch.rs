@@ -1,7 +1,7 @@
 use crate::core::find_repo_root;
 use crate::errors::LitError;
 use crate::network::transport::RemoteRepo;
-use crate::network::AirgapValidator;
+use crate::network::{enforce_url_policy, EffectivePolicy};
 use crate::response::FetchResponse;
 use crate::storage::ObjectStore;
 use std::path::Path;
@@ -24,7 +24,8 @@ pub(super) fn fetch_from(
     if let Some(branch) = &branch {
         super::remote::validate_ref(branch)?;
     }
-    AirgapValidator::new()?.validate_transport(&remote_url)?;
+    let policy = EffectivePolicy::load(Some(repo_root))?;
+    enforce_url_policy(&remote_url, &policy)?;
     if let Some(endpoint) = super::git_remote::discover(&remote_url)? {
         return super::git_remote::fetch(repo_root, remote, &endpoint, branch)
             .map(|response| (response, true));

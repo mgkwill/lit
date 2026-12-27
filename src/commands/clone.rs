@@ -1,14 +1,15 @@
 use crate::core::{set_head_detached, update_head};
 use crate::errors::LitError;
 use crate::network::transport::{self, RemoteRepo};
-use crate::network::AirgapValidator;
+use crate::network::{enforce_url_policy, EffectivePolicy};
 use crate::response::CloneResponse;
 use crate::storage::ObjectStore;
 use std::fs;
 use std::path::Path;
 
 pub fn execute(url: String, directory: Option<String>) -> Result<CloneResponse, LitError> {
-    AirgapValidator::new()?.validate_transport(&url)?;
+    let policy = EffectivePolicy::load(None)?;
+    enforce_url_policy(&url, &policy)?;
     let dir_name = directory.unwrap_or_else(|| {
         let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
         let name = name
