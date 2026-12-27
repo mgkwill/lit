@@ -109,12 +109,13 @@ def expire_stale_artifacts_before_export(root, manifest, *, ttl_seconds=None, no
         ).fetchone()[0]
         if not stale:
             return 0
-    with closing(sqlite3.connect(source)) as rw:
-        rw.row_factory=sqlite3.Row
-        with rw:
-            expired=admission.expire_unbound_artifacts(rw,ttl_seconds=ttl,now=ts)
-        # Only unlink files AFTER the SQLite expiry transaction has committed.
-        admission.unlink_unreferenced_artifacts(rw,root,ttl_seconds=ttl,now=ts)
+    with admission.artifact_store_lock(root):
+        with closing(sqlite3.connect(source)) as rw:
+            rw.row_factory=sqlite3.Row
+            with rw:
+                expired=admission.expire_unbound_artifacts(rw,ttl_seconds=ttl,now=ts)
+            # Only unlink files AFTER the SQLite expiry transaction has committed.
+            admission._unlink_unreferenced_artifacts_locked(rw,root,ttl_seconds=ttl,now=ts)
     return expired
 
 

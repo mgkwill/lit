@@ -4,6 +4,8 @@ Only queued jobs may start. A process interrupted in 'running' never replays a
 GitHub mutation, even if the interruption preceded the first provider call.
 """
 import base64
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import hmac
 import json
@@ -14,6 +16,7 @@ import re
 import secrets
 import stat
 import tempfile
+import threading
 import time
 import github_queue_coordinator as queue
 import task_ownership as ownership
@@ -506,10 +509,37 @@ def expire_unbound_artifacts(db, *, ttl_seconds=ARTIFACT_TTL_SECONDS, now=None):
     return cursor.rowcount
 
 
-def unlink_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
-                                  max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
-                                  max_count=MAX_ARTIFACT_COUNT, now=None):
-    """Unlink expired/over-budget artifact files NOT pinned by committed manifests."""
+_ARTIFACT_LOCKS_GUARD = threading.Lock()
+_ARTIFACT_THREAD_LOCKS = {}
+
+
+@contextmanager
+def artifact_store_lock(state_dir):
+    """Serialize artifact pruning, unlink, and registration across threads and processes."""
+    root = Path(state_dir).resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _ARTIFACT_LOCKS_GUARD:
+        tlock = _ARTIFACT_THREAD_LOCKS.get(root)
+        if tlock is None:
+            tlock = threading.Lock()
+            _ARTIFACT_THREAD_LOCKS[root] = tlock
+    with tlock:
+        lock_path = root / 'artifacts.lock'
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _unlink_unreferenced_artifacts_locked(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
+                                          max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                                          max_count=MAX_ARTIFACT_COUNT, now=None):
+    """Unlink expired/over-budget artifact files NOT pinned by committed manifests (lock held)."""
     if db.in_transaction:
         raise RuntimeError('unlink_unreferenced_artifacts must run after transaction commit')
     now = time.time() if now is None else now
@@ -537,19 +567,43 @@ def unlink_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SEC
     return {'removed': removed, 'remaining_bytes': total, 'remaining_count': count}
 
 
+def unlink_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
+                                  max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                                  max_count=MAX_ARTIFACT_COUNT, now=None):
+    """Unlink expired/over-budget artifact files NOT pinned by committed manifests."""
+    with artifact_store_lock(state_dir):
+        return _unlink_unreferenced_artifacts_locked(
+            db, state_dir, ttl_seconds=ttl_seconds,
+            max_store_bytes=max_store_bytes, max_count=max_count, now=now,
+        )
+
+
+def _prune_unreferenced_artifacts_locked(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
+                                         max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                                         max_count=MAX_ARTIFACT_COUNT, now=None):
+    """Commit DB expiry first, then unlink unreferenced artifact files (lock held)."""
+    if db.in_transaction:
+        raise RuntimeError('prune_unreferenced_artifacts must not run inside an open transaction')
+    now = time.time() if now is None else now
+    with db:
+        expire_unbound_artifacts(db, ttl_seconds=ttl_seconds, now=now)
+    return _unlink_unreferenced_artifacts_locked(
+        db, state_dir, ttl_seconds=ttl_seconds,
+        max_store_bytes=max_store_bytes, max_count=max_count, now=now,
+    )
+
+
 def prune_unreferenced_artifacts(db, state_dir, *, ttl_seconds=ARTIFACT_TTL_SECONDS,
                                  max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
                                  max_count=MAX_ARTIFACT_COUNT, now=None):
     """Commit DB expiry first, then unlink unreferenced artifact files outside any transaction."""
     if db.in_transaction:
         raise RuntimeError('prune_unreferenced_artifacts must not run inside an open transaction')
-    now = time.time() if now is None else now
-    with db:
-        expire_unbound_artifacts(db, ttl_seconds=ttl_seconds, now=now)
-    return unlink_unreferenced_artifacts(
-        db, state_dir, ttl_seconds=ttl_seconds,
-        max_store_bytes=max_store_bytes, max_count=max_count, now=now,
-    )
+    with artifact_store_lock(state_dir):
+        return _prune_unreferenced_artifacts_locked(
+            db, state_dir, ttl_seconds=ttl_seconds,
+            max_store_bytes=max_store_bytes, max_count=max_count, now=now,
+        )
 
 
 def _open_and_unlink_nofollow(path):
@@ -560,10 +614,10 @@ def _open_and_unlink_nofollow(path):
         os.close(parent_fd)
 
 
-def store_artifact(state_dir, data, *, kind, expected_sha256=None, db=None,
-                   max_bytes=MAX_ARTIFACT_BYTES,
-                   max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
-                   max_count=MAX_ARTIFACT_COUNT):
+def _store_artifact_locked(state_dir, data, *, kind, expected_sha256=None, db=None,
+                           max_bytes=MAX_ARTIFACT_BYTES,
+                           max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                           max_count=MAX_ARTIFACT_COUNT):
     if kind not in ARTIFACT_KINDS:
         raise Rejected('invalid_artifact_kind', 400)
     if not isinstance(data, (bytes, bytearray)) or not 0 < len(data) <= max_bytes:
@@ -584,7 +638,7 @@ def store_artifact(state_dir, data, *, kind, expected_sha256=None, db=None,
         return {'sha256': digest, 'size_bytes': len(payload), 'deduplicated': True}
 
     if db is not None:
-        prune_unreferenced_artifacts(
+        _prune_unreferenced_artifacts_locked(
             db, state_dir, max_store_bytes=max_store_bytes, max_count=max_count
         )
     used_bytes, used_count, _ = _artifact_store_usage(state_dir)
@@ -607,6 +661,17 @@ def store_artifact(state_dir, data, *, kind, expected_sha256=None, db=None,
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
     return {'sha256': digest, 'size_bytes': len(payload), 'deduplicated': False}
+
+
+def store_artifact(state_dir, data, *, kind, expected_sha256=None, db=None,
+                   max_bytes=MAX_ARTIFACT_BYTES,
+                   max_store_bytes=MAX_ARTIFACT_STORE_BYTES,
+                   max_count=MAX_ARTIFACT_COUNT):
+    with artifact_store_lock(state_dir):
+        return _store_artifact_locked(
+            state_dir, data, kind=kind, expected_sha256=expected_sha256, db=db,
+            max_bytes=max_bytes, max_store_bytes=max_store_bytes, max_count=max_count,
+        )
 
 
 def read_artifact(state_dir, sha256_digest, *, max_bytes=MAX_ARTIFACT_BYTES):
@@ -645,63 +710,64 @@ def register_artifact_manifest(db, state_dir, owner, data, *, kind,
     meta_encoded = queue.encoded(meta)
     if len(meta_encoded) > 4096:
         raise Rejected('invalid_artifact_metadata', 400)
-    # Commit expiry and unlink unreferenced files BEFORE opening the registration transaction
-    # so a subsequent DB rollback can never leave an 'uploaded' row with deleted artifact bytes.
-    if not db.in_transaction:
-        prune_unreferenced_artifacts(
-            db, state_dir, max_store_bytes=max_store_bytes, max_count=max_count
-        )
-    db.execute('BEGIN IMMEDIATE')
-    try:
-        stored = store_artifact(
-            state_dir, data, kind=kind, expected_sha256=expected_sha256, db=None,
-            max_bytes=max_bytes, max_store_bytes=max_store_bytes, max_count=max_count,
-        )
-        digest = stored['sha256']
-        size_bytes = stored['size_bytes']
-        existing = db.execute(
-            'SELECT artifact_id, owner, kind, sha256, size_bytes, commit_count, phase, claim '
-            'FROM artifact_manifests WHERE owner=? AND sha256=?',
-            (owner, digest),
-        ).fetchone()
-        if existing:
-            if existing['kind'] != kind:
-                raise Rejected('artifact_kind_conflict', 409)
-            if existing['phase'] == 'expired':
-                db.execute(
-                    "UPDATE artifact_manifests SET phase='uploaded', created_at=?, commit_count=?, metadata=? WHERE artifact_id=?",
-                    (time.time(), commit_count, meta_encoded, existing['artifact_id']),
-                )
+    # Serialize expiry, post-commit unlink, and registration under `artifact_store_lock`
+    # so concurrent pruning can never unlink bytes belonging to a fresh registration.
+    with artifact_store_lock(state_dir):
+        if not db.in_transaction:
+            _prune_unreferenced_artifacts_locked(
+                db, state_dir, max_store_bytes=max_store_bytes, max_count=max_count
+            )
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            stored = _store_artifact_locked(
+                state_dir, data, kind=kind, expected_sha256=expected_sha256, db=None,
+                max_bytes=max_bytes, max_store_bytes=max_store_bytes, max_count=max_count,
+            )
+            digest = stored['sha256']
+            size_bytes = stored['size_bytes']
+            existing = db.execute(
+                'SELECT artifact_id, owner, kind, sha256, size_bytes, commit_count, phase, claim '
+                'FROM artifact_manifests WHERE owner=? AND sha256=?',
+                (owner, digest),
+            ).fetchone()
+            if existing:
+                if existing['kind'] != kind:
+                    raise Rejected('artifact_kind_conflict', 409)
+                if existing['phase'] == 'expired':
+                    db.execute(
+                        "UPDATE artifact_manifests SET phase='uploaded', created_at=?, commit_count=?, metadata=? WHERE artifact_id=?",
+                        (time.time(), commit_count, meta_encoded, existing['artifact_id']),
+                    )
+                    db.commit()
+                    return {
+                        'artifact_id': existing['artifact_id'],
+                        'sha256': existing['sha256'],
+                        'size_bytes': existing['size_bytes'],
+                        'kind': kind,
+                        'commit_count': commit_count,
+                        'phase': 'uploaded',
+                        'deduplicated': False,
+                    }
                 db.commit()
                 return {
                     'artifact_id': existing['artifact_id'],
                     'sha256': existing['sha256'],
                     'size_bytes': existing['size_bytes'],
-                    'kind': kind,
-                    'commit_count': commit_count,
-                    'phase': 'uploaded',
-                    'deduplicated': False,
+                    'kind': existing['kind'],
+                    'commit_count': existing['commit_count'],
+                    'phase': existing['phase'],
+                    'deduplicated': True,
                 }
+            artifact_id = secrets.token_hex(16)
+            db.execute(
+                'INSERT INTO artifact_manifests(artifact_id, owner, kind, sha256, size_bytes, '
+                'commit_count, metadata, phase, created_at, claim) VALUES (?,?,?,?,?,?,?,?,?,NULL)',
+                (artifact_id, owner, kind, digest, size_bytes, commit_count, meta_encoded, 'uploaded', time.time()),
+            )
             db.commit()
-            return {
-                'artifact_id': existing['artifact_id'],
-                'sha256': existing['sha256'],
-                'size_bytes': existing['size_bytes'],
-                'kind': existing['kind'],
-                'commit_count': existing['commit_count'],
-                'phase': existing['phase'],
-                'deduplicated': True,
-            }
-        artifact_id = secrets.token_hex(16)
-        db.execute(
-            'INSERT INTO artifact_manifests(artifact_id, owner, kind, sha256, size_bytes, '
-            'commit_count, metadata, phase, created_at, claim) VALUES (?,?,?,?,?,?,?,?,?,NULL)',
-            (artifact_id, owner, kind, digest, size_bytes, commit_count, meta_encoded, 'uploaded', time.time()),
-        )
-        db.commit()
-    except BaseException:
-        db.rollback()
-        raise
+        except BaseException:
+            db.rollback()
+            raise
     return {
         'artifact_id': artifact_id,
         'sha256': digest,

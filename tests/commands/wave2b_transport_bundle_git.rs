@@ -1179,6 +1179,149 @@ fn test_cross_wave_h1_h2_h4_fetch_encrypted_lfs_and_head() {
         "H2: partial encrypted LFS upload leaked plaintext in staging file"
     );
 
+    // H2 (frame amplification): Zero-length non-final chunk must be rejected with 400
+    let empty_chunk = json!({
+        "upload_id": "enc-lfs-empty",
+        "oid": partial_oid,
+        "offset": 0,
+        "total_size": partial_secret.len(),
+        "finish": false,
+        "data": "",
+    })
+    .to_string();
+    let (estatus, _) = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Post,
+        "/api/v2/transport/lfs/chunk",
+        &empty_chunk,
+        enc_repo.path(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(estatus, 400, "zero-length non-final chunk must return 400");
+    assert!(!enc_repo
+        .path()
+        .join(".lit/tmp/lfs-uploads/enc-lfs-empty.part")
+        .exists());
+
+    // H2 (O(1) header): Multi-chunk encrypted upload completes and decrypts cleanly
+    let multi_payload = b"first-half-of-encrypted-lfs|second-half-of-encrypted-lfs!";
+    let multi_oid = lit::core::ObjectHash::from_bytes(multi_payload)
+        .as_str()
+        .to_string();
+    let split = 28usize;
+    let c1_body = json!({
+        "upload_id": "enc-lfs-multi",
+        "oid": multi_oid,
+        "offset": 0,
+        "total_size": multi_payload.len(),
+        "finish": false,
+        "data": base64_encode_test(&multi_payload[..split]),
+    })
+    .to_string();
+    let (m1s, m1r) = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Post,
+        "/api/v2/transport/lfs/chunk",
+        &c1_body,
+        enc_repo.path(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(m1s, 200, "multi chunk 1 failed: {m1r}");
+    let c2_body = json!({
+        "upload_id": "enc-lfs-multi",
+        "oid": multi_oid,
+        "offset": split,
+        "total_size": multi_payload.len(),
+        "finish": true,
+        "data": base64_encode_test(&multi_payload[split..]),
+    })
+    .to_string();
+    let (m2s, m2r) = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Post,
+        "/api/v2/transport/lfs/chunk",
+        &c2_body,
+        enc_repo.path(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(m2s, 200, "multi chunk 2 failed: {m2r}");
+    let (md_s, md_r) = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Get,
+        &format!("/api/v2/transport/lfs/objects/{multi_oid}"),
+        "",
+        enc_repo.path(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(md_s, 200, "multi download failed: {md_r}");
+    let md_json: Value = serde_json::from_str(&md_r).unwrap();
+    assert_eq!(
+        md_json["data"].as_str().unwrap(),
+        base64_encode_test(multi_payload)
+    );
+
+    // H2 (frame cap): Crafted staging header at MAX_LFS_STAGE_FRAMES (4096) returns 413
+    let cap_part = enc_repo
+        .path()
+        .join(".lit/tmp/lfs-uploads/enc-lfs-cap.part");
+    let mut cap_hdr = Vec::new();
+    cap_hdr.extend_from_slice(b"LLFS");
+    cap_hdr.extend_from_slice(&4u64.to_be_bytes());
+    cap_hdr.extend_from_slice(&4096u32.to_be_bytes());
+    fs::write(&cap_part, &cap_hdr).unwrap();
+    let cap_body = json!({
+        "upload_id": "enc-lfs-cap",
+        "oid": multi_oid,
+        "offset": 4,
+        "total_size": 100,
+        "finish": false,
+        "data": base64_encode_test(b"more"),
+    })
+    .to_string();
+    let (cs, _) = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Post,
+        "/api/v2/transport/lfs/chunk",
+        &cap_body,
+        enc_repo.path(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(cs, 413, "frame count cap must reject with 413");
+    assert!(!cap_part.exists(), "capped stage must be cleaned up");
+
+    // H2 (exact framing overhead): Bogus ct_len != plain_len + 29 rejected before allocation
+    let bad_part = enc_repo
+        .path()
+        .join(".lit/tmp/lfs-uploads/enc-lfs-bad.part");
+    let mut bad_buf = Vec::new();
+    bad_buf.extend_from_slice(b"LLFS");
+    bad_buf.extend_from_slice(&4u64.to_be_bytes());
+    bad_buf.extend_from_slice(&1u32.to_be_bytes());
+    bad_buf.extend_from_slice(&4u32.to_be_bytes()); // plain_len = 4
+    bad_buf.extend_from_slice(&500_000u32.to_be_bytes()); // bogus ct_len != 33
+    fs::write(&bad_part, &bad_buf).unwrap();
+    let bad_body = json!({
+        "upload_id": "enc-lfs-bad",
+        "oid": multi_oid,
+        "offset": 4,
+        "total_size": 8,
+        "finish": true,
+        "data": base64_encode_test(b"1234"),
+    })
+    .to_string();
+    let bad_res = lit::commands::transport_server::route_transport_request(
+        tiny_http::Method::Post,
+        "/api/v2/transport/lfs/chunk",
+        &bad_body,
+        enc_repo.path(),
+    )
+    .unwrap();
+    assert!(
+        bad_res.is_err() || bad_res.as_ref().is_ok_and(|(s, _)| *s >= 400),
+        "bogus ct_len frame must be rejected: {bad_res:?}"
+    );
+    assert!(!bad_part.exists(), "tampered stage must be cleaned up");
+
     // H2 (new): Batch with duplicate OIDs returns exact plaintext size (O(1) framing check)
     let batch_body = json!({
         "operation": "download",

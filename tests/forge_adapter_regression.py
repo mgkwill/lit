@@ -811,6 +811,101 @@ class V4ArtifactProposalTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_concurrent_prune_and_register_serialized_by_artifact_lock(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            db_setup = broker_db.connect(state)
+            try:
+                broker_db.initialize_broker(db_setup)
+                payload = json.dumps({
+                    "api_version": 4,
+                    "kind": "patchset",
+                    "commits": [{"id": 0, "files": [{"path": "race.txt", "content": "keep\n"}]}],
+                }).encode("utf-8")
+                art = admission.register_artifact_manifest(
+                    db_setup, state, "w[bot]", payload, kind="patchset", commit_count=1,
+                )
+                old_ts = time.time() - admission.ARTIFACT_TTL_SECONDS - 120
+                with db_setup:
+                    db_setup.execute(
+                        "UPDATE artifact_manifests SET created_at=? WHERE artifact_id=?",
+                        (old_ts, art["artifact_id"]),
+                    )
+            finally:
+                db_setup.close()
+            os.chmod(state / "queue.sqlite", 0o600)
+            art_file = state / "artifacts" / "sha256" / art["sha256"][:2] / art["sha256"]
+            os.utime(art_file, (1000.0, 1000.0))
+
+            in_unlink = threading.Event()
+            release_unlink = threading.Event()
+            reg_entered = threading.Event()
+            reg_finished = threading.Event()
+            errors = []
+            orig_unlink = admission._open_and_unlink_nofollow
+
+            def paused_unlink(path):
+                in_unlink.set()
+                release_unlink.wait(timeout=5)
+                return orig_unlink(path)
+
+            def prune_worker():
+                db_a = broker_db.connect(state)
+                try:
+                    admission.prune_unreferenced_artifacts(db_a, state)
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    db_a.close()
+
+            def register_worker():
+                reg_entered.set()
+                db_b = broker_db.connect(state)
+                try:
+                    admission.register_artifact_manifest(
+                        db_b, state, "w[bot]", payload, kind="patchset", commit_count=1,
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    reg_finished.set()
+                    db_b.close()
+
+            with patch.object(admission, "_open_and_unlink_nofollow", side_effect=paused_unlink):
+                t_a = threading.Thread(target=prune_worker)
+                t_a.start()
+                self.assertTrue(in_unlink.wait(timeout=5), "prune did not reach unlink")
+                t_b = threading.Thread(target=register_worker)
+                t_b.start()
+                self.assertTrue(reg_entered.wait(timeout=5))
+                # Registration MUST block behind artifact_store_lock while prune holds it.
+                self.assertFalse(
+                    reg_finished.wait(timeout=0.3),
+                    "register_artifact_manifest bypassed artifact_store_lock during prune unlink",
+                )
+                release_unlink.set()
+                t_a.join(timeout=5)
+                t_b.join(timeout=5)
+
+            self.assertEqual(errors, [])
+            db_check = broker_db.connect(state)
+            try:
+                phase = db_check.execute(
+                    "SELECT phase FROM artifact_manifests WHERE owner=? AND sha256=?",
+                    ("w[bot]", art["sha256"]),
+                ).fetchone()[0]
+                self.assertEqual(phase, "uploaded")
+            finally:
+                db_check.close()
+            self.assertTrue(
+                art_file.is_file(),
+                "concurrent prune deleted freshly registered artifact bytes",
+            )
+            self.assertEqual(art_file.read_bytes(), payload)
+
 
 class PiPilotDecouplingTests(unittest.TestCase):
     def test_null_and_custom_workload_adapters_avoid_fixture_imports(self):

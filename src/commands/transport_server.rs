@@ -45,6 +45,16 @@ const MAX_MISSING_CHECK_HASHES: usize = 2048;
 const MAX_BATCH_HASHES: usize = 2048;
 /// Maximum number of LFS objects accepted in a single batch request.
 const MAX_LFS_BATCH_OBJECTS: usize = 512;
+/// Magic header for encrypted LFS chunked staging files (`[magic: 4][received_plain: u64 BE][frame_count: u32 BE]`).
+const ENCRYPTED_STAGE_MAGIC: &[u8; 4] = b"LLFS";
+/// Fixed size of the encrypted LFS staging header.
+const ENCRYPTED_STAGE_HEADER_LEN: u64 = 16;
+/// Maximum number of encrypted frames permitted in a single LFS staging file.
+const MAX_LFS_STAGE_FRAMES: u32 = 4096;
+/// Hard ceiling on total physical bytes of an encrypted LFS staging file.
+const MAX_ENCRYPTED_STAGE_BYTES: u64 = MAX_DECOMPRESSED_BYTES
+    + (MAX_LFS_STAGE_FRAMES as u64) * (8 + crate::crypto::encryption::ENCRYPTION_OVERHEAD as u64)
+    + ENCRYPTED_STAGE_HEADER_LEN;
 
 /// Route a native transport request. Returns `Some(result)` when `path` belongs
 /// to `/api/v1/transport/*` or `/api/v2/transport/*`, or `None` otherwise.
@@ -682,6 +692,13 @@ fn handle_upload_object_chunk(body: &str, repo_root: &Path) -> Result<(u16, Stri
             "Upload chunk exceeds size limit",
         ));
     }
+    if chunk.is_empty() && (!finish || total_size > 0) {
+        return Ok(error_json(
+            400,
+            "INVALID_INPUT",
+            "Empty upload chunk is not allowed",
+        ));
+    }
 
     let staging_dir = match confined_staging_dir(repo_root, "uploads") {
         Ok(dir) => dir,
@@ -976,6 +993,13 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
             "LFS chunk exceeds size limit",
         ));
     }
+    if chunk.is_empty() && (!finish || total_size > 0) {
+        return Ok(error_json(
+            400,
+            "INVALID_INPUT",
+            "Empty upload chunk is not allowed",
+        ));
+    }
 
     if super::lfs::lfs_object_path(repo_root, oid).is_err() {
         return Ok(error_json(
@@ -1001,20 +1025,186 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
     cleanup_stale_uploads(&staging_dir);
 
     let part_path = staging_dir.join(format!("{upload_id}.part"));
-    let current_len = match fs::symlink_metadata(&part_path) {
-        Ok(meta) if meta.is_file() => {
-            if enc_enabled {
-                match scan_encrypted_stage_len(&part_path) {
-                    Ok(len) => len,
-                    Err(()) => {
-                        let _ = fs::remove_file(&part_path);
-                        return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS stage"));
-                    }
+
+    if let Some(ref manager) = enc_manager {
+        use std::io::Seek;
+        use std::io::SeekFrom;
+        let mut file = match open_staging_part_rw(&part_path) {
+            Ok(f) => f,
+            Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", msg)),
+        };
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("Inspect LFS stage: {e}"))?
+            .len();
+        // O(1) header check (no full-stage rescan per chunk).
+        let (current_len, frame_count) = if file_len == 0 {
+            (0u64, 0u32)
+        } else {
+            if !(ENCRYPTED_STAGE_HEADER_LEN..=MAX_ENCRYPTED_STAGE_BYTES).contains(&file_len) {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS stage"));
+            }
+            let mut hdr = [0u8; ENCRYPTED_STAGE_HEADER_LEN as usize];
+            if file.read_exact(&mut hdr).is_err() || &hdr[..4] != ENCRYPTED_STAGE_MAGIC {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS stage"));
+            }
+            let received = u64::from_be_bytes([
+                hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11],
+            ]);
+            let frames = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+            if frames > MAX_LFS_STAGE_FRAMES || received > total_size {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS stage"));
+            }
+            (received, frames)
+        };
+        if offset != current_len {
+            if file_len == 0 {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+            }
+            return Ok(error_json(
+                409,
+                "OFFSET_MISMATCH",
+                "Chunk offset does not match received bytes",
+            ));
+        }
+        let new_len = match current_len.checked_add(chunk.len() as u64) {
+            Some(len) if len <= total_size => len,
+            _ => {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Ok(error_json(
+                    400,
+                    "INVALID_INPUT",
+                    "Chunk exceeds declared total_size",
+                ));
+            }
+        };
+        let mut next_frames = frame_count;
+        if !chunk.is_empty() {
+            next_frames = match frame_count.checked_add(1) {
+                Some(n) if n <= MAX_LFS_STAGE_FRAMES => n,
+                _ => {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return Ok(error_json(413, "INVALID_INPUT", "Too many upload chunks"));
                 }
+            };
+            let ciphertext = manager.encrypt(&chunk)?;
+            let expected_ct_len = chunk
+                .len()
+                .checked_add(crate::crypto::encryption::ENCRYPTION_OVERHEAD)
+                .ok_or("Encrypted LFS chunk length overflow")?;
+            if ciphertext.len() != expected_ct_len {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err("Unexpected encrypted LFS chunk framing size".into());
+            }
+            let base_len = if file_len == 0 {
+                ENCRYPTED_STAGE_HEADER_LEN
             } else {
-                meta.len()
+                file_len
+            };
+            let next_file_len = base_len
+                .checked_add(8)
+                .and_then(|n| n.checked_add(ciphertext.len() as u64));
+            if !matches!(next_file_len, Some(n) if n <= MAX_ENCRYPTED_STAGE_BYTES) {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Ok(error_json(
+                    413,
+                    "INVALID_INPUT",
+                    "Encrypted LFS stage exceeds size limit",
+                ));
+            }
+            let plain_len = u32::try_from(chunk.len()).map_err(|_| "LFS chunk length overflow")?;
+            let ct_len = u32::try_from(ciphertext.len())
+                .map_err(|_| "Encrypted LFS chunk length overflow")?;
+            let mut stage_hdr = [0u8; ENCRYPTED_STAGE_HEADER_LEN as usize];
+            stage_hdr[..4].copy_from_slice(ENCRYPTED_STAGE_MAGIC);
+            stage_hdr[4..12].copy_from_slice(&new_len.to_be_bytes());
+            stage_hdr[12..16].copy_from_slice(&next_frames.to_be_bytes());
+            if file_len == 0 {
+                file.seek(SeekFrom::Start(0))
+                    .and_then(|_| file.write_all(&stage_hdr))
+                    .and_then(|_| file.write_all(&plain_len.to_be_bytes()))
+                    .and_then(|_| file.write_all(&ct_len.to_be_bytes()))
+                    .and_then(|_| file.write_all(&ciphertext))
+                    .map_err(|e| format!("Write LFS stage chunk: {e}"))?;
+            } else {
+                file.seek(SeekFrom::End(0))
+                    .and_then(|_| file.write_all(&plain_len.to_be_bytes()))
+                    .and_then(|_| file.write_all(&ct_len.to_be_bytes()))
+                    .and_then(|_| file.write_all(&ciphertext))
+                    .and_then(|_| file.seek(SeekFrom::Start(0)))
+                    .and_then(|_| file.write_all(&stage_hdr))
+                    .map_err(|e| format!("Write LFS stage chunk: {e}"))?;
             }
         }
+        if !finish {
+            return Ok((
+                200,
+                serde_json::json!({
+                    "upload_id": upload_id,
+                    "received": new_len,
+                    "complete": false,
+                })
+                .to_string(),
+            ));
+        }
+        let result = (|| -> Result<(u16, String), LitError> {
+            if new_len != total_size {
+                return Ok(error_json(
+                    400,
+                    "INVALID_INPUT",
+                    "Incomplete LFS chunked upload",
+                ));
+            }
+            let data = if total_size == 0 && next_frames == 0 {
+                Vec::new()
+            } else {
+                read_encrypted_stage_bytes(&mut file, manager, total_size, next_frames)?
+            };
+            if data.len() as u64 != total_size {
+                return Ok(error_json(
+                    400,
+                    "INVALID_INPUT",
+                    "Incomplete LFS chunked upload",
+                ));
+            }
+            if ObjectHash::from_bytes(&data).as_str() != oid {
+                return Ok(error_json(
+                    400,
+                    "HASH_MISMATCH",
+                    "Uploaded LFS object hash mismatch",
+                ));
+            }
+            super::lfs::store_lfs_object_locked(repo_root, &data)?;
+            Ok((
+                200,
+                serde_json::json!({
+                    "oid": oid,
+                    "size": total_size,
+                    "complete": true,
+                })
+                .to_string(),
+            ))
+        })();
+        drop(file);
+        if part_path.exists() {
+            let _ = fs::remove_file(&part_path);
+        }
+        return result;
+    }
+
+    let current_len = match fs::symlink_metadata(&part_path) {
+        Ok(meta) if meta.is_file() => meta.len(),
         Ok(_) => return Ok(error_json(400, "INVALID_INPUT", "Invalid LFS stage")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(format!("Inspect LFS stage: {e}").into()),
@@ -1042,21 +1232,8 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
             Ok(f) => f,
             Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", msg)),
         };
-        if let Some(ref manager) = enc_manager {
-            // Stage encrypted chunks as [plain_len: u32 BE][ct_len: u32 BE][ciphertext]
-            // so interrupted uploads never leave plaintext LFS bytes on disk.
-            let ciphertext = manager.encrypt(&chunk)?;
-            let plain_len = u32::try_from(chunk.len()).map_err(|_| "LFS chunk length overflow")?;
-            let ct_len = u32::try_from(ciphertext.len())
-                .map_err(|_| "Encrypted LFS chunk length overflow")?;
-            file.write_all(&plain_len.to_be_bytes())
-                .and_then(|_| file.write_all(&ct_len.to_be_bytes()))
-                .and_then(|_| file.write_all(&ciphertext))
-                .map_err(|e| format!("Write LFS stage chunk: {e}"))?;
-        } else {
-            file.write_all(&chunk)
-                .map_err(|e| format!("Write LFS chunk: {e}"))?;
-        }
+        file.write_all(&chunk)
+            .map_err(|e| format!("Write LFS chunk: {e}"))?;
     }
 
     if !finish {
@@ -1079,11 +1256,7 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
                 "Incomplete LFS chunked upload",
             ));
         }
-        let data = if let Some(ref manager) = enc_manager {
-            read_encrypted_stage_bytes(&part_path, manager, total_size)?
-        } else {
-            fs::read(&part_path).map_err(|e| format!("Read LFS stage: {e}"))?
-        };
+        let data = fs::read(&part_path).map_err(|e| format!("Read LFS stage: {e}"))?;
         if data.len() as u64 != total_size {
             return Ok(error_json(
                 400,
@@ -1098,8 +1271,6 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
                 "Uploaded LFS object hash mismatch",
             ));
         }
-        // Route persistence through the shared encryption-aware LFS storage helper
-        // under the already-held `_key_guard`.
         super::lfs::store_lfs_object_locked(repo_root, &data)?;
         Ok((
             200,
@@ -1196,56 +1367,76 @@ fn open_staging_part_append(part_path: &Path) -> Result<std::fs::File, (u16, &'s
     Ok(file)
 }
 
-fn scan_encrypted_stage_len(part_path: &Path) -> Result<u64, ()> {
-    let mut file = open_regular_stage_read(part_path).map_err(|_| ())?;
-    let file_len = file.metadata().map_err(|_| ())?.len();
-    let mut pos = 0u64;
-    let mut total_plain = 0u64;
-    while pos < file_len {
-        let mut hdr = [0u8; 8];
-        file.read_exact(&mut hdr).map_err(|_| ())?;
-        let plain_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
-        let ct_len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
-        if ct_len < crate::crypto::encryption::ENCRYPTION_OVERHEAD as u64
-            || plain_len > MAX_CHUNK_BYTES as u64
-        {
-            return Err(());
+/// Open an encrypted staging `.part` file read/write without following symlinks and mode `0o600`.
+fn open_staging_part_rw(part_path: &Path) -> Result<std::fs::File, (u16, &'static str)> {
+    match fs::symlink_metadata(part_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err((400, "Invalid upload stage"));
         }
-        pos = pos
-            .checked_add(8)
-            .and_then(|p| p.checked_add(ct_len))
-            .ok_or(())?;
-        if pos > file_len {
-            return Err(());
-        }
-        total_plain = total_plain.checked_add(plain_len).ok_or(())?;
-        let mut skip = std::io::SeekFrom::Current(i64::try_from(ct_len).map_err(|_| ())?);
-        use std::io::Seek;
-        let _ = &mut skip;
-        file.seek(skip).map_err(|_| ())?;
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err((500, "Failed to inspect upload stage")),
     }
-    Ok(total_plain)
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(part_path)
+        .map_err(|_| (400, "Invalid upload stage"))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| (500, "Failed to inspect upload stage"))?;
+    if !meta.file_type().is_file() {
+        return Err((400, "Invalid upload stage"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| (500, "Failed to protect upload stage"))?;
+    }
+    Ok(file)
 }
 
 fn read_encrypted_stage_bytes(
-    part_path: &Path,
+    file: &mut std::fs::File,
     manager: &crate::crypto::encryption::EncryptionManager,
     expected_total: u64,
+    expected_frames: u32,
 ) -> Result<Vec<u8>, LitError> {
-    let mut file = open_regular_stage_read(part_path)?;
+    use std::io::{Seek, SeekFrom};
     let file_len = file
         .metadata()
         .map_err(|e| format!("Inspect LFS stage: {e}"))?
         .len();
-    let mut pos = 0u64;
+    if !(ENCRYPTED_STAGE_HEADER_LEN..=MAX_ENCRYPTED_STAGE_BYTES).contains(&file_len)
+        || expected_frames > MAX_LFS_STAGE_FRAMES
+    {
+        return Err("Invalid encrypted LFS stage framing".into());
+    }
+    file.seek(SeekFrom::Start(ENCRYPTED_STAGE_HEADER_LEN))
+        .map_err(|e| format!("Seek LFS stage: {e}"))?;
+    let mut pos = ENCRYPTED_STAGE_HEADER_LEN;
+    let mut frames_seen = 0u32;
     let mut out = Vec::with_capacity(usize::try_from(expected_total).unwrap_or(0));
     while pos < file_len {
+        if frames_seen >= expected_frames || frames_seen >= MAX_LFS_STAGE_FRAMES {
+            return Err("Encrypted LFS stage frame count exceeded".into());
+        }
         let mut hdr = [0u8; 8];
         file.read_exact(&mut hdr)
             .map_err(|e| format!("Read LFS stage header: {e}"))?;
         let plain_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
         let ct_len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        if plain_len > MAX_CHUNK_BYTES || ct_len < crate::crypto::encryption::ENCRYPTION_OVERHEAD {
+        let expected_ct_len = plain_len
+            .checked_add(crate::crypto::encryption::ENCRYPTION_OVERHEAD)
+            .ok_or("Invalid encrypted LFS stage framing")?;
+        // Enforce exact framing overhead before allocating any buffer.
+        if plain_len == 0 || plain_len > MAX_CHUNK_BYTES || ct_len != expected_ct_len {
             return Err("Invalid encrypted LFS stage framing".into());
         }
         pos = pos
@@ -1263,28 +1454,12 @@ fn read_encrypted_stage_bytes(
             return Err("Encrypted LFS stage length mismatch".into());
         }
         out.extend_from_slice(&plain);
+        frames_seen += 1;
+    }
+    if frames_seen != expected_frames || pos != file_len {
+        return Err("Encrypted LFS stage frame count mismatch".into());
     }
     Ok(out)
-}
-
-fn open_regular_stage_read(path: &Path) -> Result<std::fs::File, LitError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("Open LFS stage: {e}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Stat LFS stage: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err("Invalid LFS stage".into());
-    }
-    Ok(file)
 }
 
 fn cleanup_stale_uploads(dir: &Path) {
