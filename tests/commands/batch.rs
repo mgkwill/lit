@@ -152,3 +152,90 @@ fn test_batch_atomic_flag() {
         stderr
     );
 }
+
+#[test]
+fn test_batch_extended_read_ops_are_rollback_safe() {
+    let temp = init_test_repo();
+    create_commit(temp.path(), "note.txt", "alpha line\n", "Initial note");
+    fs::write(temp.path().join("note.txt"), "beta line\n").unwrap();
+
+    let ops = concat!(
+        r#"{"command":"diff","args":{"word_diff":true}}"#,
+        "\n",
+        r#"{"command":"show","args":{"object":"HEAD"}}"#,
+        "\n",
+        r#"{"command":"search","args":{"query":"alpha","messages":false}}"#,
+        "\n",
+        r#"{"command":"verify","args":{}}"#,
+        "\n",
+        r#"{"command":"blame","args":{"file":"note.txt"}}"#,
+        "\n",
+        r#"{"command":"reflog","args":{"count":5}}"#,
+        "\n",
+    );
+
+    let mut child = Command::new(lit_binary())
+        .args(["batch", "--rollback-on-error"])
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ops.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["transaction"], "committed");
+    assert_eq!(parsed["succeeded"], 6);
+    assert_eq!(parsed["failed"], 0);
+}
+
+#[test]
+fn test_batch_validates_extended_op_arguments() {
+    let temp = init_test_repo();
+    create_commit(temp.path(), "note.txt", "hello\n", "Initial");
+
+    let bad_ops = concat!(
+        r#"{"command":"diff","args":{"ref2":"HEAD"}}"#,
+        "\n",
+        r#"{"command":"show","args":{"object":"  "}}"#,
+        "\n",
+        r#"{"command":"search","args":{"query":""}}"#,
+        "\n",
+        r#"{"command":"blame","args":{"file":""}}"#,
+        "\n",
+    );
+    let mut child = Command::new(lit_binary())
+        .args(["batch", "--dry-run", "--fail-on-error"])
+        .current_dir(temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(bad_ops.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["failed"], 4);
+    for row in parsed["results"].as_array().unwrap() {
+        assert_eq!(row["error_code"], "INVALID_BATCH_OPERATION");
+    }
+}

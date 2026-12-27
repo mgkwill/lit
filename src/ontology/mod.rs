@@ -142,6 +142,7 @@ pub struct RestProtocol {
 #[derive(Debug, Serialize)]
 pub struct McpProtocol {
     pub protocol_version: &'static str,
+    pub supported_protocol_versions: Vec<&'static str>,
     pub transports: Vec<McpTransport>,
     pub tool_prefix: &'static str,
 }
@@ -580,6 +581,7 @@ fn build_commands() -> Vec<CommandDef> {
             vec![
                 param("staged", "boolean", "Compare index to HEAD", false, Some("false")),
                 param("stat", "boolean", "Show statistics only", false, Some("false")),
+                param("word_diff", "boolean", "Show word-level inline diff", false, Some("false")),
                 param("ref1", "string", "First reference", false, None),
                 param("ref2", "string", "Second reference", false, None),
             ],
@@ -611,8 +613,13 @@ fn build_commands() -> Vec<CommandDef> {
             vec!["add", "commit", "merge"], vec!["branch"], false, false),
         cmd("merge", "Merge Branches", "branching", "Merge another branch into the current branch",
             vec![
-                param("branch", "string", "Branch to merge", true, None),
+                param("branch", "string", "Branch to merge", false, None),
                 param("strategy", "string", "Merge strategy (recursive, ours, theirs)", false, Some("recursive")),
+                param("markers", "boolean", "Write conflict markers into conflicting UTF-8 text files", false, Some("false")),
+                param("no_ff", "boolean", "Always create a merge commit even when fast-forward is possible", false, Some("false")),
+                param("ff_only", "boolean", "Refuse to merge unless a fast-forward is possible", false, Some("false")),
+                param("message", "string", "Custom merge commit message", false, None),
+                param("abort", "boolean", "Abort an active merge and restore its changes", false, Some("false")),
             ],
             "MergeResponse", vec!["May create merge commit", "May produce conflicts"], vec!["Must be on a branch"],
             vec![ex("Merge feature", "lit merge feature-x", serde_json::json!({"branch": "feature-x"}))],
@@ -670,6 +677,11 @@ fn build_commands() -> Vec<CommandDef> {
             vec![],
             "VerifyResponse", vec![], vec!["Repository must be initialized"],
             vec![ex("Verify", "lit verify", serde_json::json!({}))],
+            vec![], vec![], true, true),
+        cmd("audit verify", "Verify Audit Log", "security", "Verify HMAC hash-chained audit log integrity in read-only mode",
+            vec![param("log", "string", "Optional audit log path (CLI only; disabled over MCP)", false, None)],
+            "AuditVerifyResponse", vec![], vec![],
+            vec![ex("Verify audit log", "lit audit verify", serde_json::json!({}))],
             vec![], vec![], true, true),
         // Swarm
         cmd("swarm register", "Register Agent", "swarm", "Register an agent for multi-agent coordination with branch namespacing",
@@ -897,20 +909,25 @@ fn build_commands() -> Vec<CommandDef> {
             vec![ex("Rollback", "lit tx rollback", serde_json::json!({}))],
             vec![], vec!["tx begin"], false, false),
         // Server / API
-        cmd("serve", "REST API Server", "server", "Start the Lit REST API server with optional bearer token authentication. Supports HTTP, stdio, and lit:// daemon modes",
+        cmd("serve", "REST API Server", "server", "Start the Lit REST API server with optional bearer token authentication and multi-repo allowlist. Supports HTTP, stdio, and lit:// daemon modes",
             vec![
                 param("port", "integer", "Port to listen on", false, Some("3000")),
+                param("host", "string", "Host/IP address to bind (non-loopback requires --token)", false, Some("127.0.0.1")),
                 param("token", "string", "Bearer token for authentication (or LIT_API_TOKEN env)", false, None),
+                param("repo", "string[]", "Authorized repository mapping name=/path (repeatable)", false, None),
                 param("stdio", "boolean", "Use stdio transport (for SSH pipe mode)", false, Some("false")),
                 param("daemon", "boolean", "Run as lit:// protocol daemon (TCP, port 9418)", false, Some("false")),
             ],
             "ServeResponse", vec!["Starts long-running HTTP/TCP server"], vec!["Repository must be initialized"],
             vec![ex("Start server", "lit serve --port 3000 --token secret", serde_json::json!({"port": 3000, "token": "secret"}))],
             vec![], vec!["init"], false, false),
-        cmd("mcp-serve", "MCP Tool Server", "server", "Start the Model Context Protocol (MCP) tool server for LLM agent integration. Exposes lit.* tools via JSON-RPC 2.0",
+        cmd("mcp-serve", "MCP Tool Server", "server", "Start the Model Context Protocol (MCP) tool server for LLM agent integration. Supports legacy 2024-11-05 and versioned 2025-03-26 Streamable HTTP",
             vec![
                 param("stdio", "boolean", "Use stdio transport (default)", false, Some("true")),
                 param("port", "integer", "Use HTTP transport on specified port", false, None),
+                param("token", "string", "Bearer token for HTTP authentication (or LIT_MCP_TOKEN env)", false, None),
+                param("repo", "string[]", "Authorized repository mapping name=/path (repeatable)", false, None),
+                param("allowed_origin", "string[]", "Allowed HTTP Origin header values (repeatable)", false, None),
             ],
             "McpServeResponse", vec!["Starts long-running MCP server"], vec!["Repository must be initialized"],
             vec![
@@ -1180,6 +1197,7 @@ fn build_protocols() -> Protocols {
         },
         mcp: McpProtocol {
             protocol_version: "2024-11-05",
+            supported_protocol_versions: vec!["2024-11-05", "2025-03-26"],
             tool_prefix: "lit_",
             transports: vec![
                 McpTransport {
@@ -1191,7 +1209,13 @@ fn build_protocols() -> Protocols {
                 McpTransport {
                     name: "http".to_string(),
                     command: "lit mcp-serve --port 3001".to_string(),
-                    description: "JSON-RPC 2.0 over HTTP POST".to_string(),
+                    description: "JSON-RPC 2.0 over HTTP POST (legacy 2024-11-05 on /)"
+                        .to_string(),
+                },
+                McpTransport {
+                    name: "streamable-http".to_string(),
+                    command: "lit mcp-serve --port 3001 --token <TOKEN>".to_string(),
+                    description: "MCP 2025-03-26 Streamable HTTP on /mcp/v2 with session lifecycle, Origin checks, SSE isolation, and structuredContent".to_string(),
                 },
             ],
         },
@@ -1694,7 +1718,14 @@ mod tests {
         }
         assert!(generate_command_schema("schema").is_some());
         assert!(generate_command_schema("sandbox").is_some());
+        assert!(generate_command_schema("audit verify").is_some());
         let ontology = get_ontology();
+        assert_eq!(ontology.protocols.mcp.protocol_version, "2024-11-05");
+        assert!(ontology
+            .protocols
+            .mcp
+            .supported_protocol_versions
+            .contains(&"2025-03-26"));
         let error_codes: Vec<&str> = ontology
             .errors
             .categories

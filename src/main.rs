@@ -478,9 +478,17 @@ enum Commands {
         #[arg(short, long, default_value = "3000")]
         port: u16,
 
+        /// Host or IP address to bind (non-loopback requires --token)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
         /// Bearer token for authentication
         #[arg(long, env = "LIT_API_TOKEN", hide_env_values = true)]
         token: Option<String>,
+
+        /// Authorized repository mapping (name=/path), repeatable
+        #[arg(long = "repo")]
+        repos: Vec<String>,
 
         /// Use stdio transport (for SSH pipe mode)
         #[arg(long)]
@@ -500,6 +508,18 @@ enum Commands {
         /// Use HTTP transport on specified port
         #[arg(long)]
         port: Option<u16>,
+
+        /// Bearer token for HTTP authentication
+        #[arg(long, env = "LIT_MCP_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+
+        /// Authorized repository mapping (name=/path), repeatable
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+
+        /// Allowed HTTP Origin header value, repeatable
+        #[arg(long = "allowed-origin")]
+        allowed_origins: Vec<String>,
     },
 
     /// Multi-agent swarm coordination
@@ -1119,7 +1139,9 @@ fn run() {
         // Phase 3
         Commands::Serve {
             port,
+            host,
             token,
+            repos,
             stdio,
             daemon,
         } => {
@@ -1128,15 +1150,31 @@ fn run() {
             } else if daemon {
                 run!(commands::serve::execute_daemon(port))
             } else {
-                run!(commands::serve::execute(port, token))
+                run!(commands::serve::execute_with_options(
+                    port, &host, token, repos
+                ))
             }
         }
-        Commands::McpServe { stdio, port } => {
+        Commands::McpServe {
+            stdio,
+            port,
+            token,
+            repos,
+            allowed_origins,
+        } => {
             if let Some(p) = port {
-                run!(commands::mcp_serve::execute_http(p))
+                run!(commands::mcp_serve::execute_http_with_options(
+                    p,
+                    token,
+                    repos,
+                    allowed_origins
+                ))
             } else {
                 let _ = stdio;
-                run!(commands::mcp_serve::execute_stdio(), false)
+                run!(
+                    commands::mcp_serve::execute_stdio_with_options(repos),
+                    false
+                )
             }
         }
         Commands::Swarm { command } => match command {
