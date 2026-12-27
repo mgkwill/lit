@@ -295,13 +295,33 @@ pub(crate) fn shutdown_signal_received() -> bool {
 
 /// Pinned repository directory and metadata identity to defeat symlink swaps.
 #[derive(Debug, Clone)]
-struct RepoEntry {
-    root: PathBuf,
-    meta: PathBuf,
+pub(crate) struct RepoEntry {
+    pub(crate) root: PathBuf,
+    pub(crate) meta: PathBuf,
     #[cfg(unix)]
     root_id: (u64, u64),
     #[cfg(unix)]
     meta_id: (u64, u64),
+}
+
+impl RepoEntry {
+    pub(crate) fn verify_matches(&self) -> Result<(), LitError> {
+        let current = inspect_repo_identity(&self.root)?;
+        if current.root != self.root || current.meta != self.meta {
+            return Err(LitError::with_code(
+                ErrorCode::AuthFailed,
+                "Authorized repository path changed unexpectedly",
+            ));
+        }
+        #[cfg(unix)]
+        if current.root_id != self.root_id || current.meta_id != self.meta_id {
+            return Err(LitError::with_code(
+                ErrorCode::AuthFailed,
+                "Authorized repository directory identity changed unexpectedly",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn inspect_repo_identity(raw_path: &Path) -> Result<RepoEntry, LitError> {
@@ -452,12 +472,12 @@ impl RepoRegistry {
         self.repos.values().map(|e| e.root.clone()).collect()
     }
 
-    /// Resolve a logical repo ID (or default if omitted) into a verified `RepoContext`.
-    /// Rejects arbitrary filesystem paths, unconfigured IDs, and symlinked metadata swaps.
-    pub(crate) fn resolve(
+    /// Resolve a logical repo ID (or default if omitted) into a verified `RepoContext`
+    /// and its pinned `RepoEntry` identity.
+    pub(crate) fn resolve_pinned(
         &self,
         requested: Option<&str>,
-    ) -> Result<(String, RepoContext), LitError> {
+    ) -> Result<(String, RepoEntry, RepoContext), LitError> {
         if self.repos.is_empty() && requested.is_none() {
             return Err(LitError::repository_with_code(
                 ErrorCode::RepoNotFound,
@@ -488,22 +508,19 @@ impl RepoRegistry {
                 "Repository is not authorized",
             ));
         };
-        let current = inspect_repo_identity(&entry.root)?;
-        if current.root != entry.root || current.meta != entry.meta {
-            return Err(LitError::with_code(
-                ErrorCode::AuthFailed,
-                "Authorized repository path changed unexpectedly",
-            ));
-        }
-        #[cfg(unix)]
-        if current.root_id != entry.root_id || current.meta_id != entry.meta_id {
-            return Err(LitError::with_code(
-                ErrorCode::AuthFailed,
-                "Authorized repository directory identity changed unexpectedly",
-            ));
-        }
-        let ctx = RepoContext::at(&current.root)?;
-        Ok((name.to_string(), ctx))
+        entry.verify_matches()?;
+        let ctx = RepoContext::at(&entry.root)?;
+        Ok((name.to_string(), entry.clone(), ctx))
+    }
+
+    /// Resolve a logical repo ID (or default if omitted) into a verified `RepoContext`.
+    /// Rejects arbitrary filesystem paths, unconfigured IDs, and symlinked metadata swaps.
+    pub(crate) fn resolve(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<(String, RepoContext), LitError> {
+        let (name, _, ctx) = self.resolve_pinned(requested)?;
+        Ok((name, ctx))
     }
 }
 
@@ -517,11 +534,16 @@ pub(crate) fn is_valid_repo_id(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Maximum time to wait for blocked workers to exit during graceful shutdown.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Fixed-size worker pool backed by a bounded `sync_channel`.
 /// Returns `Err(TrySendError::Full(item))` immediately when saturated so callers
 /// can send HTTP 503 instead of dropping requests or growing memory unboundedly.
 pub(crate) struct BoundedPool<T: Send + 'static> {
     sender: Option<mpsc::SyncSender<T>>,
+    done_rx: Mutex<mpsc::Receiver<()>>,
+    remaining: usize,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -531,33 +553,41 @@ impl<T: Send + 'static> BoundedPool<T> {
         F: Fn(T) + Send + Sync + 'static,
     {
         let (tx, rx) = mpsc::sync_channel::<T>(queue_capacity);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         let shared_rx = Arc::new(Mutex::new(rx));
         let handler = Arc::new(handler);
         let mut workers = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
             let rx = Arc::clone(&shared_rx);
             let handler = Arc::clone(&handler);
+            let done = done_tx.clone();
             let thread_name = format!("{name}-{idx}");
             let handle = thread::Builder::new()
                 .name(thread_name)
                 .stack_size(8 * 1024 * 1024)
-                .spawn(move || loop {
-                    let item = {
-                        let Ok(guard) = rx.lock() else {
-                            break;
+                .spawn(move || {
+                    loop {
+                        let item = {
+                            let Ok(guard) = rx.lock() else {
+                                break;
+                            };
+                            guard.recv()
                         };
-                        guard.recv()
-                    };
-                    match item {
-                        Ok(task) => handler(task),
-                        Err(_) => break,
+                        match item {
+                            Ok(task) => handler(task),
+                            Err(_) => break,
+                        }
                     }
+                    let _ = done.send(());
                 })
                 .expect("Failed to spawn bounded pool worker");
             workers.push(handle);
         }
+        drop(done_tx);
         Self {
             sender: Some(tx),
+            done_rx: Mutex::new(done_rx),
+            remaining: worker_count,
             workers,
         }
     }
@@ -571,8 +601,25 @@ impl<T: Send + 'static> BoundedPool<T> {
 
     pub(crate) fn shutdown(&mut self) {
         self.sender.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        if let Ok(rx) = self.done_rx.lock() {
+            while self.remaining > 0 {
+                let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rx.recv_timeout(wait).is_ok() {
+                    self.remaining -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if self.remaining == 0 {
+            for worker in self.workers.drain(..) {
+                let _ = worker.join();
+            }
+        } else {
+            self.workers.clear();
         }
     }
 }
@@ -789,7 +836,7 @@ pub(crate) fn resolve_repo_selector(
     query_repo: Option<&str>,
 ) -> Result<Option<String>, LitError> {
     let arg_repo = match arg_value {
-        None | Some(serde_json::Value::Null) => None,
+        None => None,
         Some(serde_json::Value::String(s)) => Some(s.trim()),
         Some(_) => {
             return Err(LitError::with_code(
@@ -814,20 +861,10 @@ pub(crate) fn resolve_repo_selector(
     Ok(chosen.map(str::to_owned))
 }
 
-/// Execute a `lit --json ...` subcommand strictly rooted at `ctx.root` without
-/// mutating process-wide CWD, inheriting ambient credentials, or dropping airgap policy.
-pub(crate) fn run_cli_json_in(
-    ctx: &RepoContext,
-    args: &[String],
-    stdin_bytes: Option<&[u8]>,
-    timeout: Duration,
-    secrets: &[&str],
-) -> Result<String, LitError> {
-    run_cli_json_in_with_cancel(ctx, args, stdin_bytes, timeout, secrets, &[], None)
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_cli_json_in_with_cancel(
     ctx: &RepoContext,
+    pinned: &RepoEntry,
     args: &[String],
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
@@ -841,8 +878,8 @@ pub(crate) fn run_cli_json_in_with_cancel(
             "Server shutting down",
         ));
     }
-    // Re-verify repository and metadata directory identity immediately prior to spawn.
-    let verified = inspect_repo_identity(&ctx.root)?;
+    // Re-verify repository and metadata directory identity against the original pinned RepoEntry.
+    pinned.verify_matches()?;
     let binary = resolve_lit_binary()?;
     let mut cmd = Command::new(binary);
     cmd.env_clear();
@@ -856,7 +893,7 @@ pub(crate) fn run_cli_json_in_with_cancel(
     }
     cmd.arg("--json")
         .args(args)
-        .current_dir(&verified.root)
+        .current_dir(&pinned.root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -1023,8 +1060,10 @@ pub(crate) fn run_cli_json_in_with_cancel(
 
 /// Run a `lit --json ...` command in `ctx` and unwrap the flattened `CommandOutput`
 /// envelope (`status` and `command`) so MCP tools preserve exact response shape.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_cli_data_in(
     ctx: &RepoContext,
+    pinned: &RepoEntry,
     args: &[String],
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
@@ -1034,6 +1073,7 @@ pub(crate) fn run_cli_data_in(
 ) -> Result<serde_json::Value, LitError> {
     let raw = run_cli_json_in_with_cancel(
         ctx,
+        pinned,
         args,
         stdin_bytes,
         timeout,
@@ -1635,7 +1675,8 @@ fn route_registry_request(
     }
 
     // Resolve authorized repository strictly from RepoRegistry (never from CWD or raw path).
-    let (_, ctx) = registry.resolve(requested_repo)?;
+    let (_, pinned, ctx) = registry.resolve_pinned(requested_repo)?;
+    let all_roots = registry.all_roots();
 
     // Native transport endpoints scoped to the resolved authorized repo.
     if let Some(res) =
@@ -1644,17 +1685,32 @@ fn route_registry_request(
         return res;
     }
 
-    route_with_context(method, url, path, body, &ctx, secrets)
+    route_with_context(method, url, path, body, &ctx, &pinned, &all_roots, secrets)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_with_context(
     method: Method,
     url: &str,
     path: &str,
     body: &str,
     ctx: &RepoContext,
+    pinned: &RepoEntry,
+    all_roots: &[PathBuf],
     secrets: &[&str],
 ) -> Result<(u16, String), LitError> {
+    let run_rest = |args: &[String]| {
+        run_cli_json_in_with_cancel(
+            ctx,
+            pinned,
+            args,
+            None,
+            DEFAULT_COMMAND_TIMEOUT,
+            secrets,
+            all_roots,
+            None,
+        )
+    };
     match (method, path) {
         // Direct CWD-free in-process fast paths
         (Method::Get, "/api/v1/status") => {
@@ -1711,13 +1767,13 @@ fn route_with_context(
             if oneline {
                 args.push("--oneline".to_string());
             }
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
         (Method::Get, "/api/v1/branches") => {
             let args = vec!["branch".to_string(), "--all".to_string()];
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
@@ -1741,7 +1797,7 @@ fn route_with_context(
             if word_diff {
                 args.push("--word-diff".to_string());
             }
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
@@ -1762,13 +1818,13 @@ fn route_with_context(
                 ));
             }
             let args = vec!["show".to_string(), "--".to_string(), object.to_string()];
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
         (Method::Get, "/api/v1/tags") => {
             let args = vec!["tag".to_string(), "--list".to_string()];
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
@@ -1778,13 +1834,13 @@ fn route_with_context(
                 "list".to_string(),
                 "--verbose".to_string(),
             ];
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
         (Method::Get, "/api/v1/config") => {
             let args = vec!["config".to_string(), "show".to_string()];
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
@@ -1816,13 +1872,13 @@ fn route_with_context(
             }
             args.push("--".to_string());
             args.push(query);
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
         (Method::Get, "/api/v1/verify") => {
             let args = vec!["verify".to_string()];
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
@@ -1841,7 +1897,7 @@ fn route_with_context(
             if let Some(metadata) = payload.get("metadata") {
                 args.push(format!("--metadata={metadata}"));
             }
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
@@ -1868,7 +1924,7 @@ fn route_with_context(
                 args.push("-b".to_string());
             }
             args.push(target.to_string());
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
@@ -1886,7 +1942,7 @@ fn route_with_context(
             }
             args.push("--".to_string());
             args.push(branch.to_string());
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 
@@ -1905,7 +1961,7 @@ fn route_with_context(
                 args.push("--".to_string());
                 args.push(n.to_string());
             }
-            let out = run_cli_json_in(ctx, &args, None, DEFAULT_COMMAND_TIMEOUT, secrets)?;
+            let out = run_rest(&args)?;
             Ok((200, out))
         }
 

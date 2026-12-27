@@ -1,9 +1,10 @@
 use crate::commands;
 use crate::commands::serve::{
     install_shutdown_signal_handlers, is_authorized_request, json_content_type,
-    normalize_allowed_origins, read_bounded_body, resolve_repo_selector, run_cli_data_in,
-    sanitize_error_message, shutdown_signal_received, validate_origin_request, BodyReadError,
-    BoundedPool, RateLimiter, RepoRegistry, DEFAULT_COMMAND_TIMEOUT, MAX_BODY_SIZE,
+    normalize_allowed_origins, parse_unique_query_param, read_bounded_body, resolve_repo_selector,
+    run_cli_data_in, sanitize_error_message, shutdown_signal_received, validate_origin_request,
+    BodyReadError, BoundedPool, RateLimiter, RepoEntry, RepoRegistry, DEFAULT_COMMAND_TIMEOUT,
+    MAX_BODY_SIZE,
 };
 use crate::context::RepoContext;
 use crate::errors::{ErrorCode, LitError};
@@ -708,6 +709,32 @@ fn handle_http_dispatch(
         );
         return;
     };
+    let query_repo = match parse_unique_query_param(request.url(), "repo") {
+        Ok(q) => q,
+        Err(e) => {
+            let err = serde_json::json!({
+                "jsonrpc": "2.0", "id": null,
+                "error": {"code": -32600, "message": e.user_message()}
+            })
+            .to_string();
+            respond_json(request, 400, &err, None);
+            return;
+        }
+    };
+    let combined_header_repo =
+        match resolve_repo_selector(None, repo_header.as_deref(), query_repo.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = serde_json::json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": {"code": -32600, "message": e.user_message()}
+                })
+                .to_string();
+                respond_json(request, 400, &err, None);
+                return;
+            }
+        };
+    let repo_header = combined_header_repo;
 
     // Health check endpoint (no session required)
     if method == Method::Get && path == "/health" {
@@ -1810,46 +1837,40 @@ fn call_tool(
     }
 
     let requested_repo = resolve_repo_selector(args.get("repo"), header_repo, None)?;
-    let (_, ctx) = registry.resolve(requested_repo.as_deref())?;
+    let (_, pinned, ctx) = registry.resolve_pinned(requested_repo.as_deref())?;
     let all_roots = registry.all_roots();
 
-    dispatch_tool_in_ctx(name, args, mode, &ctx, secrets, &all_roots, cancel)
+    dispatch_tool_in_ctx(name, args, mode, &ctx, &pinned, secrets, &all_roots, cancel)
 }
 
-fn verify_configured_remote_allowed(
-    ctx: &RepoContext,
-    remote_name: &str,
-    secrets: &[&str],
-    all_roots: &[std::path::PathBuf],
-    cancel: Option<&AtomicBool>,
-) -> Result<(), LitError> {
-    let data = run_cli_data_in(
-        ctx,
-        &["remote".into(), "list".into(), "--verbose".into()],
-        None,
-        DEFAULT_COMMAND_TIMEOUT,
-        secrets,
-        all_roots,
-        cancel,
-    )?;
-    if let Some(remotes) = data.get("remotes").and_then(|v| v.as_array()) {
-        for entry in remotes {
-            if entry.get("name").and_then(|v| v.as_str()) == Some(remote_name) {
-                if let Some(url) = entry.get("url").and_then(|v| v.as_str()) {
-                    reject_local_filesystem_url(url)?;
-                }
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
+fn verify_configured_remote_allowed(pinned: &RepoEntry, remote_name: &str) -> Result<(), LitError> {
+    pinned.verify_matches()?;
+    let config_path = pinned.meta.join("remotes");
+    let content = std::fs::read_to_string(&config_path).map_err(|_| {
+        LitError::with_code(
+            ErrorCode::RefNotFound,
+            "Configured remote could not be verified",
+        )
+    })?;
+    let parsed: Value = serde_json::from_str(&content).map_err(|_| {
+        LitError::with_code(ErrorCode::ConfigError, "Remote configuration is malformed")
+    })?;
+    let url = parsed
+        .get("remotes")
+        .and_then(|r| r.get(remote_name))
+        .and_then(|e| e.get("url"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| LitError::with_code(ErrorCode::RefNotFound, "Remote is not configured"))?;
+    reject_local_filesystem_url(url)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_tool_in_ctx(
     name: &str,
     args: &Value,
     mode: ProtocolMode,
     ctx: &RepoContext,
+    pinned: &RepoEntry,
     secrets: &[&str],
     all_roots: &[std::path::PathBuf],
     cancel: Option<&AtomicBool>,
@@ -1857,6 +1878,7 @@ fn dispatch_tool_in_ctx(
     let run = |cmd_args: &[String], stdin: Option<&[u8]>| {
         run_cli_data_in(
             ctx,
+            pinned,
             cmd_args,
             stdin,
             DEFAULT_COMMAND_TIMEOUT,
@@ -2147,7 +2169,7 @@ fn dispatch_tool_in_ctx(
                 .get("branch")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LitError::with_code(ErrorCode::InvalidInput, "Missing 'branch'"))?;
-            verify_configured_remote_allowed(ctx, remote, secrets, all_roots, cancel)?;
+            verify_configured_remote_allowed(pinned, remote)?;
             let mut cmd_args = vec!["push".into()];
             if args.get("force").and_then(|v| v.as_bool()).unwrap_or(false) {
                 cmd_args.push("--force".into());
@@ -2166,7 +2188,7 @@ fn dispatch_tool_in_ctx(
                 .get("branch")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LitError::with_code(ErrorCode::InvalidInput, "Missing 'branch'"))?;
-            verify_configured_remote_allowed(ctx, remote, secrets, all_roots, cancel)?;
+            verify_configured_remote_allowed(pinned, remote)?;
             let cmd_args = vec!["pull".into(), "--".into(), remote.into(), branch.into()];
             run(&cmd_args, None)
         }
@@ -2175,7 +2197,7 @@ fn dispatch_tool_in_ctx(
                 .get("remote")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LitError::with_code(ErrorCode::InvalidInput, "Missing 'remote'"))?;
-            verify_configured_remote_allowed(ctx, remote, secrets, all_roots, cancel)?;
+            verify_configured_remote_allowed(pinned, remote)?;
             let mut cmd_args = vec!["fetch".into(), "--".into(), remote.into()];
             if let Some(branch) = args.get("branch").and_then(|v| v.as_str()) {
                 cmd_args.push(branch.into());
@@ -2688,9 +2710,10 @@ fn read_resource(
             Ok((text, "application/json"))
         }
         "lit://branches" => {
-            let (_, ctx) = registry.resolve(requested_repo)?;
+            let (_, pinned, ctx) = registry.resolve_pinned(requested_repo)?;
             let data = run_cli_data_in(
                 &ctx,
+                &pinned,
                 &["branch".into(), "--all".into()],
                 None,
                 DEFAULT_COMMAND_TIMEOUT,
@@ -2702,9 +2725,10 @@ fn read_resource(
             Ok((text, "application/json"))
         }
         "lit://log" => {
-            let (_, ctx) = registry.resolve(requested_repo)?;
+            let (_, pinned, ctx) = registry.resolve_pinned(requested_repo)?;
             let data = run_cli_data_in(
                 &ctx,
+                &pinned,
                 &["log".into(), "--count".into(), "50".into()],
                 None,
                 DEFAULT_COMMAND_TIMEOUT,

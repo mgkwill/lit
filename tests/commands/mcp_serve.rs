@@ -565,6 +565,81 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
     let parsed: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(parsed["error"]["data"]["code"], "INVALID_INPUT");
 
+    // Explicit JSON null repo rejected (H-R2)
+    let null_repo = json!({
+        "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+        "params": {"name": "lit_status", "arguments": {"repo": null}}
+    });
+    let (_, _, body) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        &null_repo.to_string(),
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        parsed["result"]["structuredContent"]["error"]["code"],
+        "INVALID_INPUT"
+    );
+
+    // Conflicting ?repo= query and X-Lit-Repo header rejected on MCP (H-R2)
+    let (status, _, _) = http_request(
+        port,
+        "POST",
+        "/mcp/v2?repo=alpha",
+        ping,
+        &[
+            ("Authorization", &auth_header),
+            ("Mcp-Session-Id", &sid),
+            ("X-Lit-Repo", "beta"),
+        ],
+    );
+    assert_eq!(status, 400);
+
+    // Pre-existing file:// remote fails closed on lit_fetch (H-R3)
+    fs::write(
+        repo_a.path().join(".lit/remotes"),
+        r#"{"remotes":{"local":{"url":"file:///etc/passwd"}}}"#,
+    )
+    .unwrap();
+    let bad_fetch = json!({
+        "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+        "params": {"name": "lit_fetch", "arguments": {"remote": "local", "repo": "alpha"}}
+    });
+    let (_, _, body) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        &bad_fetch.to_string(),
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["result"]["isError"], true);
+    assert_eq!(
+        parsed["result"]["structuredContent"]["error"]["code"],
+        "INVALID_INPUT"
+    );
+
+    // Unconfigured remote fails closed on lit_push (H-R3)
+    let missing_push = json!({
+        "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+        "params": {"name": "lit_push", "arguments": {"remote": "ghost", "branch": "main", "repo": "alpha"}}
+    });
+    let (_, _, body) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        &missing_push.to_string(),
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["result"]["isError"], true);
+    assert_eq!(
+        parsed["result"]["structuredContent"]["error"]["code"],
+        "REF_NOT_FOUND"
+    );
+
     // 9. DELETE session teardown invalidates session
     let (status, _, _) = http_request(
         port,
