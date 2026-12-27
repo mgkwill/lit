@@ -345,9 +345,41 @@ class ReplicaTests(unittest.TestCase):
             br = replica.BrokerReplica({'url': 'https://r.invalid', 'ca': 'c', 'cert': 'c', 'key': 'k', 'actor': 'primary'}, broker_root)
         br.state = head
         br.pending = snap2
-        br._pending_meta = (high_rev, br._file_signature(db_path))
+        br._pending_meta = (high_rev, br._file_signature(db_path), broker_db.logical_digest(db_path))
         br.flush()
         self.assertEqual(br._last_synced_revision, high_rev)
+
+        # confirm() MUST reject a divergent local DB at equal mutation_revision.
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("INSERT INTO metadata VALUES ('local_diverge', 'z')")
+            db.execute("UPDATE metadata SET value=? WHERE key='mutation_revision'", (str(high_rev),))
+        with self.assertRaises(replica.ReplicaUnavailable):
+            br.confirm()
+
+        # Authority MUST reject malformed previous mutation_revision (Unicode digits).
+        malformed_dir = self.root / 'malformed-rep'
+        malformed_dir.mkdir()
+        malformed_auth = replica.Authority(malformed_dir, BINDING, lambda: self.provider,
+                                           lambda: ('reader', 100), lambda: ('broker-reader', 100))
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE metadata SET value='١٢' WHERE key='mutation_revision'")
+        bad_snap = db_path.read_bytes()
+        with self.assertRaises(replica.Rejected):
+            malformed_auth.request('manager', '/bootstrap', b'{"holder":"primary"}\n' + bad_snap, 0, -1)
+        with self.assertRaises(replica.Rejected):
+            malformed_auth.validate(snap2, previous_data=bad_snap)
+
+        # flush() MUST reject a stale authority reply without explicit unchanged=True.
+        stale_reply = dict(br.state)
+        class StaleClient:
+            def call(inner, route, data=None, epoch=None, revision=None, binary=False):
+                return stale_reply
+        br.client = StaleClient()
+        br.pending = snap1
+        br._pending_meta = (1, br._file_signature(db_path), '0' * 64)
+        with self.assertRaises(replica.ReplicaUnavailable):
+            br.flush()
+        self.assertEqual(br.pending, snap1)
 
         # Broken symlink sidecar MUST fail closed (lexists, not exists).
         sidecar = db_path.with_name('queue.sqlite-wal')

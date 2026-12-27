@@ -803,11 +803,11 @@ class PolicyGitHub(queue.GitHub):
         if self.server.config.get('require_policy_observer',True):
             self.observation()
         if self.server.stopping.is_set():
-            raise RuntimeError('broker stopping before provider mutation')
+            raise queue.ShutdownCancelled('broker stopping before provider mutation')
         if self.server.replica:
             self.server.replica.sync(force=True)
             if self.server.stopping.is_set():
-                raise RuntimeError('broker stopping before provider mutation')
+                raise queue.ShutdownCancelled('broker stopping before provider mutation')
             return self.server.replica.send('/provider',{'operation':'queue','kind':kind,'node':node,'head':head})
         return super().mutate(kind,node,head)
 
@@ -953,6 +953,8 @@ def main():
             replica=BrokerReplica(config['replica'],root)
             replica.restore(manifest)
             replica_marker.touch(mode=0o600,exist_ok=True)
+        if broker_db.has_sidecars(root/'queue.sqlite'):
+            raise ValueError('local SQLite sidecar requires offline recovery')
         if args.cutover_state:
             with queue.writer(root) as db:
                 saved=db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
@@ -973,8 +975,6 @@ def main():
             return 0
         # Initialize schema, triggers, and recover interrupted running jobs ONCE
         # under the exclusive authority lock instead of per-request DDL.
-        if broker_db.has_sidecars(root/'queue.sqlite'):
-            raise ValueError('local SQLite sidecar requires offline recovery')
         with queue.writer(root) as db:
             broker_db.initialize_broker(db)
             admission.classify_inflight(db)

@@ -292,6 +292,12 @@ class QuorumAuthority(Authority):
         if actor!=row['holder'] or epoch!=row['epoch']:
             raise Rejected('actor is fenced')
         if route=='/checkpoint':
+            prev_record = records.get('snapshot')
+            if prev_record is None:
+                raise Rejected('quorum previous snapshot is missing')
+            previous_data = snapshot_bytes(prev_record.data)
+            if digest(previous_data) != row['sha256']:
+                raise Rejected('quorum previous snapshot digest differs')
             checksum = digest(data)
             if revision==row['revision']-1 and checksum==row['sha256']:
                 return self.head(row)
@@ -299,16 +305,10 @@ class QuorumAuthority(Authority):
                 raise Rejected('checkpoint revision differs')
             if checksum!=row['sha256']:
                 self.require_free_writer(linear)
-                prev_record = records.get('snapshot')
-                if prev_record is None:
-                    raise Rejected('quorum previous snapshot is missing')
-                previous_data = snapshot_bytes(prev_record.data)
-                if digest(previous_data) != row['sha256']:
-                    raise Rejected('quorum previous snapshot digest differs')
                 linear['snapshot'] = prev_record
                 compressed = self.checkpoint(data, previous_data=previous_data)
                 if compressed is None:
-                    return self.head(row)
+                    return self.head(row) | {'unchanged': True}
                 row.update(revision=row['revision']+1,sha256=checksum)
                 self.commit(linear,{'head':queue.encoded(row).encode(),'snapshot':compressed})
             return self.head(row)

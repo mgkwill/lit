@@ -208,12 +208,12 @@ def cmd_init_pki(args):
         used_stems = {'ca', 'server', 'scheduler', 'observer'}
         for idx, owner in enumerate(workers, start=1):
             stem = _worker_file_stem(owner, idx)
-            if stem in used_stems:
+            if stem.casefold() in used_stems:
                 suffix = idx
-                while f'worker-{suffix}' in used_stems:
+                while f'worker-{suffix}'.casefold() in used_stems:
                     suffix += 1
                 stem = f'worker-{suffix}'
-            used_stems.add(stem)
+            used_stems.add(stem.casefold())
             wcrt, wkey, wfp = issue_leaf(stem, owner, server=False)
             principals[wfp] = {'role': 'worker', 'owner': owner}
             worker_certs[owner] = {

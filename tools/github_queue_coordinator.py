@@ -33,6 +33,10 @@ class ApiError(RuntimeError):
         super().__init__(f"GitHub HTTP {code}; no credential data retained")
 
 
+class ShutdownCancelled(RuntimeError):
+    """Raised when shutdown cancels a provider mutation before any request is sent."""
+
+
 class ResponseUnavailable(RuntimeError):
     pass
 
@@ -226,6 +230,10 @@ def action(db, github, number, kind, pr):
     output(event="intent", number=number, kind=kind, action=cursor.lastrowid, ts=utc_timestamp())
     try:
         github.mutate(kind, pr["id"], pr["headRefOid"])
+    except ShutdownCancelled:
+        with db:
+            db.execute("UPDATE actions SET status='cancelled_before_send' WHERE id=?", (cursor.lastrowid,))
+        raise
     except ApiError as error:
         if error.code == 401:
             with db:

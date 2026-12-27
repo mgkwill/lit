@@ -5,12 +5,12 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 lit-task-broker \
     && useradd --system --uid 10001 --gid lit-task-broker --home-dir /var/lib/lit-task-broker --shell /usr/sbin/nologin lit-task-broker \
-    && mkdir -p /var/lib/lit-task-broker /etc/lit-task-broker \
-    && chown 10001:10001 /var/lib/lit-task-broker \
-    && chmod 0700 /var/lib/lit-task-broker /etc/lit-task-broker
+    && mkdir -p /var/lib/lit-task-broker /var/lib/lit-task-broker-replica /var/lib/lit-task-broker-backup /etc/lit-task-broker \
+    && chown 10001:10001 /var/lib/lit-task-broker /var/lib/lit-task-broker-replica /var/lib/lit-task-broker-backup \
+    && chmod 0700 /var/lib/lit-task-broker /var/lib/lit-task-broker-replica /var/lib/lit-task-broker-backup /etc/lit-task-broker
 
 WORKDIR /opt/openlit-broker
-COPY pyproject.toml ./
+COPY LICENSE NOTICE.md pyproject.toml ./
 COPY \
     tools/broker_admission.py \
     tools/broker_cli.py \
