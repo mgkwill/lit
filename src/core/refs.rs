@@ -238,8 +238,30 @@ fn atomic_write_file(repo_root: &Path, path: &Path, bytes: &[u8]) -> Result<(), 
     tmp.as_file()
         .sync_all()
         .map_err(|e| format!("Failed to sync temp reference: {e}"))?;
+    #[cfg(not(windows))]
     tmp.persist(path)
         .map_err(|e| format!("Failed to persist reference: {}", e.error))?;
+    #[cfg(windows)]
+    {
+        // On Windows NTFS, concurrent `MoveFileExW` replacements or brief reader handles
+        // on the same ref file transiently return ERROR_ACCESS_DENIED (PermissionDenied).
+        let mut pending = tmp;
+        let mut attempt = 0u32;
+        loop {
+            match pending.persist(path) {
+                Ok(_) => break,
+                Err(e)
+                    if e.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 20 =>
+                {
+                    pending = e.file;
+                    attempt += 1;
+                    let delay_ms = (5u64 * attempt as u64).min(50);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(e) => return Err(format!("Failed to persist reference: {}", e.error)),
+            }
+        }
+    }
     #[cfg(unix)]
     {
         fs::File::open(parent)
