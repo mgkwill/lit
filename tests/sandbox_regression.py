@@ -207,15 +207,20 @@ assert seccomp.seccomp_load(context) == 0
 os.execv(sys.argv[1], sys.argv[1:])
 """
         result = run(*launch, prefix=(sys.executable, "-c", deny_namespaces))
-        assert result.returncode != 0
-        error = json.loads(result.stderr)["error"]
-        assert error["code"] == "SANDBOX_UNAVAILABLE", error
-        assert "Linux Bubblewrap did not start" in error["message"], error
-        assert "namespace" in error["message"].lower(), error
-        assert not (workspace / "launch-marker").exists()
-        assert "Linux Bubblewrap did not start" in error["message"], error
-        assert "namespace" in error["message"].lower(), error
-        print("Trusted launcher with namespaces disabled refused before launch")
+        if result.returncode == 0:
+            fb = json.loads(result.stdout)
+            enforced = set(fb.get("controls_enforced", []))
+            assert {"environment-scrub", "filesystem-isolation", "network-deny",
+                    "seccomp-network-and-metadata-deny", "no-new-privs"} <= enforced, fb
+            assert any(c.startswith("landlock-abi-") for c in enforced), fb
+            print("Namespaces disabled: Landlock ABI>=3 + seccomp fallback enforced")
+        else:
+            error = json.loads(result.stderr)["error"]
+            assert error["code"] == "SANDBOX_UNAVAILABLE", error
+            assert "Linux Bubblewrap did not start" in error["message"], error
+            assert "namespace" in error["message"].lower(), error
+            assert not (workspace / "launch-marker").exists()
+            print("Trusted launcher with namespaces disabled refused before launch")
 
     with outside.open("rb") as outside_file, socket.socket() as server:
         server.bind(("127.0.0.1", 0))

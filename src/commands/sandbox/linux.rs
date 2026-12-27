@@ -42,6 +42,9 @@ const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 /// the base v1 filesystem access rights.
 const MIN_LANDLOCK_ABI: i64 = 3;
 
+// Generic Linux syscall number for `fchmodat2` (Linux 6.6+, x86_64 & aarch64).
+const SYS_FCHMODAT2: libc::c_long = 452;
+
 const RO_SYSTEM_PATHS: &[&str] = &[
     "/usr/bin",
     "/usr/lib",
@@ -95,11 +98,12 @@ pub(super) fn execute_strict(
                     "filesystem-isolation".into(),
                     "network-deny".into(),
                 ];
-                append_limit_controls(options, &mut enforced);
+                let mut unenforced = Vec::new();
+                append_limit_controls(options, &mut enforced, &mut unenforced, true);
                 return Ok(super::StrictOutcome {
                     output: outcome,
                     controls_enforced: enforced,
-                    controls_unenforced: Vec::new(),
+                    controls_unenforced: unenforced,
                 });
             }
             BwrapAttempt::Ambiguous(err) => {
@@ -123,17 +127,19 @@ pub(super) fn execute_strict(
                 "filesystem-isolation".into(),
                 "network-deny".into(),
                 format!("landlock-abi-{abi}"),
-                "seccomp-network-deny".into(),
+                "seccomp-network-and-metadata-deny".into(),
                 "no-new-privs".into(),
             ];
-            append_limit_controls(options, &mut enforced);
+            let mut unenforced = vec![
+                "pid-namespace-isolation".into(),
+                "ipc-namespace-isolation".into(),
+                "mount-namespace-isolation".into(),
+            ];
+            append_limit_controls(options, &mut enforced, &mut unenforced, false);
             Ok(super::StrictOutcome {
                 output: outcome,
                 controls_enforced: enforced,
-                controls_unenforced: vec![
-                    "pid-namespace-isolation".into(),
-                    "ipc-namespace-isolation".into(),
-                ],
+                controls_unenforced: unenforced,
             })
         }
         Err(landlock_err) => Err(unavailable(&format!(
@@ -142,7 +148,12 @@ pub(super) fn execute_strict(
     }
 }
 
-fn append_limit_controls(options: &super::RunOptions, enforced: &mut Vec<String>) {
+fn append_limit_controls(
+    options: &super::RunOptions,
+    enforced: &mut Vec<String>,
+    unenforced: &mut Vec<String>,
+    caps_dropped: bool,
+) {
     if options.timeout_secs.is_some() {
         enforced.push("timeout".into());
     }
@@ -150,7 +161,14 @@ fn append_limit_controls(options: &super::RunOptions, enforced: &mut Vec<String>
         enforced.push("memory-limit-per-process-rlimit-as".into());
     }
     if options.max_pids.is_some() {
-        enforced.push("pid-limit-per-uid-rlimit-nproc".into());
+        // Root (euid 0) is exempt from RLIMIT_NPROC unless capabilities are dropped.
+        // SAFETY: geteuid() is always safe and side-effect free.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if is_root && !caps_dropped {
+            unenforced.push("pid-limit (RLIMIT_NPROC exempt for euid 0)".into());
+        } else {
+            enforced.push("pid-limit-per-uid-rlimit-nproc".into());
+        }
     }
 }
 
@@ -261,21 +279,28 @@ fn execute_bwrap(
         Err(e) => return BwrapAttempt::Ambiguous(setup_error(e)),
     };
     if outcome.timed_out {
-        return BwrapAttempt::Ran(super::strip_strict_ready_if_present(outcome));
+        return match super::verified_timeout_outcome(outcome, "Linux Bubblewrap") {
+            Ok(verified) => BwrapAttempt::Ran(verified),
+            Err(err) => BwrapAttempt::Ambiguous(err),
+        };
     }
+    // Only consider fallback when ALL output streams closed cleanly (no recv timeout)
+    // and bwrap exited non-zero without emitting STRICT_READY.
+    let complete = outcome.output_complete;
+    let exit_code = outcome.exit_code;
     match super::strict_output_outcome(outcome, "Linux Bubblewrap") {
         Ok(verified) => BwrapAttempt::Ran(verified),
         Err(err) => {
             let msg = err.to_string();
             let lower = msg.to_ascii_lowercase();
-            // Only fall back when bwrap clearly failed at namespace/setup time
-            // (before executing the payload), never on ambiguous runtime errors.
-            if lower.contains("namespace")
-                || lower.contains("unshare")
-                || lower.contains("operation not permitted")
-                || lower.contains("permission denied")
-                || lower.contains("no permissions")
-            {
+            let is_setup_refusal = complete
+                && exit_code != 0
+                && (lower.contains("namespace")
+                    || lower.contains("unshare")
+                    || lower.contains("operation not permitted")
+                    || lower.contains("permission denied")
+                    || lower.contains("no permissions"));
+            if is_setup_refusal {
                 BwrapAttempt::UnavailableBeforeLaunch(msg)
             } else {
                 BwrapAttempt::Ambiguous(err)
@@ -298,7 +323,7 @@ fn execute_landlock_fallback(
     let ruleset_fd = build_landlock_ruleset(root, abi)?;
     let ruleset_raw_fd = ruleset_fd.as_raw_fd();
 
-    let bpf_filter = network_filter();
+    let bpf_filter = fallback_seccomp_filter();
     let filter_len = u16::try_from(bpf_filter.len())
         .map_err(|_| unavailable("seccomp filter exceeds BPF length limit"))?;
 
@@ -366,7 +391,8 @@ fn execute_landlock_fallback(
         .map_err(|e| unavailable(&format!("Cannot start Linux Landlock sandbox: {e}")))?;
     drop(ruleset_fd);
     if outcome.timed_out {
-        return Ok((super::strip_strict_ready_if_present(outcome), abi));
+        let verified = super::verified_timeout_outcome(outcome, "Linux Landlock+seccomp")?;
+        return Ok((verified, abi));
     }
     let verified = super::strict_output_outcome(outcome, "Linux Landlock+seccomp")?;
     Ok((verified, abi))
@@ -583,6 +609,14 @@ pub(super) fn reject_workspace_mounts(root: &Path) -> Result<(), LitError> {
 }
 
 fn network_filter() -> Vec<[u8; 8]> {
+    build_seccomp_filter(false)
+}
+
+fn fallback_seccomp_filter() -> Vec<[u8; 8]> {
+    build_seccomp_filter(true)
+}
+
+fn build_seccomp_filter(deny_path_metadata: bool) -> Vec<[u8; 8]> {
     // seccomp_data begins with syscall number and audit architecture.
     #[cfg(target_arch = "aarch64")]
     const ARCH: u32 = 0xc000_00b7;
@@ -624,6 +658,39 @@ fn network_filter() -> Vec<[u8; 8]> {
             nr as u32,
         ));
         filter.push(instruction(libc::BPF_RET | libc::BPF_K, 0, 0, ERRNO));
+    }
+    // Landlock ABI >= 3 does not restrict path-based metadata mutation syscalls
+    // (chmod/chown/utimensat/xattrs) outside the sandbox root; deny them in the
+    // fallback backend so external file metadata cannot be altered.
+    if deny_path_metadata {
+        let mut metadata_nrs = vec![
+            libc::SYS_fchmodat,
+            SYS_FCHMODAT2,
+            libc::SYS_fchownat,
+            libc::SYS_utimensat,
+            libc::SYS_setxattr,
+            libc::SYS_lsetxattr,
+            libc::SYS_removexattr,
+            libc::SYS_lremovexattr,
+        ];
+        #[cfg(target_arch = "x86_64")]
+        metadata_nrs.extend_from_slice(&[
+            libc::SYS_chmod,
+            libc::SYS_chown,
+            libc::SYS_lchown,
+            libc::SYS_utime,
+            libc::SYS_utimes,
+            libc::SYS_futimesat,
+        ]);
+        for nr in metadata_nrs {
+            filter.push(instruction(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                0,
+                1,
+                nr as u32,
+            ));
+            filter.push(instruction(libc::BPF_RET | libc::BPF_K, 0, 0, ERRNO));
+        }
     }
     filter.push(instruction(
         libc::BPF_RET | libc::BPF_K,

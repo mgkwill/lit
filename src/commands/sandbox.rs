@@ -121,6 +121,8 @@ pub(super) struct CommandOutcome {
     pub(super) stderr: Vec<u8>,
     pub(super) exit_code: i32,
     pub(super) timed_out: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) output_complete: bool,
 }
 
 #[derive(Debug)]
@@ -558,14 +560,13 @@ fn run_unconfined(
             .current_dir(sb_dir)
             .env_clear()
             .envs(env);
-        let mut use_pgrp = false;
+        let use_pgrp = cfg!(unix);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
 
+            command.process_group(0);
             if options.timeout_secs.is_some() {
-                command.process_group(0);
-                use_pgrp = true;
                 enforced.push("timeout".into());
             }
 
@@ -584,7 +585,13 @@ fn run_unconfined(
 
             let max_pids = options.max_pids;
             if max_pids.is_some() {
-                enforced.push("pid-limit-per-uid-rlimit-nproc".into());
+                // SAFETY: geteuid() is always safe and side-effect free.
+                let is_root = unsafe { libc::geteuid() } == 0;
+                if is_root {
+                    unenforced.push("pid-limit (RLIMIT_NPROC exempt for euid 0)".into());
+                } else {
+                    enforced.push("pid-limit-per-uid-rlimit-nproc".into());
+                }
             }
 
             if max_memory_bytes.is_some() || max_pids.is_some() {
@@ -677,6 +684,22 @@ pub(super) fn run_command_with_timeout(
         .stderr(Stdio::piped())
         .spawn()?;
 
+    struct PgidGuard {
+        pid: u32,
+        active: bool,
+    }
+    impl Drop for PgidGuard {
+        fn drop(&mut self) {
+            if self.active {
+                kill_process_group_only(self.pid);
+            }
+        }
+    }
+    let mut guard = PgidGuard {
+        pid: child.id(),
+        active: kill_pgid_on_exit,
+    };
+
     let (stdout_tx, stdout_rx) = mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
@@ -697,12 +720,26 @@ pub(super) fn run_command_with_timeout(
 
     let mut timed_out = false;
     let status = loop {
+        // On Unix, detect leader exit with WNOWAIT so the zombie retains its
+        // PGID while we terminate lingering descendants (avoids PID reuse race).
+        if kill_pgid_on_exit && child_exited_without_reap(child.id()) {
+            kill_process_group_only(child.id());
+            guard.active = false;
+            break child.wait()?;
+        }
         match child.try_wait()? {
-            Some(status) => break status,
+            Some(status) => {
+                if kill_pgid_on_exit {
+                    kill_process_group_only(child.id());
+                    guard.active = false;
+                }
+                break status;
+            }
             None => {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     timed_out = true;
                     kill_process_tree(&mut child);
+                    guard.active = false;
                     break child.wait()?;
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -710,15 +747,12 @@ pub(super) fn run_command_with_timeout(
         }
     };
 
-    // Reap any descendants remaining in the dedicated process group even when
-    // the direct child exited normally.
-    if kill_pgid_on_exit && !timed_out {
-        kill_process_group_only(child.id());
-    }
-
     let wait_budget = Duration::from_millis(500);
-    let stdout = stdout_rx.recv_timeout(wait_budget).unwrap_or_default();
-    let stderr = stderr_rx.recv_timeout(wait_budget).unwrap_or_default();
+    let stdout_res = stdout_rx.recv_timeout(wait_budget);
+    let stderr_res = stderr_rx.recv_timeout(wait_budget);
+    let output_complete = stdout_res.is_ok() && stderr_res.is_ok();
+    let stdout = stdout_res.unwrap_or_default();
+    let stderr = stderr_res.unwrap_or_default();
 
     Ok(CommandOutcome {
         stdout,
@@ -729,7 +763,38 @@ pub(super) fn run_command_with_timeout(
             status.code().unwrap_or(-1)
         },
         timed_out,
+        output_complete,
     })
+}
+
+fn child_exited_without_reap(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        // SAFETY: Zeroed siginfo_t is valid for waitid; WNOWAIT leaves zombie unreaped.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc == 0 {
+            // POSIX guarantees si_pid == 0 when WNOHANG returns without an exited child.
+            let si_pid = unsafe { info.si_pid() };
+            return si_pid == pid as libc::pid_t;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 fn kill_process_group_only(pid: u32) {
@@ -855,10 +920,18 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
         ensure_no_symlink_parents(&source_dir, rel)?;
     }
 
+    let deleted_set: BTreeSet<&PathBuf> = plan.deleted.iter().collect();
     for rel in &plan.added {
         let sb_path = sb_dir.join(rel);
         let dst_path = source_dir.join(rel);
-        validate_sandbox_source_entry(&sb_path, rel, &sb_dir, &source_dir)?;
+        validate_sandbox_source_entry(
+            &sb_path,
+            rel,
+            &sb_dir,
+            &source_dir,
+            &plan.sb_entries,
+            &deleted_set,
+        )?;
         match dst_path.symlink_metadata() {
             Ok(_) => {
                 return Err(LitError::with_code(
@@ -882,7 +955,14 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
     for rel in &plan.modified {
         let sb_path = sb_dir.join(rel);
         let dst_path = source_dir.join(rel);
-        validate_sandbox_source_entry(&sb_path, rel, &sb_dir, &source_dir)?;
+        validate_sandbox_source_entry(
+            &sb_path,
+            rel,
+            &sb_dir,
+            &source_dir,
+            &plan.sb_entries,
+            &deleted_set,
+        )?;
         match dst_path.symlink_metadata() {
             Ok(meta) if meta.is_dir() => {
                 return Err(LitError::with_code(
@@ -937,13 +1017,28 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
     }
 
     // Apply verified changes with a rollback backup journal inside .lit/.
+    // Stage the updated manifest BEFORE mutating destinations and persist it
+    // inside the same rollback boundary so baseline and tree never diverge.
+    let new_manifest_bytes = serde_json::to_vec_pretty(&plan.sb_entries)
+        .map_err(|e| LitError::io(format!("failed to serialize updated manifest: {e}")))?;
+    let canon_repo = repo_root
+        .canonicalize()
+        .map_err(|e| LitError::io(format!("cannot resolve repository path: {e}")))?;
+    let manifest_path = sandbox_manifest_path(&canon_repo, &name);
+    let mut manifest_tmp = tempfile::NamedTempFile::new_in(sandbox_meta_dir(&canon_repo))
+        .map_err(|e| LitError::io(format!("failed to stage updated manifest: {e}")))?;
+    manifest_tmp
+        .write_all(&new_manifest_bytes)
+        .and_then(|()| manifest_tmp.as_file().sync_all())
+        .map_err(|e| LitError::io(format!("failed to write updated manifest: {e}")))?;
+
     let backup_dir = tempfile::tempdir_in(repo_root.join(".lit"))
         .map_err(|e| LitError::io(format!("failed to create apply backup dir: {e}")))?;
     let mut journal: Vec<ApplyJournalEntry> = Vec::new();
     let mut applied_lines = Vec::new();
 
     let apply_result = (|| -> Result<(), LitError> {
-        for (idx, rel) in plan.added.iter().enumerate() {
+        for rel in &plan.added {
             let sb_path = sb_dir.join(rel);
             let dst_path = source_dir.join(rel);
             let expected = plan
@@ -951,11 +1046,12 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
                 .get(rel)
                 .ok_or_else(|| LitError::io("missing planned added entry"))?;
             let created_dirs = create_real_parents(&source_dir, rel)?;
-            apply_entry_create_new(&sb_path, &dst_path, expected)?;
+            let installed_id =
+                apply_entry_create_new_verified(&source_dir, rel, &sb_path, &dst_path, expected)?;
             journal.push(ApplyJournalEntry::Added {
                 dst: dst_path,
+                installed_id,
                 created_dirs,
-                _seq: idx,
             });
             applied_lines.push(format!("A {}", rel.display()));
         }
@@ -985,14 +1081,24 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
             } else {
                 false
             };
-            if let Err(err) = apply_entry_create_new(&sb_path, &dst_path, expected_sb) {
-                if had_backup {
-                    let _ = fs::rename(&backup_path, &dst_path);
+            let installed_id = match apply_entry_create_new_verified(
+                &source_dir,
+                rel,
+                &sb_path,
+                &dst_path,
+                expected_sb,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    if had_backup {
+                        let _ = fs::rename(&backup_path, &dst_path);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            };
             journal.push(ApplyJournalEntry::Replaced {
                 dst: dst_path,
+                installed_id,
                 backup: had_backup.then_some(backup_path),
                 created_dirs,
             });
@@ -1020,28 +1126,48 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
                 applied_lines.push(format!("D {}", rel.display()));
             }
         }
+        manifest_tmp.persist(&manifest_path).map_err(|e| {
+            LitError::io(format!("failed to persist updated manifest: {}", e.error))
+        })?;
         Ok(())
     })();
 
     if let Err(err) = apply_result {
+        let mut rollback_clean = true;
         for entry in journal.into_iter().rev() {
             match entry {
                 ApplyJournalEntry::Added {
-                    dst, created_dirs, ..
+                    dst,
+                    installed_id,
+                    created_dirs,
                 } => {
-                    let _ = fs::remove_file(&dst);
+                    if matches_installed_id(&dst, installed_id) {
+                        rollback_clean &= fs::remove_file(&dst).is_ok();
+                    } else if dst.symlink_metadata().is_ok() {
+                        rollback_clean = false;
+                    }
                     for dir in created_dirs.into_iter().rev() {
                         let _ = fs::remove_dir(dir);
                     }
                 }
                 ApplyJournalEntry::Replaced {
                     dst,
+                    installed_id,
                     backup,
                     created_dirs,
                 } => {
-                    let _ = fs::remove_file(&dst);
+                    let removed = if matches_installed_id(&dst, installed_id) {
+                        fs::remove_file(&dst).is_ok()
+                    } else {
+                        dst.symlink_metadata().is_err()
+                    };
+                    rollback_clean &= removed;
                     if let Some(b) = backup {
-                        let _ = fs::rename(&b, &dst);
+                        if removed && dst.symlink_metadata().is_err() {
+                            rollback_clean &= fs::rename(&b, &dst).is_ok();
+                        } else {
+                            rollback_clean = false;
+                        }
                     }
                     for dir in created_dirs.into_iter().rev() {
                         let _ = fs::remove_dir(dir);
@@ -1049,29 +1175,22 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
                 }
                 ApplyJournalEntry::Deleted { dst, backup } => {
                     if dst.symlink_metadata().is_err() {
-                        let _ = fs::rename(&backup, &dst);
+                        rollback_clean &= fs::rename(&backup, &dst).is_ok();
+                    } else {
+                        rollback_clean = false;
                     }
                 }
             }
         }
+        if !rollback_clean {
+            let recovery = backup_dir.keep();
+            return Err(LitError::io(format!(
+                "{err}; rollback encountered concurrent edits; backups retained at {}",
+                recovery.display()
+            )));
+        }
         return Err(err);
     }
-
-    // Advance authoritative baseline to the promoted sandbox snapshot so repeated
-    // diffs show "no changes" without deleting subsequent source edits.
-    let new_manifest_bytes = serde_json::to_vec_pretty(&plan.sb_entries)
-        .map_err(|e| LitError::io(format!("failed to serialize updated manifest: {e}")))?;
-    let canon_repo = repo_root
-        .canonicalize()
-        .map_err(|e| LitError::io(format!("cannot resolve repository path: {e}")))?;
-    let manifest_path = sandbox_manifest_path(&canon_repo, &name);
-    let mut tmp = tempfile::NamedTempFile::new_in(sandbox_meta_dir(&canon_repo))
-        .map_err(|e| LitError::io(format!("failed to stage updated manifest: {e}")))?;
-    tmp.write_all(&new_manifest_bytes)
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|e| LitError::io(format!("failed to write updated manifest: {e}")))?;
-    tmp.persist(&manifest_path)
-        .map_err(|e| LitError::io(format!("failed to persist updated manifest: {}", e.error)))?;
 
     let message = if applied_lines.is_empty() {
         "no changes to apply".into()
@@ -1096,14 +1215,56 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn capture_file_id(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        path.symlink_metadata().ok().map(|m| FileIdentity {
+            dev: m.dev(),
+            ino: m.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn matches_installed_id(path: &Path, expected: Option<FileIdentity>) -> bool {
+    let Some(exp) = expected else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        path.symlink_metadata()
+            .is_ok_and(|m| m.dev() == exp.dev && m.ino() == exp.ino)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, exp);
+        false
+    }
+}
+
 enum ApplyJournalEntry {
     Added {
         dst: PathBuf,
+        installed_id: Option<FileIdentity>,
         created_dirs: Vec<PathBuf>,
-        _seq: usize,
     },
     Replaced {
         dst: PathBuf,
+        installed_id: Option<FileIdentity>,
         backup: Option<PathBuf>,
         created_dirs: Vec<PathBuf>,
     },
@@ -1583,8 +1744,10 @@ fn ensure_no_symlink_parents(root: &Path, rel: &Path) -> Result<(), LitError> {
 fn validate_sandbox_source_entry(
     sb_path: &Path,
     rel: &Path,
-    sb_root: &Path,
+    _sb_root: &Path,
     source_root: &Path,
+    sb_entries: &BTreeMap<PathBuf, TreeEntry>,
+    deleted_set: &BTreeSet<&PathBuf>,
 ) -> Result<(), LitError> {
     let meta = sb_path
         .symlink_metadata()
@@ -1608,7 +1771,13 @@ fn validate_sandbox_source_entry(
     if meta.is_symlink() {
         let link_target = fs::read_link(sb_path)
             .map_err(|e| LitError::io(format!("read_link {}: {e}", sb_path.display())))?;
-        if symlink_chain_escapes_root(rel.parent(), &link_target, sb_root, source_root) {
+        if symlink_chain_escapes_merged(
+            rel.parent(),
+            &link_target,
+            source_root,
+            sb_entries,
+            deleted_set,
+        ) {
             return Err(LitError::with_code(
                 ErrorCode::InvalidInput,
                 format!(
@@ -1627,82 +1796,109 @@ fn validate_sandbox_source_entry(
 
 #[cfg(test)]
 fn symlink_escapes_root(rel_parent: Option<&Path>, link_target: &Path) -> bool {
-    normalize_within_root(rel_parent, link_target).is_none()
-}
-
-fn normalize_within_root(rel_parent: Option<&Path>, link_target: &Path) -> Option<PathBuf> {
-    if link_target.is_absolute() {
-        return None;
-    }
-    let mut stack: Vec<std::ffi::OsString> = Vec::new();
-    if let Some(parent) = rel_parent {
-        for part in parent.components() {
-            if let Component::Normal(name) = part {
-                stack.push(name.to_os_string());
+    let mut cur = Vec::new();
+    if let Some(p) = rel_parent {
+        for c in p.components() {
+            if let Component::Normal(n) = c {
+                cur.push(n.to_os_string());
             }
         }
     }
-    for part in link_target.components() {
-        match part {
-            Component::Normal(name) => {
-                if is_forbidden_vcs_name(name) {
-                    return None;
+    for c in link_target.components() {
+        match c {
+            Component::Normal(n) => {
+                if is_forbidden_vcs_name(n) {
+                    return true;
                 }
-                stack.push(name.to_os_string());
+                cur.push(n.to_os_string());
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                stack.pop()?;
+                if cur.pop().is_none() {
+                    return true;
+                }
             }
-            Component::RootDir | Component::Prefix(_) => return None,
+            Component::RootDir | Component::Prefix(_) => return true,
         }
     }
-    let mut resolved = PathBuf::new();
-    for part in stack {
-        resolved.push(part);
-    }
-    Some(resolved)
+    false
 }
 
-/// Follow indirect/chained symlinks step-by-step across both the sandbox tree
-/// and destination source tree, ensuring no hop or intermediate component
-/// escapes the root or enters `.lit`/`.git`.
-fn symlink_chain_escapes_root(
+/// Component-by-component POSIX-ordered symlink chain resolution against the
+/// exact post-apply merged tree (`sb_entries` overrides `source_root`, minus
+/// `deleted_set`). Fails closed on escapes, VCS metadata, loops, or I/O errors.
+fn symlink_chain_escapes_merged(
     rel_parent: Option<&Path>,
     initial_target: &Path,
-    sb_root: &Path,
     source_root: &Path,
+    sb_entries: &BTreeMap<PathBuf, TreeEntry>,
+    deleted_set: &BTreeSet<&PathBuf>,
 ) -> bool {
-    let mut hops = 0usize;
-    let mut pending: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur: Vec<std::ffi::OsString> = Vec::new();
+    use std::collections::VecDeque;
 
-    let Some(first_resolved) = normalize_within_root(rel_parent, initial_target) else {
+    if initial_target.is_absolute() {
         return true;
-    };
-    for c in first_resolved.components() {
-        if let Component::Normal(n) = c {
-            pending.push(n.to_os_string());
+    }
+    let mut cur: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(parent) = rel_parent {
+        for c in parent.components() {
+            match c {
+                Component::Normal(n) => {
+                    if is_forbidden_vcs_name(n) {
+                        return true;
+                    }
+                    cur.push(n.to_os_string());
+                }
+                _ => return true,
+            }
         }
     }
-    pending.reverse();
+    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+    for c in initial_target.components() {
+        match c {
+            Component::Normal(n) => pending.push_back(n.to_os_string()),
+            Component::CurDir => pending.push_back(".".into()),
+            Component::ParentDir => pending.push_back("..".into()),
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
 
-    while let Some(part) = pending.pop() {
-        if is_forbidden_vcs_name(&part) {
+    let mut hops = 0usize;
+    while let Some(token) = pending.pop_front() {
+        if token == "." {
+            continue;
+        }
+        if token == ".." {
+            if cur.pop().is_none() {
+                return true;
+            }
+            continue;
+        }
+        if is_forbidden_vcs_name(&token) {
             return true;
         }
-        cur.push(part);
+        cur.push(token);
         let rel_cur: PathBuf = cur.iter().collect();
 
-        // Check if this prefix is a symlink in either the sandbox or the source tree.
-        let link_in_sb = sb_root.join(&rel_cur);
-        let link_in_src = source_root.join(&rel_cur);
-        let next_link = if link_in_sb.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-            fs::read_link(&link_in_sb).ok()
-        } else if link_in_src.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-            fs::read_link(&link_in_src).ok()
-        } else {
+        // Determine symlink target in the exact post-apply merged tree.
+        let next_link: Option<PathBuf> = if let Some(entry) = sb_entries.get(&rel_cur) {
+            match entry {
+                TreeEntry::Symlink { target } => Some(PathBuf::from(target)),
+                TreeEntry::File { .. } => None,
+            }
+        } else if deleted_set.contains(&rel_cur) {
             None
+        } else {
+            let src_path = source_root.join(&rel_cur);
+            match src_path.symlink_metadata() {
+                Ok(meta) if meta.is_symlink() => match fs::read_link(&src_path) {
+                    Ok(t) => Some(t),
+                    Err(_) => return true, // fail closed on inspection error
+                },
+                Ok(_) => None,
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(_) => return true, // fail closed on inspection error
+            }
         };
 
         if let Some(target) = next_link {
@@ -1710,22 +1906,20 @@ fn symlink_chain_escapes_root(
             if hops > MAX_SYMLINK_HOPS || target.is_absolute() {
                 return true;
             }
-            // Pop the symlink filename itself before resolving its target relative to parent.
+            // Pop the symlink itself and prepend its raw target components.
             cur.pop();
-            let parent_rel: PathBuf = cur.iter().collect();
-            let Some(next_rel) = normalize_within_root(Some(&parent_rel), &target) else {
-                return true;
-            };
-            cur.clear();
-            let mut extra: Vec<std::ffi::OsString> = next_rel
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(n) => Some(n.to_os_string()),
-                    _ => None,
-                })
-                .collect();
-            extra.reverse();
-            pending.extend(extra);
+            let mut prep: Vec<std::ffi::OsString> = Vec::new();
+            for c in target.components() {
+                match c {
+                    Component::Normal(n) => prep.push(n.to_os_string()),
+                    Component::CurDir => prep.push(".".into()),
+                    Component::ParentDir => prep.push("..".into()),
+                    Component::RootDir | Component::Prefix(_) => return true,
+                }
+            }
+            for item in prep.into_iter().rev() {
+                pending.push_front(item);
+            }
         }
     }
     false
@@ -1772,11 +1966,20 @@ fn create_real_parents(root: &Path, rel: &Path) -> Result<Vec<PathBuf>, LitError
     Ok(created)
 }
 
-fn apply_entry_create_new(
+fn apply_entry_create_new_verified(
+    source_root: &Path,
+    rel: &Path,
     sb_path: &Path,
     dst_path: &Path,
     expected: &TreeEntry,
-) -> Result<(), LitError> {
+) -> Result<Option<FileIdentity>, LitError> {
+    // Hold parent dir FD with O_NOFOLLOW on every component on Unix to eliminate
+    // directory-replacement TOCTOU races between preflight and mutation.
+    #[cfg(unix)]
+    let _parent_fd = open_parent_dir_nofollow(source_root, rel)?;
+    #[cfg(not(unix))]
+    let _ = (source_root, rel);
+
     match expected {
         TreeEntry::Symlink { target } => {
             let actual = fs::read_link(sb_path)
@@ -1790,7 +1993,8 @@ fn apply_entry_create_new(
                     ),
                 ));
             }
-            create_symlink(&actual, dst_path, sb_path)
+            create_symlink(&actual, dst_path, sb_path)?;
+            Ok(capture_file_id(dst_path))
         }
         TreeEntry::File {
             sha256,
@@ -1849,9 +2053,66 @@ fn apply_entry_create_new(
                     format!("sandbox file '{}' changed during apply", sb_path.display()),
                 ));
             }
-            Ok(())
+            Ok(capture_file_id(dst_path))
         }
     }
+}
+
+#[cfg(unix)]
+fn open_parent_dir_nofollow(root: &Path, rel: &Path) -> Result<std::os::fd::OwnedFd, LitError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let root_c = CString::new(root.as_os_str().as_bytes())
+        .map_err(|e| LitError::with_code(ErrorCode::InvalidInput, format!("invalid root: {e}")))?;
+    let mut cur_fd = unsafe {
+        let fd = libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(LitError::io(format!(
+                "open root directory '{}': {}",
+                root.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    if let Some(parent) = rel.parent() {
+        for component in parent.components() {
+            let Component::Normal(name) = component else {
+                return Err(LitError::with_code(
+                    ErrorCode::InvalidInput,
+                    format!("invalid parent component in '{}'", rel.display()),
+                ));
+            };
+            let name_c = CString::new(name.as_bytes()).map_err(|e| {
+                LitError::with_code(ErrorCode::InvalidInput, format!("invalid path name: {e}"))
+            })?;
+            let next_fd = unsafe {
+                let fd = libc::openat(
+                    cur_fd.as_raw_fd(),
+                    name_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                );
+                if fd < 0 {
+                    return Err(LitError::with_code(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "parent directory component '{}' changed or is not a real directory: {}",
+                            name.to_string_lossy(),
+                            io::Error::last_os_error()
+                        ),
+                    ));
+                }
+                OwnedFd::from_raw_fd(fd)
+            };
+            cur_fd = next_fd;
+        }
+    }
+    Ok(cur_fd)
 }
 
 // ── strict mode helpers ────────────────────────────────────────────
@@ -1987,7 +2248,7 @@ fn execute_strict(
     let outcome = run_command_with_timeout(&mut command, options.timeout_secs, true)
         .map_err(|e| LitError::SandboxUnavailable(format!("Cannot start macOS Seatbelt: {e}")))?;
     let verified = if outcome.timed_out {
-        strip_strict_ready_if_present(outcome)
+        verified_timeout_outcome(outcome, "macOS Seatbelt")?
     } else {
         strict_output_outcome(outcome, "macOS Seatbelt")?
     };
@@ -1997,16 +2258,22 @@ fn execute_strict(
         "filesystem-isolation".into(),
         "network-deny".into(),
     ];
+    let mut unenforced = Vec::new();
     if options.timeout_secs.is_some() {
         enforced.push("timeout".into());
     }
     if options.max_pids.is_some() {
-        enforced.push("pid-limit-per-uid-rlimit-nproc".into());
+        // SAFETY: geteuid() is always safe and side-effect free.
+        if unsafe { libc::geteuid() } == 0 {
+            unenforced.push("pid-limit (RLIMIT_NPROC exempt for euid 0)".into());
+        } else {
+            enforced.push("pid-limit-per-uid-rlimit-nproc".into());
+        }
     }
     Ok(StrictOutcome {
         output: verified,
         controls_enforced: enforced,
-        controls_unenforced: Vec::new(),
+        controls_unenforced: unenforced,
     })
 }
 
@@ -2017,11 +2284,17 @@ fn execute_strict(
         any(target_arch = "aarch64", target_arch = "x86_64")
     )
 ))]
-fn strip_strict_ready_if_present(mut result: CommandOutcome) -> CommandOutcome {
-    if result.stdout.starts_with(STRICT_READY) {
-        result.stdout.drain(..STRICT_READY.len());
+fn verified_timeout_outcome(
+    mut result: CommandOutcome,
+    backend: &str,
+) -> Result<CommandOutcome, LitError> {
+    if !result.stdout.starts_with(STRICT_READY) {
+        return Err(LitError::SandboxUnavailable(format!(
+            "{backend} timed out during sandbox setup before readiness marker"
+        )));
     }
-    result
+    result.stdout.drain(..STRICT_READY.len());
+    Ok(result)
 }
 
 #[cfg(any(
@@ -2324,17 +2597,42 @@ mod tests {
             fs::create_dir_all(&sb).unwrap();
             fs::create_dir_all(&src).unwrap();
             // Indirect chain: sb/a -> b, src/b -> ../outside
-            std::os::unix::fs::symlink("b", sb.join("a")).unwrap();
+            let mut sb_entries = BTreeMap::new();
+            sb_entries.insert(
+                PathBuf::from("a"),
+                TreeEntry::Symlink { target: "b".into() },
+            );
+            let deleted = BTreeSet::new();
             std::os::unix::fs::symlink("../outside", src.join("b")).unwrap();
-            assert!(symlink_chain_escapes_root(None, Path::new("a"), &sb, &src));
+            assert!(symlink_chain_escapes_merged(
+                None,
+                Path::new("b"),
+                &src,
+                &sb_entries,
+                &deleted
+            ));
             // Safe chain: sb/ok -> real, src/real is regular file
             fs::write(src.join("real"), "data").unwrap();
-            std::os::unix::fs::symlink("real", sb.join("ok")).unwrap();
-            assert!(!symlink_chain_escapes_root(
+            assert!(!symlink_chain_escapes_merged(
                 None,
-                Path::new("ok"),
-                &sb,
-                &src
+                Path::new("real"),
+                &src,
+                &sb_entries,
+                &deleted
+            ));
+            // POSIX-order `..` resolution: `dir/up -> ..` then `dir/up/../escape` escapes root!
+            sb_entries.insert(
+                PathBuf::from("dir/up"),
+                TreeEntry::Symlink {
+                    target: "..".into(),
+                },
+            );
+            assert!(symlink_chain_escapes_merged(
+                None,
+                Path::new("dir/up/../escape"),
+                &src,
+                &sb_entries,
+                &deleted
             ));
         }
     }

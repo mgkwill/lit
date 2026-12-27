@@ -28,6 +28,8 @@ const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -105,6 +107,12 @@ struct StartupInfoW {
 }
 
 #[repr(C)]
+struct StartupInfoExW {
+    startup_info: StartupInfoW,
+    lp_attribute_list: *mut c_void,
+}
+
+#[repr(C)]
 #[derive(Default)]
 struct ProcessInformation {
     h_process: *mut c_void,
@@ -160,6 +168,22 @@ extern "system" {
     fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
     fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+    fn InitializeProcThreadAttributeList(
+        lp_attribute_list: *mut c_void,
+        dw_attribute_count: u32,
+        dw_flags: u32,
+        lp_size: *mut usize,
+    ) -> i32;
+    fn UpdateProcThreadAttribute(
+        lp_attribute_list: *mut c_void,
+        dw_flags: u32,
+        attribute: usize,
+        lp_value: *const c_void,
+        cb_size: usize,
+        lp_previous_value: *mut c_void,
+        lp_return_size: *mut usize,
+    ) -> i32;
+    fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
     fn ReadFile(
         h_file: *mut c_void,
         lp_buffer: *mut c_void,
@@ -349,8 +373,8 @@ pub(super) fn execute_with_job_object(
     let env_block = build_env_block(env);
     let cwd = to_wide_null(sb_dir.as_os_str());
 
-    let mut startup = StartupInfoW {
-        cb: std::mem::size_of::<StartupInfoW>() as u32,
+    let startup_base = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoExW>() as u32,
         lp_reserved: std::ptr::null_mut(),
         lp_desktop: std::ptr::null_mut(),
         lp_title: std::ptr::null_mut(),
@@ -369,21 +393,75 @@ pub(super) fn execute_with_job_object(
         h_std_output: stdout_write.raw(),
         h_std_error: stderr_write.raw(),
     };
+
+    // Restrict inherited handles strictly to [nul_in, stdout_write, stderr_write]
+    // so no stray inheritable handle can cross into the sandbox child.
+    let mut handle_list = [nul_in.raw(), stdout_write.raw(), stderr_write.raw()];
+    let mut attr_size = 0usize;
+    unsafe {
+        let _ = InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+    }
+    if attr_size == 0 {
+        return Err(LitError::io(format!(
+            "failed to query ProcThreadAttributeList size: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let mut attr_buf = vec![0u64; attr_size.div_ceil(8)];
+    let attr_ptr = attr_buf.as_mut_ptr().cast::<c_void>();
+    if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) } == 0 {
+        return Err(LitError::io(format!(
+            "failed to initialize ProcThreadAttributeList: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    struct AttrListGuard(*mut c_void);
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            unsafe { DeleteProcThreadAttributeList(self.0) };
+        }
+    }
+    let _attr_guard = AttrListGuard(attr_ptr);
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attr_ptr,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handle_list.as_mut_ptr().cast(),
+            std::mem::size_of_val(&handle_list),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(LitError::io(format!(
+            "failed to set PROC_THREAD_ATTRIBUTE_HANDLE_LIST: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let mut startup = StartupInfoExW {
+        startup_info: startup_base,
+        lp_attribute_list: attr_ptr,
+    };
     let mut pi = ProcessInformation::default();
 
-    // SAFETY: Buffers are NUL-terminated UTF-16 (env block double-NUL terminated)
-    // and live for the entire CreateProcessW call.
+    // SAFETY: Buffers are NUL-terminated UTF-16 (env block double-NUL terminated),
+    // StartupInfoExW carries the explicit handle allowlist, and all pointers stay
+    // live for the entire CreateProcessW call.
     let created = unsafe {
         CreateProcessW(
             std::ptr::null(),
             command_line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            1, // inherit only handles marked inheritable (NUL stdin + stdout/stderr writes)
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            1, // constrained by PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+            CREATE_SUSPENDED
+                | CREATE_UNICODE_ENVIRONMENT
+                | CREATE_NO_WINDOW
+                | EXTENDED_STARTUPINFO_PRESENT,
             env_block.as_ptr().cast(),
             cwd.as_ptr(),
-            &mut startup,
+            &mut startup.startup_info,
             &mut pi,
         )
     };
@@ -489,12 +567,11 @@ pub(super) fn execute_with_job_object(
         -1
     };
 
-    let stdout = stdout_rx
-        .recv_timeout(Duration::from_millis(500))
-        .unwrap_or_default();
-    let stderr = stderr_rx
-        .recv_timeout(Duration::from_millis(500))
-        .unwrap_or_default();
+    let stdout_res = stdout_rx.recv_timeout(Duration::from_millis(500));
+    let stderr_res = stderr_rx.recv_timeout(Duration::from_millis(500));
+    let output_complete = stdout_res.is_ok() && stderr_res.is_ok();
+    let stdout = stdout_res.unwrap_or_default();
+    let stderr = stderr_res.unwrap_or_default();
     drop(job);
 
     Ok(super::CommandOutcome {
@@ -502,6 +579,7 @@ pub(super) fn execute_with_job_object(
         stderr,
         exit_code,
         timed_out,
+        output_complete,
     })
 }
 

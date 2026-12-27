@@ -108,9 +108,21 @@ fn migrate(source: &Path, destination: &Path) -> Result<Response, LitError> {
 
     let receipt = fingerprint(&source)?;
     let intent = serde_json::to_vec(&receipt).map_err(|error| LitError::io(error.to_string()))?;
+    let legacy_intent = if source
+        .join(".lit/index.cache")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+    {
+        Some(
+            serde_json::to_vec(&fingerprint_with_cache(&source, true)?)
+                .map_err(|error| LitError::io(error.to_string()))?,
+        )
+    } else {
+        None
+    };
     let stage = parent.join(format!(".lit-migration-{}", path_digest(&destination)));
     separate(&source, &stage)?;
-    prepare_stage(&stage, &intent)?;
+    prepare_stage(&stage, &intent, legacy_intent.as_deref())?;
     let copy = stage.join("repository");
 
     // A previous process can leave a partial copy. Rebuild it from the pinned
@@ -275,7 +287,11 @@ fn fingerprint_with_cache(source: &Path, include_index_cache: bool) -> Result<Re
     })
 }
 
-fn prepare_stage(stage: &Path, intent: &[u8]) -> Result<(), LitError> {
+fn prepare_stage(
+    stage: &Path,
+    intent: &[u8],
+    legacy_intent: Option<&[u8]>,
+) -> Result<(), LitError> {
     let meta = match stage.symlink_metadata() {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -299,11 +315,13 @@ fn prepare_stage(stage: &Path, intent: &[u8]) -> Result<(), LitError> {
         ));
     }
 
+    let max_len = legacy_intent.map_or(intent.len(), |l| intent.len().max(l.len()));
     let mut saved = Vec::new();
     open_regular(&stage.join("intent.json"))?
-        .take(intent.len() as u64 + 1)
+        .take(max_len as u64 + 1)
         .read_to_end(&mut saved)?;
-    if saved != intent {
+    let matches_legacy = legacy_intent.is_some_and(|l| saved == l);
+    if saved != intent && !matches_legacy {
         return Err(LitError::repository(format!(
             "Staged migration has a different source snapshot. Preserve the staged data at {}.",
             stage.display()
