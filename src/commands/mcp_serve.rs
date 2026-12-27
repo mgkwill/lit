@@ -1,8 +1,9 @@
 use crate::commands;
 use crate::commands::serve::{
-    is_authorized_request, json_content_type, normalize_allowed_origins, read_bounded_body,
-    run_cli_data_in, sanitize_error_message, validate_origin_request, BodyReadError, BoundedPool,
-    RateLimiter, RepoRegistry, DEFAULT_COMMAND_TIMEOUT, MAX_BODY_SIZE,
+    install_shutdown_signal_handlers, is_authorized_request, json_content_type,
+    normalize_allowed_origins, read_bounded_body, run_cli_data_in, sanitize_error_message,
+    shutdown_signal_received, validate_origin_request, BodyReadError, BoundedPool, RateLimiter,
+    RepoRegistry, DEFAULT_COMMAND_TIMEOUT, MAX_BODY_SIZE,
 };
 use crate::context::RepoContext;
 use crate::errors::{ErrorCode, LitError};
@@ -313,7 +314,8 @@ fn run_sse_job(job: SseJob) {
                 if idle >= SSE_IDLE_TIMEOUT
                     || Instant::now().duration_since(started_at) >= SSE_IDLE_TIMEOUT * 2
                 {
-                    state.closed = true;
+                    // End only this stream on idle timeout; leave the shared session
+                    // queue open so the client can reconnect with GET later.
                     break;
                 }
                 let Ok((mut state, timeout)) = cvar.wait_timeout(state, SSE_KEEPALIVE_INTERVAL)
@@ -347,16 +349,16 @@ fn run_sse_job(job: SseJob) {
     let _ = job.guard;
 }
 
-/// Shared state across HTTP dispatch, tool execution, and SSE pools.
-struct McpState {
+/// Immutable/session state shared with worker threads.
+/// Deliberately does NOT own `tool_pool` or `sse_pool` so no worker can hold
+/// the last reference to its own pool and attempt a self-join during shutdown.
+struct McpShared {
     registry: RepoRegistry,
     token: Option<String>,
     allowed_origins: Vec<String>,
     sessions: Mutex<SessionStore>,
     shutdown: Arc<AtomicBool>,
     active_sse: Arc<AtomicUsize>,
-    tool_pool: BoundedPool<ToolJob>,
-    sse_pool: BoundedPool<SseJob>,
 }
 
 struct ToolJob {
@@ -365,7 +367,7 @@ struct ToolJob {
     mode: ProtocolMode,
     header_repo: Option<String>,
     session_id: Option<String>,
-    state: Arc<McpState>,
+    shared: Arc<McpShared>,
 }
 
 struct SseJob {
@@ -379,7 +381,7 @@ struct SseJob {
 #[cfg(test)]
 pub(crate) struct McpServerHandle {
     pub(crate) addr: String,
-    state: Arc<McpState>,
+    shared: Arc<McpShared>,
     server: Arc<Server>,
     join: Option<JoinHandle<Result<McpServeResponse, LitError>>>,
 }
@@ -387,19 +389,19 @@ pub(crate) struct McpServerHandle {
 #[cfg(test)]
 impl McpServerHandle {
     pub(crate) fn push_sse_event(&self, session_id: &str, event: String) -> bool {
-        self.state
+        self.shared
             .sessions
             .lock()
             .is_ok_and(|mut s| s.push_event(session_id, event))
     }
 
     pub(crate) fn active_sse_streams(&self) -> usize {
-        self.state.active_sse.load(Ordering::SeqCst)
+        self.shared.active_sse.load(Ordering::SeqCst)
     }
 
     pub(crate) fn stop(mut self) {
-        self.state.shutdown.store(true, Ordering::SeqCst);
-        if let Ok(mut sessions) = self.state.sessions.lock() {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut sessions) = self.shared.sessions.lock() {
             sessions.notify_all();
             sessions.close_all();
         }
@@ -416,7 +418,7 @@ pub fn execute_stdio() -> Result<McpServeResponse, LitError> {
 }
 
 pub fn execute_stdio_with_options(repos: Vec<String>) -> Result<McpServeResponse, LitError> {
-    let registry = RepoRegistry::from_specs(&repos, None)?;
+    let registry = RepoRegistry::from_specs_optional(&repos)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     let mut active_mode = ProtocolMode::Legacy2024;
@@ -456,7 +458,7 @@ pub fn execute_http_with_options(
     repos: Vec<String>,
     allowed_origins: Vec<String>,
 ) -> Result<McpServeResponse, LitError> {
-    let registry = RepoRegistry::from_specs(&repos, None)?;
+    let registry = RepoRegistry::from_specs_optional(&repos)?;
     let origins = normalize_allowed_origins(&allowed_origins)?;
     let bind_addr = format!("127.0.0.1:{}", port);
     let server = Arc::new(
@@ -474,8 +476,8 @@ pub fn execute_http_with_options(
     }
     eprintln!("Press Ctrl+C to stop");
 
-    let state = build_state(registry, token, origins);
-    serve_mcp_loop(server, state)
+    let shared = build_shared(registry, token, origins);
+    serve_mcp_loop(server, shared)
 }
 
 #[cfg(test)]
@@ -492,60 +494,76 @@ pub(crate) fn start_http_server(
             .map_err(|e| format!("Failed to start MCP HTTP server on {}: {}", bind_addr, e))?,
     );
     let addr = server.server_addr().to_string();
-    let state = build_state(registry, token, origins);
+    let shared = build_shared(registry, token, origins);
     let server_clone = Arc::clone(&server);
-    let state_clone = Arc::clone(&state);
-    let join = thread::spawn(move || serve_mcp_loop(server_clone, state_clone));
+    let shared_clone = Arc::clone(&shared);
+    let join = thread::spawn(move || serve_mcp_loop(server_clone, shared_clone));
     Ok(McpServerHandle {
         addr,
-        state,
+        shared,
         server,
         join: Some(join),
     })
 }
 
-fn build_state(
+fn build_shared(
     registry: RepoRegistry,
     token: Option<String>,
     allowed_origins: Vec<String>,
-) -> Arc<McpState> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let active_sse = Arc::new(AtomicUsize::new(0));
-    let tool_pool = BoundedPool::new(
-        "lit-mcp-tool",
-        MCP_TOOL_WORKERS,
-        MCP_TOOL_QUEUE,
-        run_tool_job,
-    );
-    let sse_pool = BoundedPool::new("lit-mcp-sse", MCP_SSE_WORKERS, MCP_SSE_WORKERS, run_sse_job);
-    Arc::new(McpState {
+) -> Arc<McpShared> {
+    Arc::new(McpShared {
         registry,
         token,
         allowed_origins,
         sessions: Mutex::new(SessionStore::new()),
-        shutdown,
-        active_sse,
-        tool_pool,
-        sse_pool,
+        shutdown: Arc::new(AtomicBool::new(false)),
+        active_sse: Arc::new(AtomicUsize::new(0)),
     })
 }
 
-fn serve_mcp_loop(server: Arc<Server>, state: Arc<McpState>) -> Result<McpServeResponse, LitError> {
+fn serve_mcp_loop(
+    server: Arc<Server>,
+    shared: Arc<McpShared>,
+) -> Result<McpServeResponse, LitError> {
+    install_shutdown_signal_handlers();
     let rate_limiter = Arc::new(Mutex::new(RateLimiter::new()));
+    // Supervisor exclusively owns all three worker pools; workers hold only `Arc<McpShared>`.
+    let tool_pool = Arc::new(BoundedPool::new(
+        "lit-mcp-tool",
+        MCP_TOOL_WORKERS,
+        MCP_TOOL_QUEUE,
+        run_tool_job,
+    ));
+    let sse_pool = Arc::new(BoundedPool::new(
+        "lit-mcp-sse",
+        MCP_SSE_WORKERS,
+        MCP_SSE_WORKERS,
+        run_sse_job,
+    ));
     let http_pool = {
-        let state = Arc::clone(&state);
+        let shared = Arc::clone(&shared);
+        let tool_pool = Arc::clone(&tool_pool);
+        let sse_pool = Arc::clone(&sse_pool);
         BoundedPool::new(
             "lit-mcp-http",
             MCP_HTTP_WORKERS,
             MCP_HTTP_QUEUE,
             move |request: tiny_http::Request| {
-                handle_http_dispatch(request, &state);
+                handle_http_dispatch(request, &shared, &tool_pool, &sse_pool);
             },
         )
     };
 
-    for request in server.incoming_requests() {
-        if state.shutdown.load(Ordering::SeqCst) {
+    loop {
+        if shared.shutdown.load(Ordering::SeqCst) || shutdown_signal_received() {
+            break;
+        }
+        let request = match server.recv_timeout(Duration::from_millis(200)) {
+            Ok(Some(req)) => req,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
+        if shared.shutdown.load(Ordering::SeqCst) || shutdown_signal_received() {
             respond_json(
                 request,
                 503,
@@ -570,7 +588,7 @@ fn serve_mcp_loop(server: Arc<Server>, state: Arc<McpState>) -> Result<McpServeR
         }
 
         // Origin validation (defends against cross-site browser POSTs & DNS rebinding)
-        if !validate_origin_request(&request, &state.allowed_origins) {
+        if !validate_origin_request(&request, &shared.allowed_origins) {
             respond_json(
                 request,
                 403,
@@ -581,7 +599,7 @@ fn serve_mcp_loop(server: Arc<Server>, state: Arc<McpState>) -> Result<McpServeR
         }
 
         // Optional bearer token authentication (constant-time SHA-256 compare)
-        if !is_authorized_request(&request, state.token.as_deref()) {
+        if !is_authorized_request(&request, shared.token.as_deref()) {
             respond_json(
                 request,
                 401,
@@ -605,13 +623,15 @@ fn serve_mcp_loop(server: Arc<Server>, state: Arc<McpState>) -> Result<McpServeR
         }
     }
 
-    // Wake and close any active SSE streams so SSE pool joins promptly.
-    state.shutdown.store(true, Ordering::SeqCst);
-    if let Ok(mut sessions) = state.sessions.lock() {
+    // Supervisor stops admission, wakes/closes SSE streams, then joins all pools in order.
+    shared.shutdown.store(true, Ordering::SeqCst);
+    if let Ok(mut sessions) = shared.sessions.lock() {
         sessions.notify_all();
         sessions.close_all();
     }
     drop(http_pool);
+    drop(tool_pool);
+    drop(sse_pool);
 
     Ok(McpServeResponse {
         transport: "http".to_string(),
@@ -619,12 +639,21 @@ fn serve_mcp_loop(server: Arc<Server>, state: Arc<McpState>) -> Result<McpServeR
     })
 }
 
-fn get_header_value(request: &tiny_http::Request, name: &str) -> Option<String> {
-    request
+fn get_unique_header_value(request: &tiny_http::Request, name: &str) -> Result<Option<String>, ()> {
+    let mut matches = request
         .headers()
         .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().trim().to_string())
+        .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().trim().to_string());
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(());
+    }
+    Ok(first)
+}
+
+fn get_header_value(request: &tiny_http::Request, name: &str) -> Option<String> {
+    get_unique_header_value(request, name).ok().flatten()
 }
 
 fn respond_json(request: tiny_http::Request, status: u16, body: &str, session_id: Option<&str>) {
@@ -639,7 +668,12 @@ fn respond_json(request: tiny_http::Request, status: u16, body: &str, session_id
     let _ = request.respond(resp);
 }
 
-fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) {
+fn handle_http_dispatch(
+    mut request: tiny_http::Request,
+    shared: &Arc<McpShared>,
+    tool_pool: &BoundedPool<ToolJob>,
+    sse_pool: &BoundedPool<SseJob>,
+) {
     let method = request.method().clone();
     let path = request
         .url()
@@ -648,16 +682,32 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
         .unwrap_or(request.url())
         .to_string();
     let is_v2_path = path == MCP_V2_PATH || path == "/mcp/v2/";
-    let session_header = get_header_value(&request, "mcp-session-id");
-    let repo_header = get_header_value(&request, "x-lit-repo");
+    let Ok(session_header) = get_unique_header_value(&request, "mcp-session-id") else {
+        respond_json(
+            request,
+            400,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Duplicate Mcp-Session-Id header"}}"#,
+            None,
+        );
+        return;
+    };
+    let Ok(repo_header) = get_unique_header_value(&request, "x-lit-repo") else {
+        respond_json(
+            request,
+            400,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Duplicate X-Lit-Repo header"}}"#,
+            None,
+        );
+        return;
+    };
 
     // Health check endpoint (no session required)
     if method == Method::Get && path == "/health" {
         let body = serde_json::json!({
             "status": "ok",
             "protocolVersions": [PROTOCOL_LEGACY, PROTOCOL_V2],
-            "activeSseStreams": state.active_sse.load(Ordering::SeqCst),
-            "repos": state.registry.list_names(),
+            "activeSseStreams": shared.active_sse.load(Ordering::SeqCst),
+            "repos": shared.registry.list_names(),
         })
         .to_string();
         respond_json(request, 200, &body, None);
@@ -675,7 +725,7 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
             );
             return;
         };
-        let removed = state.sessions.lock().is_ok_and(|mut s| s.remove(sid));
+        let removed = shared.sessions.lock().is_ok_and(|mut s| s.remove(sid));
         if removed {
             let _ = request.respond(Response::empty(204));
         } else {
@@ -689,8 +739,8 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
         return;
     }
 
-    // GET SSE stream for MCP 2025-03-26 Streamable HTTP
-    if method == Method::Get && is_v2_path {
+    // GET SSE stream for MCP 2025-03-26 Streamable HTTP (supported on /mcp/v2 and / when session is v2)
+    if method == Method::Get && (is_v2_path || (path == "/" && session_header.is_some())) {
         if let Some(accept) = get_header_value(&request, "accept") {
             if !accept.contains("text/event-stream") && !accept.contains("*/*") {
                 respond_json(
@@ -711,7 +761,7 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
             );
             return;
         };
-        let queue = state
+        let queue = shared
             .sessions
             .lock()
             .ok()
@@ -726,7 +776,7 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
             return;
         };
 
-        if !try_acquire_sse_slot(&state.active_sse, MCP_SSE_WORKERS) {
+        if !try_acquire_sse_slot(&shared.active_sse, MCP_SSE_WORKERS) {
             let resp = Response::from_string(
                 r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"SSE stream pool saturated"}}"#,
             )
@@ -737,16 +787,16 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
             return;
         }
         let guard = SseStreamGuard {
-            active: Arc::clone(&state.active_sse),
+            active: Arc::clone(&shared.active_sse),
         };
         let job = SseJob {
             request,
             queue,
             session_id: sid,
-            shutdown: Arc::clone(&state.shutdown),
+            shutdown: Arc::clone(&shared.shutdown),
             guard,
         };
-        if let Err(err) = state.sse_pool.try_send(job) {
+        if let Err(err) = sse_pool.try_send(job) {
             let rejected = match err {
                 mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j) => j,
             };
@@ -808,11 +858,53 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
     let is_initialize = rpc.method == "initialize";
     let requested_version = rpc.params.get("protocolVersion").and_then(|v| v.as_str());
 
+    // Validate ID-less notifications before allocating any session.
+    if rpc.id.is_none() {
+        let mode = if is_v2_path || requested_version == Some(PROTOCOL_V2) {
+            ProtocolMode::Streamable2025
+        } else if let Some(sid) = session_header.as_deref() {
+            match shared.sessions.lock().ok().and_then(|mut s| s.touch(sid)) {
+                Some(m) => m,
+                None => {
+                    respond_json(
+                        request,
+                        404,
+                        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Session not found or expired"}}"#,
+                        None,
+                    );
+                    return;
+                }
+            }
+        } else {
+            ProtocolMode::Legacy2024
+        };
+        let status = match mode {
+            ProtocolMode::Legacy2024 => 204,
+            ProtocolMode::Streamable2025 => 202,
+        };
+        let _ = request.respond(Response::empty(status));
+        return;
+    }
+
     // Determine protocol mode & manage session lifecycle
     let (mode, effective_session_id) = if is_initialize {
+        if is_v2_path {
+            if let Some(ver) = requested_version {
+                if ver != PROTOCOL_V2 {
+                    let err = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc.id,
+                        "error": {"code": -32602, "message": format!("Endpoint {MCP_V2_PATH} requires protocolVersion {PROTOCOL_V2}")}
+                    })
+                    .to_string();
+                    respond_json(request, 400, &err, None);
+                    return;
+                }
+            }
+        }
         let wants_v2 = is_v2_path || requested_version == Some(PROTOCOL_V2);
         if wants_v2 {
-            let sid = match state
+            let sid = match shared
                 .sessions
                 .lock()
                 .map_err(|_| LitError::general("Session store poisoned"))
@@ -835,7 +927,7 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
             (ProtocolMode::Legacy2024, None)
         }
     } else if let Some(sid) = session_header.as_deref() {
-        let found = state.sessions.lock().ok().and_then(|mut s| s.touch(sid));
+        let found = shared.sessions.lock().ok().and_then(|mut s| s.touch(sid));
         match found {
             Some(m) => (m, Some(sid.to_string())),
             None => {
@@ -860,33 +952,23 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
         (ProtocolMode::Legacy2024, None)
     };
 
-    // Notifications (no JSON-RPC id)
-    if rpc.id.is_none() {
-        let status = match mode {
-            ProtocolMode::Legacy2024 => 204,
-            ProtocolMode::Streamable2025 => 202,
-        };
-        let _ = request.respond(Response::empty(status));
-        return;
-    }
-
-    // Offload potentially long-running `tools/call` to the dedicated bounded tool pool
-    // so ping/initialize/tools/list/DELETE stay responsive on the HTTP dispatch pool.
-    if rpc.method == "tools/call" {
+    // Offload potentially long-running `tools/call` and `resources/read` to the dedicated
+    // bounded execution pool so ping/initialize/tools/list/DELETE stay responsive.
+    if matches!(rpc.method.as_str(), "tools/call" | "resources/read") {
         let job = ToolJob {
             request,
             rpc,
             mode,
             header_repo: repo_header,
             session_id: effective_session_id,
-            state: Arc::clone(state),
+            shared: Arc::clone(shared),
         };
-        if let Err(err) = state.tool_pool.try_send(job) {
+        if let Err(err) = tool_pool.try_send(job) {
             let rejected = match err {
                 mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j) => j,
             };
             let resp = Response::from_string(
-                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Tool execution pool saturated"}}"#,
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Execution pool saturated"}}"#,
             )
             .with_status_code(StatusCode(503))
             .with_header(json_content_type())
@@ -896,11 +978,11 @@ fn handle_http_dispatch(mut request: tiny_http::Request, state: &Arc<McpState>) 
         return;
     }
 
-    let secrets: Vec<&str> = state.token.as_deref().into_iter().collect();
+    let secrets: Vec<&str> = shared.token.as_deref().into_iter().collect();
     let response = handle_mcp_method(
         &rpc,
         mode,
-        &state.registry,
+        &shared.registry,
         repo_header.as_deref(),
         &secrets,
     );
@@ -923,11 +1005,11 @@ fn try_acquire_sse_slot(active: &AtomicUsize, limit: usize) -> bool {
 }
 
 fn run_tool_job(job: ToolJob) {
-    let secrets: Vec<&str> = job.state.token.as_deref().into_iter().collect();
+    let secrets: Vec<&str> = job.shared.token.as_deref().into_iter().collect();
     let response = handle_mcp_method(
         &job.rpc,
         job.mode,
-        &job.state.registry,
+        &job.shared.registry,
         job.header_repo.as_deref(),
         &secrets,
     );
@@ -1580,20 +1662,28 @@ fn reject_local_filesystem_url(url: &str) -> Result<(), LitError> {
             "Remote URL must not be empty",
         ));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("file:")
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-        || trimmed.starts_with('.')
-        || trimmed.contains(":\\")
-    {
+    let Ok(parsed) = url::Url::parse(trimmed) else {
         return Err(LitError::with_code(
             ErrorCode::InvalidInput,
-            "Arbitrary local filesystem paths are disabled over MCP",
+            "Remote URL must use an explicit approved scheme (https, http, ssh, git+https, git+ssh, or lit)",
         ));
+    };
+    match parsed.scheme() {
+        "https" | "http" | "ssh" | "git+https" | "git+ssh" | "lit" => Ok(()),
+        _ => Err(LitError::with_code(
+            ErrorCode::InvalidInput,
+            "Arbitrary local filesystem URLs and unapproved schemes are disabled over MCP",
+        )),
     }
-    Ok(())
 }
+
+const ALLOWED_CONFIG_SET_KEYS: &[&str] = &[
+    "user.name",
+    "user.email",
+    "commit.template",
+    "diff.algorithm",
+    "merge.strategy",
+];
 
 fn call_tool(
     name: &str,
@@ -1648,8 +1738,26 @@ fn call_tool(
         _ => {}
     }
 
-    let arg_repo = args.get("repo").and_then(|v| v.as_str());
-    let requested_repo = arg_repo.or(header_repo);
+    let arg_repo = match args.get("repo") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(LitError::with_code(
+                ErrorCode::InvalidInput,
+                "Repository selector 'repo' must be a string",
+            ))
+        }
+    };
+    let requested_repo = match (arg_repo, header_repo) {
+        (Some(a), Some(h)) if a != h => {
+            return Err(LitError::with_code(
+                ErrorCode::InvalidInput,
+                "Conflicting repository selectors between argument and X-Lit-Repo header",
+            ))
+        }
+        (Some(a), _) => Some(a),
+        (None, h) => h,
+    };
     let (_, ctx) = registry.resolve(requested_repo)?;
 
     dispatch_tool_in_ctx(name, args, mode, &ctx, secrets)
@@ -1984,19 +2092,14 @@ fn dispatch_tool_in_ctx(
                 .get("url")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LitError::with_code(ErrorCode::InvalidInput, "Missing 'url'"))?;
-            if mode == ProtocolMode::Streamable2025 {
-                reject_local_filesystem_url(url)?;
-                if args.get("directory").and_then(|v| v.as_str()).is_some() {
-                    return Err(LitError::with_code(
-                        ErrorCode::InvalidInput,
-                        "Arbitrary destination directories are disabled for lit_clone over MCP 2025-03-26",
-                    ));
-                }
+            reject_local_filesystem_url(url)?;
+            if args.get("directory").and_then(|v| v.as_str()).is_some() {
+                return Err(LitError::with_code(
+                    ErrorCode::InvalidInput,
+                    "Arbitrary destination directories are disabled for lit_clone over MCP",
+                ));
             }
-            let mut cmd_args = vec!["clone".into(), "--".into(), url.into()];
-            if let Some(dir) = args.get("directory").and_then(|v| v.as_str()) {
-                cmd_args.push(dir.into());
-            }
+            let cmd_args = vec!["clone".into(), "--".into(), url.into()];
             run(&cmd_args, None)
         }
         "lit_stash" => {
@@ -2167,6 +2270,12 @@ fn dispatch_tool_in_ctx(
                     let key = args.get("key").and_then(|v| v.as_str()).ok_or_else(|| {
                         LitError::with_code(ErrorCode::InvalidInput, "Missing 'key'")
                     })?;
+                    if !ALLOWED_CONFIG_SET_KEYS.contains(&key) {
+                        return Err(LitError::with_code(
+                            ErrorCode::AuthFailed,
+                            "Modifying global or security-sensitive configuration keys is disabled over MCP",
+                        ));
+                    }
                     let value = args.get("value").and_then(|v| v.as_str()).ok_or_else(|| {
                         LitError::with_code(ErrorCode::InvalidInput, "Missing 'value'")
                     })?;

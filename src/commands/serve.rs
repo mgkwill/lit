@@ -267,10 +267,98 @@ pub(crate) fn read_bounded_body(
         .map_err(|_| BodyReadError::Invalid("Request body must be valid UTF-8".to_string()))
 }
 
-/// Operator-configured allowlist mapping logical repository IDs to canonical roots.
+/// Async-signal-safe shutdown flag driven by SIGINT/SIGTERM on Unix.
+static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn install_shutdown_signal_handlers() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+pub(crate) fn shutdown_signal_received() -> bool {
+    SIGNAL_SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// Pinned repository directory and metadata identity to defeat symlink swaps.
+#[derive(Debug, Clone)]
+struct RepoEntry {
+    root: PathBuf,
+    meta: PathBuf,
+    #[cfg(unix)]
+    root_id: (u64, u64),
+    #[cfg(unix)]
+    meta_id: (u64, u64),
+}
+
+fn inspect_repo_identity(raw_path: &Path) -> Result<RepoEntry, LitError> {
+    let root = std::fs::canonicalize(raw_path).map_err(|_| {
+        LitError::repository_with_code(ErrorCode::RepoNotFound, "Repository path does not exist")
+    })?;
+    let meta_path = root.join(".lit");
+    let meta_info = std::fs::symlink_metadata(&meta_path).map_err(|_| {
+        LitError::repository_with_code(ErrorCode::RepoNotFound, "Not a Lit repository")
+    })?;
+    if meta_info.file_type().is_symlink() || !meta_info.is_dir() {
+        return Err(LitError::with_code(
+            ErrorCode::AuthFailed,
+            "Repository metadata directory must not be a symlink",
+        ));
+    }
+    let meta_canon = std::fs::canonicalize(&meta_path).map_err(|_| {
+        LitError::repository_with_code(
+            ErrorCode::RepoNotFound,
+            "Repository metadata directory is unavailable",
+        )
+    })?;
+    if meta_canon != meta_path {
+        return Err(LitError::with_code(
+            ErrorCode::AuthFailed,
+            "Repository metadata directory resolves outside repository root",
+        ));
+    }
+    #[cfg(unix)]
+    let (root_id, meta_id) = {
+        use std::os::unix::fs::MetadataExt;
+        let root_info = std::fs::symlink_metadata(&root).map_err(|_| {
+            LitError::repository_with_code(
+                ErrorCode::RepoNotFound,
+                "Repository root is unavailable",
+            )
+        })?;
+        (
+            (root_info.dev(), root_info.ino()),
+            (meta_info.dev(), meta_info.ino()),
+        )
+    };
+    let _ = RepoContext::at(&root)?;
+    Ok(RepoEntry {
+        root,
+        meta: meta_canon,
+        #[cfg(unix)]
+        root_id,
+        #[cfg(unix)]
+        meta_id,
+    })
+}
+
+/// Operator-configured allowlist mapping logical repository IDs to pinned canonical roots.
 #[derive(Debug, Clone)]
 pub(crate) struct RepoRegistry {
-    repos: BTreeMap<String, PathBuf>,
+    repos: BTreeMap<String, RepoEntry>,
     default_name: Option<String>,
 }
 
@@ -288,15 +376,8 @@ impl RepoRegistry {
                 None => find_repo_root()
                     .map_err(|msg| LitError::repository_with_code(ErrorCode::RepoNotFound, msg))?,
             };
-            let canon = std::fs::canonicalize(&root).map_err(|_| {
-                LitError::repository_with_code(
-                    ErrorCode::RepoNotFound,
-                    "Repository path does not exist",
-                )
-            })?;
-            // Validate repository format and accessibility at startup.
-            let _ = RepoContext::at(&canon)?;
-            repos.insert("default".to_string(), canon);
+            let entry = inspect_repo_identity(&root)?;
+            repos.insert("default".to_string(), entry);
             return Ok(Self {
                 repos,
                 default_name: Some("default".to_string()),
@@ -330,14 +411,8 @@ impl RepoRegistry {
                     "Repository path in --repo must not be empty",
                 ));
             }
-            let canon = std::fs::canonicalize(path).map_err(|_| {
-                LitError::repository_with_code(
-                    ErrorCode::RepoNotFound,
-                    "Configured repository path does not exist",
-                )
-            })?;
-            let _ = RepoContext::at(&canon)?;
-            repos.insert(name.to_string(), canon);
+            let entry = inspect_repo_identity(Path::new(path))?;
+            repos.insert(name.to_string(), entry);
         }
 
         let default_name = if repos.contains_key("default") {
@@ -354,20 +429,41 @@ impl RepoRegistry {
         })
     }
 
+    /// Construct a registry allowing MCP servers to start outside a repository
+    /// when `--repo` is not configured. Repo-scoped calls fail lazily with `REPO_NOT_FOUND`.
+    pub(crate) fn from_specs_optional(specs: &[String]) -> Result<Self, LitError> {
+        if !specs.is_empty() {
+            return Self::from_specs(specs, None);
+        }
+        match find_repo_root() {
+            Ok(root) => Self::from_specs(&[], Some(root)),
+            Err(_) => Ok(Self {
+                repos: BTreeMap::new(),
+                default_name: None,
+            }),
+        }
+    }
+
     pub(crate) fn list_names(&self) -> Vec<String> {
         self.repos.keys().cloned().collect()
     }
 
     pub(crate) fn all_roots(&self) -> Vec<PathBuf> {
-        self.repos.values().cloned().collect()
+        self.repos.values().map(|e| e.root.clone()).collect()
     }
 
     /// Resolve a logical repo ID (or default if omitted) into a verified `RepoContext`.
-    /// Rejects arbitrary filesystem paths and unconfigured IDs.
+    /// Rejects arbitrary filesystem paths, unconfigured IDs, and symlinked metadata swaps.
     pub(crate) fn resolve(
         &self,
         requested: Option<&str>,
     ) -> Result<(String, RepoContext), LitError> {
+        if self.repos.is_empty() && requested.is_none() {
+            return Err(LitError::repository_with_code(
+                ErrorCode::RepoNotFound,
+                "Not a Lit repository",
+            ));
+        }
         let name = match requested {
             Some(raw) => {
                 let trimmed = raw.trim();
@@ -386,26 +482,27 @@ impl RepoRegistry {
                 )
             })?,
         };
-        let Some(approved_root) = self.repos.get(name) else {
+        let Some(entry) = self.repos.get(name) else {
             return Err(LitError::with_code(
                 ErrorCode::AuthFailed,
                 "Repository is not authorized",
             ));
         };
-        // Re-canonicalize to defend against post-startup symlink swaps.
-        let current_canon = std::fs::canonicalize(approved_root).map_err(|_| {
-            LitError::repository_with_code(
-                ErrorCode::RepoNotFound,
-                "Authorized repository is unavailable",
-            )
-        })?;
-        if &current_canon != approved_root {
+        let current = inspect_repo_identity(&entry.root)?;
+        if current.root != entry.root || current.meta != entry.meta {
             return Err(LitError::with_code(
                 ErrorCode::AuthFailed,
                 "Authorized repository path changed unexpectedly",
             ));
         }
-        let ctx = RepoContext::at(&current_canon)?;
+        #[cfg(unix)]
+        if current.root_id != entry.root_id || current.meta_id != entry.meta_id {
+            return Err(LitError::with_code(
+                ErrorCode::AuthFailed,
+                "Authorized repository directory identity changed unexpectedly",
+            ));
+        }
+        let ctx = RepoContext::at(&current.root)?;
         Ok((name.to_string(), ctx))
     }
 }
@@ -582,9 +679,80 @@ fn map_error_code(code: &str) -> ErrorCode {
     }
 }
 
+/// Recursively redact configured repo roots, `$HOME`, and secret values from JSON strings.
+pub(crate) fn sanitize_json_value(
+    value: &mut serde_json::Value,
+    roots: &[PathBuf],
+    secrets: &[&str],
+) {
+    let home = dirs::home_dir();
+    sanitize_json_inner(value, roots, home.as_deref(), secrets);
+}
+
+fn sanitize_json_inner(
+    value: &mut serde_json::Value,
+    roots: &[PathBuf],
+    home: Option<&Path>,
+    secrets: &[&str],
+) {
+    match value {
+        serde_json::Value::String(s) => {
+            let mut next = s.clone();
+            for secret in secrets {
+                if !secret.is_empty() {
+                    next = next.replace(secret, "[REDACTED]");
+                }
+            }
+            for root in roots {
+                let rs = root.to_string_lossy();
+                if !rs.is_empty() {
+                    next = next.replace(rs.as_ref(), "<repo>");
+                }
+            }
+            if let Some(h) = home {
+                let hs = h.to_string_lossy();
+                if !hs.is_empty() {
+                    next = next.replace(hs.as_ref(), "<home>");
+                }
+            }
+            *s = next;
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sanitize_json_inner(item, roots, home, secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                sanitize_json_inner(v, roots, home, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Safe environment variables propagated to isolated `lit` child processes.
+/// Deliberately excludes `LIT_TOKEN`, `LIT_API_TOKEN`, `LIT_MCP_TOKEN`,
+/// `LIT_PASSPHRASE`, `LIT_PASSPHRASE_FILE`, `SSH_AUTH_SOCK`, and cloud/git tokens.
+const CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "CARGO_BIN_EXE_lit",
+];
+
 /// Execute a `lit --json ...` subcommand strictly rooted at `ctx.root` without
-/// mutating process-wide CWD or leaking server bearer tokens into the child env.
-/// Returns the raw JSON envelope printed on stdout (`{"status":"ok","command":...,"data":...}`).
+/// mutating process-wide CWD, inheriting ambient credentials, or dropping airgap policy.
 pub(crate) fn run_cli_json_in(
     ctx: &RepoContext,
     args: &[String],
@@ -594,11 +762,18 @@ pub(crate) fn run_cli_json_in(
 ) -> Result<String, LitError> {
     let binary = resolve_lit_binary()?;
     let mut cmd = Command::new(binary);
+    cmd.env_clear();
+    for var in CHILD_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    if crate::network::airgap::AirgapConfig::is_airgap_mode() || ctx.policy.airgap_enabled {
+        cmd.arg("--airgapped");
+    }
     cmd.arg("--json")
         .args(args)
         .current_dir(&ctx.root)
-        .env_remove("LIT_API_TOKEN")
-        .env_remove("LIT_MCP_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -681,6 +856,8 @@ pub(crate) fn run_cli_json_in(
         ));
     }
 
+    let roots = [ctx.root.clone()];
+
     if status.success() {
         let out = String::from_utf8(stdout_bytes).map_err(|_| {
             LitError::structured(
@@ -690,16 +867,22 @@ pub(crate) fn run_cli_json_in(
                 false,
             )
         })?;
-        return Ok(out.trim().to_string());
+        let trimmed = out.trim();
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            sanitize_json_value(&mut parsed, &roots, secrets);
+            return Ok(serde_json::to_string(&parsed).unwrap_or_else(|_| trimmed.to_string()));
+        }
+        return Ok(sanitize_error_message(trimmed, Some(&ctx.root), secrets));
     }
 
     // Some commands (e.g. `batch --fail-on-error`, `audit verify`) emit structured JSON on stdout even with exit code 1.
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
     let stdout_trimmed = stdout_text.trim();
-    if stdout_trimmed.starts_with('{')
-        && serde_json::from_str::<serde_json::Value>(stdout_trimmed).is_ok()
-    {
-        return Ok(stdout_trimmed.to_string());
+    if stdout_trimmed.starts_with('{') {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(stdout_trimmed) {
+            sanitize_json_value(&mut parsed, &roots, secrets);
+            return Ok(serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".to_string()));
+        }
     }
 
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -723,21 +906,21 @@ pub(crate) fn run_cli_json_in(
         }
     }
 
+    // Never return arbitrary raw subprocess stderr to clients; log server-side only.
     let fallback = stderr_text.trim();
-    let safe_msg = if fallback.is_empty() {
-        "Command failed".to_string()
-    } else {
-        sanitize_error_message(fallback, Some(&ctx.root), secrets)
-    };
+    if !fallback.is_empty() {
+        eprintln!("Isolated command stderr ({status}): {fallback}");
+    }
     Err(LitError::structured(
         ErrorCode::GeneralError,
-        safe_msg,
-        format!("subprocess exited with {status}: {fallback}"),
+        "Command failed",
+        format!("subprocess exited with {status}"),
         false,
     ))
 }
 
-/// Run a `lit --json ...` command in `ctx` and unwrap its `data` field for MCP tools.
+/// Run a `lit --json ...` command in `ctx` and unwrap the flattened `CommandOutput`
+/// envelope (`status` and `command`) so MCP tools preserve exact response shape.
 pub(crate) fn run_cli_data_in(
     ctx: &RepoContext,
     args: &[String],
@@ -746,7 +929,7 @@ pub(crate) fn run_cli_data_in(
     secrets: &[&str],
 ) -> Result<serde_json::Value, LitError> {
     let raw = run_cli_json_in(ctx, args, stdin_bytes, timeout, secrets)?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
         LitError::structured(
             ErrorCode::GeneralError,
             "Command returned invalid JSON output",
@@ -754,11 +937,13 @@ pub(crate) fn run_cli_data_in(
             false,
         )
     })?;
-    if let Some(data) = parsed.get("data") {
-        Ok(data.clone())
-    } else {
-        Ok(parsed)
+    if let Some(obj) = parsed.as_object_mut() {
+        if obj.get("status").and_then(|v| v.as_str()) == Some("ok") && obj.contains_key("command") {
+            obj.remove("status");
+            obj.remove("command");
+        }
     }
+    Ok(parsed)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -863,6 +1048,7 @@ fn serve_loop(
     registry: RepoRegistry,
     shutdown: Arc<AtomicBool>,
 ) -> Result<ServeResponse, LitError> {
+    install_shutdown_signal_handlers();
     let rate_limiter = Arc::new(Mutex::new(RateLimiter::new()));
     let token = Arc::new(token);
     let registry = Arc::new(registry);
@@ -879,8 +1065,16 @@ fn serve_loop(
         )
     };
 
-    for request in server.incoming_requests() {
-        if shutdown.load(Ordering::SeqCst) {
+    loop {
+        if shutdown.load(Ordering::SeqCst) || shutdown_signal_received() {
+            break;
+        }
+        let request = match server.recv_timeout(Duration::from_millis(200)) {
+            Ok(Some(req)) => req,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
+        if shutdown.load(Ordering::SeqCst) || shutdown_signal_received() {
             let resp = Response::from_string(
                 r#"{"status":"error","error":{"code":"SHUTTING_DOWN","message":"Server shutting down"}}"#,
             )
@@ -949,11 +1143,35 @@ fn handle_http_request(
 ) {
     let method = request.method().clone();
     let url = request.url().to_string();
-    let repo_header = request
+    let mut repo_headers = request
         .headers()
         .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("x-lit-repo"))
-        .map(|h| h.value.as_str().to_string());
+        .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case("x-lit-repo"))
+        .map(|h| h.value.as_str().trim().to_string());
+    let repo_header = repo_headers.next();
+    if repo_headers.next().is_some() {
+        let resp = Response::from_string(
+            r#"{"status":"error","error":{"code":"INVALID_INPUT","message":"Duplicate X-Lit-Repo header"}}"#,
+        )
+        .with_status_code(StatusCode(400))
+        .with_header(json_content_type());
+        let _ = request.respond(resp);
+        return;
+    }
+
+    let query_repo = parse_query_param(&url, "repo");
+    if let (Some(h), Some(q)) = (repo_header.as_deref(), query_repo.as_deref()) {
+        if h != q {
+            let resp = Response::from_string(
+                r#"{"status":"error","error":{"code":"INVALID_INPUT","message":"Conflicting repository selectors"}}"#,
+            )
+            .with_status_code(StatusCode(400))
+            .with_header(json_content_type());
+            let _ = request.respond(resp);
+            return;
+        }
+    }
+    let effective_repo = repo_header.as_deref().or(query_repo.as_deref());
 
     let body_str = match read_bounded_body(&mut request, MAX_BODY_SIZE) {
         Ok(body) => body,
@@ -978,9 +1196,6 @@ fn handle_http_request(
             return;
         }
     };
-
-    let query_repo = parse_query_param(&url, "repo");
-    let effective_repo = repo_header.as_deref().or(query_repo.as_deref());
 
     let secrets: Vec<&str> = token.into_iter().collect();
     let result =
@@ -1628,5 +1843,50 @@ mod tests {
         assert!(validate_bind_host("0.0.0.0", None).is_err());
         assert!(validate_bind_host("0.0.0.0", Some("tok")).is_ok());
         assert!(validate_bind_host("127.0.0.1", None).is_ok());
+    }
+
+    #[test]
+    fn sanitize_json_redacts_nested_paths_and_secrets() {
+        let root = PathBuf::from("/secret/repo/alpha");
+        let mut val = serde_json::json!({
+            "results": [
+                {"error": "failed at /secret/repo/alpha/.lit/index with tok-123"}
+            ],
+            "ok": true
+        });
+        sanitize_json_value(&mut val, &[root], &["tok-123"]);
+        let text = val["results"][0]["error"].as_str().unwrap();
+        assert!(!text.contains("/secret/repo/alpha"));
+        assert!(!text.contains("tok-123"));
+        assert!(text.contains("<repo>"));
+        assert!(text.contains("[REDACTED]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_registry_rejects_symlinked_lit_metadata() {
+        let real = tempfile::TempDir::new().unwrap();
+        let fake = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(real.path().join(".lit/objects")).unwrap();
+        std::os::unix::fs::symlink(real.path().join(".lit"), fake.path().join(".lit")).unwrap();
+        let spec = format!("evil={}", fake.path().display());
+        assert!(RepoRegistry::from_specs(&[spec], None).is_err());
+    }
+
+    #[test]
+    fn child_env_allowlist_excludes_ambient_credentials() {
+        for forbidden in [
+            "LIT_TOKEN",
+            "LIT_API_TOKEN",
+            "LIT_MCP_TOKEN",
+            "LIT_PASSPHRASE",
+            "LIT_PASSPHRASE_FILE",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(
+                !CHILD_ENV_ALLOWLIST.contains(&forbidden),
+                "{forbidden} must never be in CHILD_ENV_ALLOWLIST"
+            );
+        }
     }
 }

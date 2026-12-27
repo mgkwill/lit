@@ -456,6 +456,9 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
         json!({"name": "lit_workspace", "arguments": {"action": "create", "repo": "alpha"}}),
         json!({"name": "lit_sandbox", "arguments": {"action": "run", "repo": "alpha"}}),
         json!({"name": "lit_remote", "arguments": {"action": "add", "name": "evil", "url": "file:///etc/passwd", "repo": "alpha"}}),
+        json!({"name": "lit_remote", "arguments": {"action": "add", "name": "rel", "url": "../other-repo", "repo": "alpha"}}),
+        json!({"name": "lit_clone", "arguments": {"url": "../other-repo", "repo": "alpha"}}),
+        json!({"name": "lit_clone", "arguments": {"url": "https://example.com/repo.git", "directory": "/tmp/escape", "repo": "alpha"}}),
         json!({"name": "lit_audit_verify", "arguments": {"log": "/etc/passwd", "repo": "alpha"}}),
         json!({"name": "lit_init", "arguments": {"path": "/tmp/evil", "repo": "alpha"}}),
     ] {
@@ -475,6 +478,25 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
         );
     }
 
+    // Global/security config mutation disabled over MCP (H2)
+    let cfg_req = json!({
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": {"name": "lit_config", "arguments": {"action": "set", "key": "airgap.enabled", "value": "false", "repo": "alpha"}}
+    });
+    let (_, _, body) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        &cfg_req.to_string(),
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["result"]["isError"], true);
+    assert_eq!(
+        parsed["result"]["structuredContent"]["error"]["code"],
+        "AUTH_FAILED"
+    );
+
     // 9. DELETE session teardown invalidates session
     let (status, _, _) = http_request(
         port,
@@ -492,4 +514,46 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
         &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
     );
     assert_eq!(status, 404);
+}
+
+#[test]
+fn test_mcp_stdio_starts_and_initializes_outside_repo() {
+    let empty_dir = TempDir::new().unwrap();
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lit_status","arguments":{}}}"#,
+        "\n",
+    );
+    let mut child = Command::new(lit_binary())
+        .args(["mcp-serve", "--stdio"])
+        .current_dir(empty_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 30);
+    assert_eq!(lines[2]["result"]["isError"], true);
 }

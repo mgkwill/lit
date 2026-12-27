@@ -1146,8 +1146,24 @@ fn run() {
             daemon,
         } => {
             if stdio {
+                if !repos.is_empty() || token.is_some() || host != "127.0.0.1" {
+                    run!(Err::<crate::response::ServeResponse, _>(
+                        crate::errors::LitError::with_code(
+                            crate::errors::ErrorCode::InvalidInput,
+                            "--repo, --token, and --host are not supported with --stdio",
+                        )
+                    ));
+                }
                 run!(commands::serve::execute_stdio())
             } else if daemon {
+                if !repos.is_empty() || token.is_some() || host != "127.0.0.1" {
+                    run!(Err::<crate::response::ServeResponse, _>(
+                        crate::errors::LitError::with_code(
+                            crate::errors::ErrorCode::InvalidInput,
+                            "--repo, --token, and --host are not supported with --daemon",
+                        )
+                    ));
+                }
                 run!(commands::serve::execute_daemon(port))
             } else {
                 run!(commands::serve::execute_with_options(
