@@ -33,9 +33,10 @@ class Submission:
 
 
 class Workflow:
-    def __init__(self, root, lit):
+    def __init__(self, root, lit, *, seed_files=None, test_candidate=None):
         self.root = root
         self.lit = lit
+        self.test_candidate = test_candidate
         self.repository = root / "queue.git"
         home = root / "home"
         home.mkdir()
@@ -56,6 +57,8 @@ class Workflow:
         (seed / "hotspot").write_text("original\n")
         (seed / "changes").mkdir()
         (seed / "changes" / ".keep").touch()
+        for path, contents in (seed_files or {}).items():
+            (seed / path).write_text(contents)
         self.git("add", ".", cwd=seed)
         self.git("commit", "-qm", "initial", cwd=seed)
         self.git("clone", "-q", "--bare", str(seed), str(self.repository), cwd=root)
@@ -136,6 +139,8 @@ class Workflow:
         self.run(self.lit, "export-git", str(exported), cwd=workspace)
         assert self.git("rev-parse", "HEAD", cwd=exported) == checked
         self.git("fsck", "--full", "--strict", cwd=exported)
+        if self.test_candidate is not None:
+            self.test_candidate(workspace)
         # The check fixture is the writer of this exact-OID verdict.
         self.refs(f"create refs/lit/checks/{checked} {checked}")
         return checked

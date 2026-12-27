@@ -38,6 +38,8 @@ class Forge:
         self.merge_check_head = None
         self.merge_check_event = 'merge_group'
         self.merge_check_suite = 100
+        self.merge_check_conclusion = "success"
+        self.merge_workflow_conclusion = "success"
         self.closed = False
         self.complete_after_enqueue = False
         self.main = "c" * 40
@@ -200,14 +202,16 @@ class Forge:
                                   "rules": [{"type": "update"}, {"type": "deletion"}]})
                 elif "/check-runs?" in self.path:
                     self.respond({"total_count": 1, "check_runs": [{"name": "Agent workflow candidate",
-                        "id": 5010, "head_sha": forge.merge_check_head or forge.proposal["head"], "status": "completed", "conclusion": "success",
+                        "id": 5010, "head_sha": forge.merge_check_head or forge.proposal["head"], "status": "completed",
+                        "conclusion": forge.merge_check_conclusion if forge.merge_check_head else "success",
                         "app": {"id": forge.check_app}, "check_suite": {"id": 100}}]})
                 elif "/actions/runs?" in self.path:
                     event = "merge_group" if "event=merge_group" in self.path else "pull_request"
                     runs = [{"id":500,"created_at":"2026-11-17T00:00:00Z","status":"completed","event":forge.merge_check_event if event=="merge_group" else event,
                         "head_sha":forge.merge_check_head if event=="merge_group" else forge.proposal["head"],
                         "check_suite_id":forge.merge_check_suite if event=="merge_group" else 100,
-                        "path":".github/workflows/agent-merge-gate.yml","conclusion":"success"}]
+                        "path":".github/workflows/agent-merge-gate.yml",
+                        "conclusion":forge.merge_workflow_conclusion if event=="merge_group" else "success"}]
                     if forge.newer_preflight_pending:
                         runs.insert(0,runs[0]|{"id":501,"created_at":"2026-11-18T00:00:00Z",
                             "status":"in_progress","conclusion":None,"check_suite_id":101})
@@ -448,6 +452,16 @@ class CoordinatorTests(unittest.TestCase):
     def test_pull_request_check_cannot_issue_merge_receipt(self):
         self.merged_fixture()
         self.remote.merge_check_event = 'pull_request'
+        self.assert_integration_pending('actions_check_unconfirmed')
+
+    def test_failed_candidate_check_cannot_issue_merge_receipt(self):
+        self.merged_fixture()
+        self.remote.merge_check_conclusion = "failure"
+        self.assert_integration_pending('actions_check_unconfirmed')
+
+    def test_failed_merge_group_workflow_overrides_green_job(self):
+        self.merged_fixture()
+        self.remote.merge_workflow_conclusion = "failure"
         self.assert_integration_pending('actions_check_unconfirmed')
 
     def test_missing_merge_event_remains_pending(self):
