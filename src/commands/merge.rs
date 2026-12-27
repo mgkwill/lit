@@ -44,6 +44,8 @@ pub(super) fn require_inactive(root: &Path) -> Result<(), LitError> {
 }
 
 pub(super) fn publish_head(root: &Path, hash: &ObjectHash) -> Result<(), LitError> {
+    let _key_guard = crate::crypto::encryption::lock_key_writes(root, false)
+        .map_err(|e| LitError::io(format!("Lock encryption key: {e}")))?;
     let metadata = root.join(".lit");
     let path = match read_head_state(root)? {
         HeadState::Attached { branch, .. } | HeadState::Unborn { branch } => {
@@ -68,6 +70,15 @@ pub fn execute_with_options(
     strategy: Option<String>,
     options: MergeOptions,
 ) -> Result<MergeResponse, crate::errors::LitError> {
+    execute_with_options_and_key(branch, strategy, options, None)
+}
+
+pub fn execute_with_options_and_key(
+    branch: String,
+    strategy: Option<String>,
+    options: MergeOptions,
+    signing_key: Option<&crate::crypto::signatures::PQKeyPair>,
+) -> Result<MergeResponse, crate::errors::LitError> {
     if options.no_ff && options.ff_only {
         return Err("Cannot combine --no-ff and --ff-only".into());
     }
@@ -77,7 +88,14 @@ pub fn execute_with_options(
     super::rebase::require_inactive(&repo_root)?;
     let target_hash = read_ref(&repo_root, &format!("heads/{branch}"))
         .or_else(|_| read_ref(&repo_root, &format!("remotes/{branch}")))?;
-    execute_target_with_options(&repo_root, branch, target_hash, strategy, options)
+    execute_target_with_options_and_key(
+        &repo_root,
+        branch,
+        target_hash,
+        strategy,
+        options,
+        signing_key,
+    )
 }
 
 pub fn abort() -> Result<MergeResponse, LitError> {
@@ -114,6 +132,17 @@ pub(super) fn execute_target_with_options(
     target_hash: String,
     strategy: Option<String>,
     options: MergeOptions,
+) -> Result<MergeResponse, crate::errors::LitError> {
+    execute_target_with_options_and_key(repo_root, branch, target_hash, strategy, options, None)
+}
+
+fn execute_target_with_options_and_key(
+    repo_root: &Path,
+    branch: String,
+    target_hash: String,
+    strategy: Option<String>,
+    options: MergeOptions,
+    signing_key: Option<&crate::crypto::signatures::PQKeyPair>,
 ) -> Result<MergeResponse, crate::errors::LitError> {
     if repo_root
         .join(".lit/transaction.json")
@@ -207,6 +236,12 @@ pub(super) fn execute_target_with_options(
         .collect();
 
     if merge_result.has_conflicts && strategy == MergeStrategy::Recursive {
+        if signing_key.is_some() {
+            return Err(
+                "Signed merge cannot pause with conflicts; resolve conflicts first and sign the resulting commit"
+                    .into(),
+            );
+        }
         // Publish the complete state with a single directory rename.
         let original = entries(&store, &get_commit_tree(&store, &head_hash)?)?;
         let mut planned = entries(&store, &read_tree(&store, &tree_hash)?)?;
@@ -291,12 +326,15 @@ pub(super) fn execute_target_with_options(
         .message
         .unwrap_or_else(|| format!("Merge branch '{}'", branch));
 
-    let commit = Commit::new(
+    let mut commit = Commit::new(
         tree_hash,
         vec![head_hash.clone(), target_hash],
         author,
         commit_message.clone(),
     );
+    if let Some(keypair) = signing_key {
+        commit.sign(keypair);
+    }
 
     let commit_obj = Object::Commit(commit);
     let commit_hash = store.write(&commit_obj)?;

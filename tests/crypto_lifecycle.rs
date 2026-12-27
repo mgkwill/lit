@@ -248,14 +248,14 @@ fn signing_lifecycle_and_trust_boundaries() {
     assert!(ok, "lightweight tag failed: {err}");
     let (ok, v_light, err) = run_lit(&home, &repo, &["tag", "--verify", "v-light"], &[]);
     assert!(ok, "verify lightweight tag failed: {err}");
-    assert_eq!(v_light["status"].as_str().unwrap(), "unsigned");
+    assert_eq!(v_light["signature_status"].as_str().unwrap(), "unsigned");
     assert!(!v_light["valid"].as_bool().unwrap());
 
     let (ok, _, err) = run_lit(&home, &repo, &["tag", "-a", "-m", "plain", "v-annot"], &[]);
     assert!(ok, "annotated tag failed: {err}");
     let (ok, v_annot, err) = run_lit(&home, &repo, &["tag", "--verify", "v-annot"], &[]);
     assert!(ok, "verify annotated tag failed: {err}");
-    assert_eq!(v_annot["status"].as_str().unwrap(), "unsigned");
+    assert_eq!(v_annot["signature_status"].as_str().unwrap(), "unsigned");
 
     // Signed tag -> valid_untrusted before trust.
     let (ok, _, err) = run_lit(
@@ -267,7 +267,10 @@ fn signing_lifecycle_and_trust_boundaries() {
     assert!(ok, "signed tag failed: {err}");
     let (ok, v_untrusted, err) = run_lit(&home, &repo, &["tag", "--verify", "v1.0"], &[]);
     assert!(ok, "verify v1.0 failed: {err}");
-    assert_eq!(v_untrusted["status"].as_str().unwrap(), "valid_untrusted");
+    assert_eq!(
+        v_untrusted["signature_status"].as_str().unwrap(),
+        "valid_untrusted"
+    );
     assert!(v_untrusted["valid"].as_bool().unwrap());
     assert_eq!(v_untrusted["scheme"].as_str().unwrap(), "v2");
     assert_eq!(v_untrusted["fingerprint"].as_str().unwrap(), fingerprint);
@@ -300,7 +303,10 @@ fn signing_lifecycle_and_trust_boundaries() {
     assert!(ok, "key trust failed: {err}");
     let (ok, v_trusted, err) = run_lit(&home, &repo, &["tag", "--verify", "v1.0"], &[]);
     assert!(ok, "verify trusted failed: {err}");
-    assert_eq!(v_trusted["status"].as_str().unwrap(), "valid_trusted");
+    assert_eq!(
+        v_trusted["signature_status"].as_str().unwrap(),
+        "valid_trusted"
+    );
     assert_eq!(v_trusted["identity"].as_str().unwrap(), "alice");
 
     // H4: Ref-name spoofing: pointing `tags/v-spoofed` to `v1.0`'s signed tag object
@@ -309,7 +315,7 @@ fn signing_lifecycle_and_trust_boundaries() {
     lit::core::refs::write_ref(&repo, "tags/v-spoofed", &v1_hash).unwrap();
     let (ok, v_spoofed, err) = run_lit(&home, &repo, &["tag", "--verify", "v-spoofed"], &[]);
     assert!(ok, "verify spoofed tag failed: {err}");
-    assert_eq!(v_spoofed["status"].as_str().unwrap(), "invalid");
+    assert_eq!(v_spoofed["signature_status"].as_str().unwrap(), "invalid");
     assert!(!v_spoofed["valid"].as_bool().unwrap());
     let (ok, ver_spoof, err) = run_lit(&home, &repo, &["verify"], &[]);
     assert!(ok, "verify failed: {err}");
@@ -327,7 +333,7 @@ fn signing_lifecycle_and_trust_boundaries() {
     assert!(ok, "key revoke failed: {err}");
     let (ok, v_revoked, err) = run_lit(&home, &repo, &["tag", "--verify", "v1.0"], &[]);
     assert!(ok, "verify revoked failed: {err}");
-    assert_eq!(v_revoked["status"].as_str().unwrap(), "revoked");
+    assert_eq!(v_revoked["signature_status"].as_str().unwrap(), "revoked");
     assert!(!v_revoked["valid"].as_bool().unwrap());
 
     // Repository verify MUST flag revoked signer as error.
@@ -352,7 +358,7 @@ fn signing_lifecycle_and_trust_boundaries() {
     lit::core::refs::write_ref(&repo, "tags/v-tampered", bad_hash.as_str()).unwrap();
     let (ok, v_invalid, err) = run_lit(&home, &repo, &["tag", "--verify", "v-tampered"], &[]);
     assert!(ok, "verify tampered tag failed: {err}");
-    assert_eq!(v_invalid["status"].as_str().unwrap(), "invalid");
+    assert_eq!(v_invalid["signature_status"].as_str().unwrap(), "invalid");
     assert!(!v_invalid["valid"].as_bool().unwrap());
 }
 
@@ -555,11 +561,17 @@ fn multi_recipient_envelope_and_enable_encryption() {
     assert!(ok, "add-recipient failed: {err}");
     assert_eq!(add_json["recipients"].as_array().unwrap().len(), 2);
 
-    // Both primary and bob can read repository.
-    let (ok, _, err) = run_lit(&home, &repo, &["verify"], &bob_env);
-    assert!(ok, "bob should verify repo: {err}");
-    let (ok, _, err) = run_lit(&home, &repo, &["verify"], &alice_env);
-    assert!(ok, "alice should verify repo: {err}");
+    // Both primary and bob can verify repository validly (assert `valid == true`).
+    let (ok, bob_ver, err) = run_lit(&home, &repo, &["verify"], &bob_env);
+    assert!(
+        ok && bob_ver["valid"].as_bool().unwrap(),
+        "bob should verify repo: {err} {bob_ver}"
+    );
+    let (ok, alice_ver, err) = run_lit(&home, &repo, &["verify"], &alice_env);
+    assert!(
+        ok && alice_ver["valid"].as_bool().unwrap(),
+        "alice should verify repo: {err} {alice_ver}"
+    );
 
     // H7: Recipient mutations MUST be refused while a key-rotation journal exists.
     fs::create_dir_all(repo.join(".lit/key-rotation")).unwrap();
@@ -774,4 +786,45 @@ fn dek_memoization_invalidates_on_key_change_and_scope_drop() {
     assert_eq!(dek_cache_len(), 0);
     clear_passphrase_cache();
     clear_dek_cache();
+}
+
+#[test]
+fn secret_env_vars_and_non_cli_signing_policy() {
+    for var in [
+        "LIT_SIGNING_PASSPHRASE",
+        "LIT_SIGNING_PASSPHRASE_FILE",
+        "LIT_RECIPIENT_PASSPHRASE",
+        "LIT_RECIPIENT_PASSPHRASE_FILE",
+    ] {
+        assert!(
+            lit::config::SECRET_ENV_VARS.contains(&var),
+            "{var} must be in SECRET_ENV_VARS"
+        );
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("mcp-repo");
+    fs::create_dir_all(&repo).unwrap();
+    lit::commands::init::execute(false, Some(repo.to_str().unwrap().into())).unwrap();
+    fs::write(repo.join("f.txt"), "hello").unwrap();
+    let orig = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&repo).unwrap();
+    lit::commands::add::execute(vec!["f.txt".into()]).unwrap();
+    lit::commands::commit::execute("init".into(), None).unwrap();
+    let res = lit::commands::tag::execute(
+        Some("v-mcp".into()),
+        Some("should be refused".into()),
+        true,
+        false,
+        true,
+        false,
+        false,
+        None,
+    );
+    std::env::set_current_dir(orig).unwrap();
+    let err = res.unwrap_err().internal_message().to_string();
+    assert!(
+        err.contains("disabled on this entrypoint"),
+        "expected H8 persistent signing denial on non-CLI entrypoint: {err}"
+    );
 }

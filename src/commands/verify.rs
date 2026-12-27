@@ -339,7 +339,12 @@ fn verify_refs(
         for (name, value) in refs {
             count += 1;
             match verify_ref_target(value, name, graph) {
-                Ok(hash) => roots.push(hash),
+                Ok(hash) => {
+                    if let Some(tag_short) = name.strip_prefix("tags/") {
+                        tag_ref_targets.push((tag_short.to_string(), hash.clone()));
+                    }
+                    roots.push(hash);
+                }
                 Err(error) => checks.push(check(format!("ref:{name}"), Err(error))),
             }
         }

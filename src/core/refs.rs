@@ -89,13 +89,24 @@ pub(crate) fn is_encrypted_ref(bytes: &[u8]) -> bool {
     bytes.first() == Some(&ENCRYPTION_VERSION)
 }
 
+fn write_encoded_ref_atomic(
+    repo_path: &Path,
+    destination: &Path,
+    text: &str,
+) -> Result<(), String> {
+    // Hold the shared key-write guard from config check through durable publication
+    // so concurrent encryption enablement/rotation cannot race with ref writes.
+    let _key_guard =
+        lock_key_writes(repo_path, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+    let bytes = encode_ref_file(repo_path, destination, text)?;
+    atomic_write_file(repo_path, destination, &bytes)
+}
+
 pub(crate) fn encode_ref_file(
     repo: &Path,
     destination: &Path,
     text: &str,
 ) -> Result<Vec<u8>, String> {
-    let _key_guard =
-        lock_key_writes(repo, false).map_err(|e| format!("Lock encryption key: {e}"))?;
     require_rotation_complete(repo)?;
     let config = EncryptionConfig::load(repo)?;
     let existing_encrypted = match fs::read(destination) {
@@ -333,8 +344,7 @@ pub fn write_ref_cas_locked(
     if let Some(parent) = ref_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create ref directory: {e}"))?;
     }
-    let bytes = encode_ref_file(repo_path, &ref_path, &format!("{new_hash}\n"))?;
-    atomic_write_file(repo_path, &ref_path, &bytes)
+    write_encoded_ref_atomic(repo_path, &ref_path, &format!("{new_hash}\n"))
 }
 
 /// Write a reference file
@@ -345,8 +355,7 @@ pub fn write_ref(repo_path: &Path, ref_name: &str, hash: &str) -> Result<(), Str
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create ref directory: {}", e))?;
     }
 
-    let bytes = encode_ref_file(repo_path, &ref_path, &format!("{hash}\n"))?;
-    atomic_write_file(repo_path, &ref_path, &bytes)
+    write_encoded_ref_atomic(repo_path, &ref_path, &format!("{hash}\n"))
 }
 
 /// Write an encrypted reference file
@@ -463,12 +472,11 @@ pub fn get_current_branch(repo_path: &Path) -> Result<String, String> {
 pub fn update_head(repo_path: &Path, branch: &str) -> Result<(), String> {
     let head_path = get_lit_dir(repo_path).join("HEAD");
 
-    let bytes = encode_ref_file(
+    write_encoded_ref_atomic(
         repo_path,
         &head_path,
         &format!("ref: refs/heads/{branch}\n"),
-    )?;
-    atomic_write_file(repo_path, &head_path, &bytes)
+    )
 }
 
 /// Update HEAD to point to a branch (encrypted)
@@ -496,8 +504,7 @@ pub fn update_head_encrypted(
 pub fn set_head_detached(repo_path: &Path, hash: &str) -> Result<(), String> {
     let head_path = get_lit_dir(repo_path).join("HEAD");
 
-    let bytes = encode_ref_file(repo_path, &head_path, &format!("{hash}\n"))?;
-    atomic_write_file(repo_path, &head_path, &bytes)
+    write_encoded_ref_atomic(repo_path, &head_path, &format!("{hash}\n"))
 }
 
 /// Set HEAD to a specific commit (detached, encrypted)

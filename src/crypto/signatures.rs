@@ -362,6 +362,44 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn write_private_file_noclobber(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
+    reject_symlinks_on_path(path)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Failed to create temporary file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to set 0600 permissions: {e}"))?;
+    }
+    temp.write_all(bytes)
+        .map_err(|e| format!("Failed to write file: {e}"))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed to sync file: {e}"))?;
+    if let Err(err) = temp.persist_noclobber(path) {
+        if err.error.kind() == io::ErrorKind::AlreadyExists {
+            return Err("ALREADY_EXISTS".to_string());
+        }
+        return Err(format!(
+            "Failed to publish {}: {}",
+            path.display(),
+            err.error
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let _ = File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
 /// Write bytes atomically with `0o600` permissions on Unix.
 fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
@@ -558,8 +596,28 @@ impl SigningKeyStore {
         };
         let encoded = serde_json::to_vec_pretty(&stored)
             .map_err(|e| format!("Failed to serialize signing key: {e}"))?;
-        write_private_file_atomic(&path, &encoded)?;
+        // Publish atomically with no-clobber so concurrent generators cannot overwrite an existing key.
+        write_private_file_noclobber(&path, &encoded).map_err(|e| {
+            if e == "ALREADY_EXISTS" {
+                format!("Signing key '{}' already exists", name)
+            } else {
+                e
+            }
+        })?;
 
+        // Serialize default-key selection across concurrent key generators.
+        let lock_path = self.dir.join(".default.lock");
+        reject_symlinks_on_path(&lock_path)?;
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("Failed to open default key lock: {e}"))?;
+        lock_file
+            .lock()
+            .map_err(|e| format!("Failed to lock default key selection: {e}"))?;
         let set_default = make_default || self.default_name()?.is_none();
         if set_default {
             write_private_file_atomic(&self.default_pointer_path(), name.as_bytes())?;

@@ -15,8 +15,10 @@ pub fn execute(
     list: bool,
     commit: Option<String>,
 ) -> Result<TagResponse, crate::errors::LitError> {
+    // Non-CLI entrypoints (including MCP) MUST NOT silently invoke the operator's
+    // persistent signing key unless explicitly authorized.
     execute_with_options(
-        name, message, annotate, delete, sign, verify, list, commit, false, None, None,
+        name, message, annotate, delete, sign, verify, list, commit, false, None, None, false,
     )
 }
 
@@ -33,6 +35,7 @@ pub fn execute_with_options(
     ephemeral: bool,
     key: Option<String>,
     allowed_signers: Option<PathBuf>,
+    allow_persistent_signing: bool,
 ) -> Result<TagResponse, crate::errors::LitError> {
     let repo_root = find_repo_root()?;
 
@@ -63,6 +66,7 @@ pub fn execute_with_options(
             sign,
             ephemeral,
             key.as_deref(),
+            allow_persistent_signing,
         )
     } else {
         create_lightweight_tag(&repo_root, &tag_name, &target_hash)
@@ -107,6 +111,7 @@ fn create_lightweight_tag(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_annotated_tag(
     repo_root: &std::path::Path,
     tag_name: &str,
@@ -115,6 +120,7 @@ fn create_annotated_tag(
     sign: bool,
     ephemeral: bool,
     key_name: Option<&str>,
+    allow_persistent_signing: bool,
 ) -> Result<TagResponse, crate::errors::LitError> {
     if crate::core::refs::read_ref(repo_root, &format!("tags/{}", tag_name)).is_ok() {
         return Err(format!("tag '{}' already exists", tag_name).into());
@@ -136,6 +142,12 @@ fn create_annotated_tag(
     );
 
     let signed_label = if sign {
+        if !ephemeral && !allow_persistent_signing {
+            return Err(
+                "Persistent signing is disabled on this entrypoint; run 'lit tag --sign' from the CLI"
+                    .into(),
+            );
+        }
         let (label, keypair, is_ephemeral) =
             super::key::resolve_signing_keypair(key_name, ephemeral)?;
         tag.sign(&keypair);
@@ -200,7 +212,7 @@ fn verify_tag(
                     valid: false,
                     algorithm: String::new(),
                     message: format!("Tag '{}' is unsigned", tag_name),
-                    status: Some("unsigned".to_string()),
+                    signature_status: Some("unsigned".to_string()),
                     fingerprint: None,
                     identity: None,
                     scheme: None,
@@ -305,7 +317,7 @@ fn verify_tag(
                 valid,
                 algorithm,
                 message,
-                status: Some(status.status_str().to_string()),
+                signature_status: Some(status.status_str().to_string()),
                 fingerprint,
                 identity,
                 scheme,
@@ -316,7 +328,7 @@ fn verify_tag(
             valid: false,
             algorithm: String::new(),
             message: format!("Tag '{}' is a lightweight tag (unsigned)", tag_name),
-            status: Some("unsigned".to_string()),
+            signature_status: Some("unsigned".to_string()),
             fingerprint: None,
             identity: None,
             scheme: None,

@@ -356,6 +356,34 @@ fn set_private_dir_mode(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Create key directory: {e}"))
 }
 
+fn lock_key_file(key_file: &Path) -> Result<fs::File, String> {
+    reject_key_symlink(key_file)?;
+    let parent = key_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    set_private_dir_mode(parent)?;
+    let name = key_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("encryption.key");
+    let lock_path = parent.join(format!(".{name}.lock"));
+    reject_key_symlink(&lock_path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| format!("Failed to open key lock file: {e}"))?;
+    file.lock()
+        .map_err(|e| format!("Failed to lock key file: {e}"))?;
+    Ok(file)
+}
+
 fn write_envelope_file(key_file: &Path, envelope: &KeyEnvelope) -> Result<(), String> {
     reject_key_symlink(key_file)?;
     let bytes = serialize_envelope(envelope)?;
@@ -642,6 +670,8 @@ impl EncryptionKey {
     ) -> Result<Vec<String>, String> {
         super::signatures::validate_key_name(recipient_id)?;
         validate_passphrase_strength(recipient_passphrase)?;
+        // Serialize updates across ALL repositories sharing this key file.
+        let _key_file_lock = lock_key_file(key_file)?;
         reject_key_symlink(key_file)?;
         let data =
             fs::read(key_file).map_err(|e| format!("Failed to read encryption key file: {e}"))?;
@@ -705,6 +735,8 @@ impl EncryptionKey {
         recipient_id: &str,
     ) -> Result<Vec<String>, String> {
         super::signatures::validate_key_name(recipient_id)?;
+        // Serialize updates across ALL repositories sharing this key file.
+        let _key_file_lock = lock_key_file(key_file)?;
         reject_key_symlink(key_file)?;
         let data =
             fs::read(key_file).map_err(|e| format!("Failed to read encryption key file: {e}"))?;
@@ -1093,32 +1125,35 @@ pub fn prompt_for_passphrase_confirmation(prompt_text: &str) -> Result<Zeroizing
 
     // Check LIT_PASSPHRASE_FILE env var
     if let Ok(path) = std::env::var("LIT_PASSPHRASE_FILE") {
-        if let Ok(pass) = std::fs::read_to_string(&path) {
-            let pass = pass
-                .trim_end_matches('\n')
-                .trim_end_matches('\r')
-                .to_string();
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let mut pass = Zeroizing::new(raw);
+            let len = pass.trim_end_matches(['\r', '\n']).len();
+            pass.truncate(len);
             if !pass.is_empty() {
                 validate_passphrase_strength(&pass)?;
-                return Ok(Zeroizing::new(pass));
+                return Ok(pass);
             }
         }
     }
 
     // Interactive prompt with confirmation
-    let pass1 = rpassword::prompt_password(prompt_text)
-        .map_err(|e| format!("Failed to read passphrase: {}", e))?;
+    let pass1 = Zeroizing::new(
+        rpassword::prompt_password(prompt_text)
+            .map_err(|e| format!("Failed to read passphrase: {}", e))?,
+    );
 
-    let pass2 = rpassword::prompt_password("Confirm passphrase: ")
-        .map_err(|e| format!("Failed to read passphrase confirmation: {}", e))?;
+    let pass2 = Zeroizing::new(
+        rpassword::prompt_password("Confirm passphrase: ")
+            .map_err(|e| format!("Failed to read passphrase confirmation: {}", e))?,
+    );
 
-    if pass1 != pass2 {
+    if *pass1 != *pass2 {
         return Err("Passphrases do not match".to_string());
     }
 
     validate_passphrase_strength(&pass1)?;
 
-    Ok(Zeroizing::new(pass1))
+    Ok(pass1)
 }
 
 pub(crate) fn prompt_for_new_passphrase() -> Result<Zeroizing<String>, String> {

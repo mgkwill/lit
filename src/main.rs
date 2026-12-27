@@ -1009,6 +1009,7 @@ fn run() {
                     let output = formatter::format_response(&resp, format);
                     use std::io::Write;
                     if std::io::stdout().write_all(&output).is_err() {
+                        crypto::encryption::clear_dek_cache();
                         process::exit(1);
                     }
                     println!();
@@ -1097,7 +1098,7 @@ fn run() {
                     } else {
                         None
                     };
-                    let mut resp = commands::merge::execute_with_options(
+                    let resp = commands::merge::execute_with_options_and_key(
                         branch.expect("branch required for merge"),
                         strategy,
                         commands::merge::MergeOptions {
@@ -1106,18 +1107,8 @@ fn run() {
                             ff_only,
                             message,
                         },
+                        unlocked.as_ref().map(|(_, kp, _)| kp),
                     )?;
-                    if let Some((_label, keypair, _eph)) = unlocked {
-                        if resp.merged && !resp.fast_forward && !resp.has_conflicts {
-                            if let Some(hash) = resp.commit_hash.clone() {
-                                let root = core::find_repo_root()?;
-                                let signed_hash = commands::key::sign_commit_at_head_with_keypair(
-                                    &root, &hash, &keypair,
-                                )?;
-                                resp.commit_hash = Some(signed_hash.to_string());
-                            }
-                        }
-                    }
                     Ok(resp)
                 })();
                 run!(result);
@@ -1202,6 +1193,7 @@ fn run() {
                 ephemeral,
                 key,
                 allowed_signers,
+                true,
             ))
         }
         Commands::Key { command } => match command {

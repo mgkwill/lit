@@ -776,7 +776,7 @@ pub enum TagResponse {
         algorithm: String,
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
+        signature_status: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fingerprint: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

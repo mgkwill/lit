@@ -42,7 +42,8 @@ pub fn execute(destination: String) -> Result<ExportGitResponse, LitError> {
             refs.insert(name, reference.hash);
         }
     }
-    let head_file = match fs::read_to_string(repo_root.join(".lit/HEAD")) {
+    let head_file = match crate::core::refs::read_ref_file(&repo_root, &repo_root.join(".lit/HEAD"))
+    {
         Ok(value) => value,
         Err(e) if e.kind() == ErrorKind::NotFound => "ref: refs/heads/main".to_owned(),
         Err(e) => return Err(format!("Read Lit HEAD: {e}").into()),

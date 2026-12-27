@@ -21,8 +21,8 @@ pub fn execute_with_options(
         std::env::current_dir().map_err(|e| format!("Failed to get current directory: {}", e))?
     };
 
-    // Check if already a repository
-    if repo_path.join(".lit").exists() {
+    // Check if already a repository (fast check before prompting for passphrase).
+    if repo_path.join(".lit").symlink_metadata().is_ok() {
         return Err(format!("Repository already exists at {}", repo_path.display()).into());
     }
 
@@ -35,9 +35,18 @@ pub fn execute_with_options(
         None
     };
 
-    // Create .lit directory
+    // Ensure parent repo directory exists, then create `.lit` exclusively so a
+    // competing initializer cannot be overwritten or deleted during cleanup.
+    fs::create_dir_all(&repo_path)
+        .map_err(|e| format!("Failed to create repository directory: {}", e))?;
     let lit_dir = repo_path.join(".lit");
-    fs::create_dir_all(&lit_dir).map_err(|e| format!("Failed to create .lit directory: {}", e))?;
+    match fs::create_dir(&lit_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("Repository already exists at {}", repo_path.display()).into());
+        }
+        Err(e) => return Err(format!("Failed to create .lit directory: {}", e).into()),
+    }
 
     let init_result = (|| -> Result<(), crate::errors::LitError> {
         // Create subdirectories

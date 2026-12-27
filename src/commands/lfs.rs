@@ -254,14 +254,13 @@ pub fn store_lfs_object(
     repo_root: &Path,
     content: &[u8],
 ) -> Result<LfsPointer, crate::errors::LitError> {
-    // Always hold the shared key-write guard before reading encryption config
-    // so concurrent `enable-encryption` cannot miss a newly written plaintext object.
+    let pointer = LfsPointer::from_content(content);
+    // Validate `.lit` and LFS path components BEFORE opening/creating encryption.guard.
+    let _ = lfs_object_path(repo_root, &pointer.oid)?;
     let _key_guard =
         lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
     require_rotation_complete(repo_root)?;
-    let pointer = LfsPointer::from_content(content);
     let obj_path = lfs_object_path(repo_root, &pointer.oid)?;
-
     let config = EncryptionConfig::load(repo_root)?;
     if config.enabled {
         let manager = EncryptionManager::for_repository(repo_root, None, true)?;
@@ -280,10 +279,12 @@ pub fn read_lfs_object(
     repo_root: &Path,
     pointer: &LfsPointer,
 ) -> Result<Vec<u8>, crate::errors::LitError> {
+    pointer.validate()?;
+    // Validate `.lit` and LFS path components BEFORE opening/creating encryption.guard.
+    let _ = lfs_object_path(repo_root, &pointer.oid)?;
     let _key_guard =
         lock_key_writes(repo_root, false).map_err(|e| format!("Lock encryption key: {e}"))?;
     require_rotation_complete(repo_root)?;
-    pointer.validate()?;
     let obj_path = lfs_object_path(repo_root, &pointer.oid)?;
     let meta = fs::symlink_metadata(&obj_path)
         .map_err(|e| format!("Failed to inspect LFS object: {e}"))?;
