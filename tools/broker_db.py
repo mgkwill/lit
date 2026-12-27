@@ -5,6 +5,7 @@ journal mode with synchronous=FULL so sidecars (-wal, -shm, -journal) remain
 detectable and rejected by checkpoint, replica, and failover invariants.
 """
 from contextlib import closing
+import os
 from pathlib import Path
 import sqlite3
 
@@ -83,50 +84,42 @@ _BUMP_SQL = (
 )
 
 
-def _trigger_ddl(table):
+def _expected_triggers(table):
     if table == 'metadata':
-        return f"""
-CREATE TRIGGER IF NOT EXISTS tr_mutrev_metadata_ins
-AFTER INSERT ON metadata
-WHEN NEW.key != 'mutation_revision'
-BEGIN
-    {_BUMP_SQL}
-END;
-CREATE TRIGGER IF NOT EXISTS tr_mutrev_metadata_upd
-AFTER UPDATE ON metadata
-WHEN NEW.key != 'mutation_revision' OR OLD.key != 'mutation_revision'
-BEGIN
-    {_BUMP_SQL}
-END;
-CREATE TRIGGER IF NOT EXISTS tr_mutrev_metadata_del
-AFTER DELETE ON metadata
-WHEN OLD.key != 'mutation_revision'
-BEGIN
-    {_BUMP_SQL}
-END;
-"""
-    return f"""
-CREATE TRIGGER IF NOT EXISTS tr_mutrev_{table}_ins
-AFTER INSERT ON {table}
-BEGIN
-    {_BUMP_SQL}
-END;
-CREATE TRIGGER IF NOT EXISTS tr_mutrev_{table}_upd
-AFTER UPDATE ON {table}
-BEGIN
-    {_BUMP_SQL}
-END;
-CREATE TRIGGER IF NOT EXISTS tr_mutrev_{table}_del
-AFTER DELETE ON {table}
-BEGIN
-    {_BUMP_SQL}
-END;
-"""
+        return {
+            f'tr_mutrev_{table}_ins': (
+                "CREATE TRIGGER tr_mutrev_metadata_ins AFTER INSERT ON metadata "
+                "WHEN NEW.key != 'mutation_revision' BEGIN " + _BUMP_SQL + " END"
+            ),
+            f'tr_mutrev_{table}_upd': (
+                "CREATE TRIGGER tr_mutrev_metadata_upd AFTER UPDATE ON metadata "
+                "WHEN NEW.key != 'mutation_revision' OR OLD.key != 'mutation_revision' BEGIN " + _BUMP_SQL + " END"
+            ),
+            f'tr_mutrev_{table}_del': (
+                "CREATE TRIGGER tr_mutrev_metadata_del AFTER DELETE ON metadata "
+                "WHEN OLD.key != 'mutation_revision' BEGIN " + _BUMP_SQL + " END"
+            ),
+        }
+    return {
+        f'tr_mutrev_{table}_ins': (
+            f"CREATE TRIGGER tr_mutrev_{table}_ins AFTER INSERT ON {table} BEGIN " + _BUMP_SQL + " END"
+        ),
+        f'tr_mutrev_{table}_upd': (
+            f"CREATE TRIGGER tr_mutrev_{table}_upd AFTER UPDATE ON {table} BEGIN " + _BUMP_SQL + " END"
+        ),
+        f'tr_mutrev_{table}_del': (
+            f"CREATE TRIGGER tr_mutrev_{table}_del AFTER DELETE ON {table} BEGIN " + _BUMP_SQL + " END"
+        ),
+    }
+
+
+def _normalize_sql(sql):
+    return ' '.join((sql or '').split()).rstrip(';')
 
 
 def has_sidecars(db_path):
     path = Path(db_path)
-    return any(path.with_name(path.name + suffix).exists() for suffix in SIDECAR_SUFFIXES)
+    return any(os.path.lexists(path.with_name(path.name + suffix)) for suffix in SIDECAR_SUFFIXES)
 
 
 def connect(root, *, readonly=False):
@@ -173,12 +166,10 @@ def read_mutation_revision(db):
         row = db.execute("SELECT value FROM metadata WHERE key='mutation_revision'").fetchone()
     except sqlite3.OperationalError:
         return None
-    if not row:
+    if not row or not isinstance(row[0], str) or not row[0].isdigit():
         return None
-    try:
-        return int(row[0])
-    except (TypeError, ValueError):
-        return None
+    value = int(row[0])
+    return value if value >= 0 else None
 
 
 def read_mutation_revision_path(db_path):
@@ -195,12 +186,25 @@ def bump_mutation_revision(db):
 
 
 def _install_triggers(db, tables):
-    existing = {
+    existing_tables = {
         name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
+    existing_triggers = {
+        name: sql
+        for name, sql in db.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'")
+    }
+    repaired = False
     for table in tables:
-        if table in existing:
-            db.executescript(_trigger_ddl(table))
+        if table not in existing_tables:
+            continue
+        for tname, expected_sql in _expected_triggers(table).items():
+            actual_sql = existing_triggers.get(tname)
+            if actual_sql is None or _normalize_sql(actual_sql) != _normalize_sql(expected_sql):
+                db.execute(f'DROP TRIGGER IF EXISTS {tname}')
+                db.execute(expected_sql)
+                if actual_sql is not None:
+                    repaired = True
+    return repaired
 
 
 def _ensure_metadata_defaults(db, version):
@@ -217,13 +221,15 @@ def _needs_trigger_install(db, tables):
         name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
     existing_triggers = {
-        name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
+        name: sql
+        for name, sql in db.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'")
     }
     for table in tables:
         if table not in existing_tables:
             return True
-        for suffix in ('ins', 'upd', 'del'):
-            if f'tr_mutrev_{table}_{suffix}' not in existing_triggers:
+        for tname, expected_sql in _expected_triggers(table).items():
+            actual_sql = existing_triggers.get(tname)
+            if actual_sql is None or _normalize_sql(actual_sql) != _normalize_sql(expected_sql):
                 return True
     return False
 
@@ -242,7 +248,9 @@ def initialize_core(db):
     with db:
         db.executescript(_CORE_DDL)
         _ensure_metadata_defaults(db, CORE_SCHEMA_VERSION)
-        _install_triggers(db, CORE_TABLES)
+        repaired = _install_triggers(db, CORE_TABLES)
+        if repaired:
+            bump_mutation_revision(db)
         if current_user_ver < CORE_SCHEMA_VERSION:
             db.execute(f'PRAGMA user_version={CORE_SCHEMA_VERSION}')
 
@@ -255,7 +263,9 @@ def initialize_admission(db):
         db.executescript(_ADMISSION_DDL)
         if read_schema_version(db) is None and _table_exists(db, 'metadata'):
             db.execute("INSERT OR IGNORE INTO metadata(key, value) VALUES ('mutation_revision', '0')")
-        _install_triggers(db, ('publications',) + ADMISSION_TABLES)
+        repaired = _install_triggers(db, ('publications',) + ADMISSION_TABLES)
+        if repaired and _table_exists(db, 'metadata'):
+            bump_mutation_revision(db)
 
 
 def _table_exists(db, table):
@@ -275,10 +285,10 @@ def initialize_broker(db):
         db.executescript(_PUBLICATION_DDL)
         db.executescript(_ADMISSION_DDL)
         _ensure_metadata_defaults(db, SCHEMA_VERSION)
-        _install_triggers(db, BROKER_TABLES)
-        # If upgrading from an older schema version that predates mutation_revision,
-        # advance the revision so the next replica sync uploads the upgraded schema.
-        if previous_version is not None and previous_version < SCHEMA_VERSION:
+        repaired = _install_triggers(db, BROKER_TABLES)
+        # Advance mutation_revision when upgrading schema or repairing drifted triggers
+        # so the next replica sync persists the repaired authority state.
+        if repaired or (previous_version is not None and previous_version < SCHEMA_VERSION):
             bump_mutation_revision(db)
         if read_user_version(db) < SCHEMA_VERSION:
             db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')

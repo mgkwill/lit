@@ -303,6 +303,75 @@ class ReplicaTests(unittest.TestCase):
             with self.assertRaises(replica.ReplicaUnavailable):
                 client_replica.sync()
 
+    def test_authority_rejects_mutation_revision_rollback_and_sidecar_fails_closed(self):
+        import broker_db
+        broker_root = self.root / 'rollback-check'
+        with queue.database(broker_root) as db:
+            broker_db.initialize_broker(db)
+            with db:
+                db.execute("INSERT INTO metadata VALUES ('manifest', ?)", (queue.encoded(BINDING),))
+                db.execute("INSERT INTO metadata VALUES ('step', '1')")
+        db_path = broker_root / 'queue.sqlite'
+        snap1 = db_path.read_bytes()
+        with queue.database(broker_root) as db, db:
+            db.execute("INSERT INTO metadata VALUES ('step2', '2')")
+            high_rev = broker_db.read_mutation_revision(db)
+        snap2 = db_path.read_bytes()
+
+        rep_dir = self.root / 'replica-rollback'
+        rep_dir.mkdir()
+        auth = replica.Authority(rep_dir, BINDING, lambda: self.provider,
+                                 lambda: ('reader', 100), lambda: ('broker-reader', 100))
+        auth.request('manager', '/bootstrap', b'{"holder":"primary"}\n' + snap1, 0, -1)
+        head = auth.request('primary', '/checkpoint', snap2, 1, 0)
+        self.assertEqual(head['revision'], 1)
+        # Authority itself MUST reject a snapshot with a lower mutation_revision
+        # even if epoch and revision match.
+        with self.assertRaises(replica.Rejected):
+            auth.request('primary', '/checkpoint', snap1, 1, 1)
+
+        # Pending flush MUST advance _last_synced_revision watermark.
+        class LocalClient:
+            def call(inner, route, data=None, epoch=None, revision=None, binary=False):
+                return auth.request('primary', route, data or b'', epoch or 1, revision if revision is not None else 0)
+        with patch.object(replica, 'Client', return_value=LocalClient()):
+            br = replica.BrokerReplica({'url': 'https://r.invalid', 'ca': 'c', 'cert': 'c', 'key': 'k', 'actor': 'primary'}, broker_root)
+        br.state = head
+        br.pending = snap2
+        br._pending_meta = (high_rev, br._file_signature(db_path))
+        br.flush()
+        self.assertEqual(br._last_synced_revision, high_rev)
+
+        # Broken symlink sidecar MUST fail closed (lexists, not exists).
+        sidecar = db_path.with_name('queue.sqlite-wal')
+        sidecar.symlink_to(self.root / 'nonexistent-target')
+        try:
+            with self.assertRaises(replica.ReplicaUnavailable):
+                br.sync()
+        finally:
+            sidecar.unlink()
+
+        # Missing/malformed mutation_revision MUST fail closed.
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE metadata SET value='not-an-int' WHERE key='mutation_revision'")
+        with self.assertRaises(replica.ReplicaUnavailable):
+            br.sync()
+
+    def test_drifted_mutation_trigger_is_repaired_and_advances_revision(self):
+        import broker_db
+        tmp_dir = self.root / 'trigger-drift'
+        with queue.database(tmp_dir) as db:
+            broker_db.initialize_broker(db)
+            before = broker_db.read_mutation_revision(db)
+            with db:
+                db.execute('DROP TRIGGER tr_mutrev_tasks_ins')
+                db.execute("CREATE TRIGGER tr_mutrev_tasks_ins AFTER INSERT ON tasks BEGIN SELECT 1; END")
+            repaired_rev = broker_db.initialize_broker(db)
+            self.assertGreater(repaired_rev, before)
+            with db:
+                db.execute("INSERT INTO tasks VALUES ('repaired', 1)")
+            self.assertGreater(broker_db.read_mutation_revision(db), repaired_rev)
+
     def test_mutation_revision_triggers_cover_every_broker_table(self):
         import broker_db
         tmp_dir = self.root / 'trigger-check'

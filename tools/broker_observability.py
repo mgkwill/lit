@@ -26,6 +26,23 @@ KNOWN_ROUTES = frozenset((
     '/status',
 ))
 
+REPLICA_ROUTES = frozenset((
+    '/backup',
+    '/bootstrap',
+    '/broker-reader',
+    '/checkpoint',
+    '/head',
+    '/promote',
+    '/provider',
+    '/reader',
+    '/snapshot',
+))
+
+_SECRET_MARKER_RE = re.compile(
+    r'(lit_claim_v1_|ghs_|ghp_|github_pat_|BEGIN\s+[A-Z ]+PRIVATE\s+KEY|Bearer\s+)',
+    re.IGNORECASE,
+)
+
 FORBIDDEN_LOG_KEYS = frozenset((
     'app_key',
     'authorization',
@@ -49,7 +66,8 @@ def utc_timestamp():
 
 
 def normalize_request_id(raw):
-    if isinstance(raw, str) and REQUEST_ID_RE.fullmatch(raw):
+    if (isinstance(raw, str) and REQUEST_ID_RE.fullmatch(raw)
+            and not _SECRET_MARKER_RE.search(raw)):
         return raw
     return secrets.token_hex(8)
 
@@ -58,18 +76,16 @@ def normalize_route(route):
     return route if route in KNOWN_ROUTES else '/other'
 
 
+def normalize_replica_route(route):
+    return route if route in REPLICA_ROUTES else '/other'
+
+
 def _scrub_fields(fields):
     clean = {}
     for key, value in fields.items():
         if key.casefold() in FORBIDDEN_LOG_KEYS:
             continue
-        if isinstance(value, str) and (
-            value.startswith('lit_claim_v1_')
-            or value.startswith('ghs_')
-            or value.startswith('ghp_')
-            or value.startswith('github_pat_')
-            or 'BEGIN ' in value
-        ):
+        if isinstance(value, str) and _SECRET_MARKER_RE.search(value):
             clean[key] = '[redacted]'
         else:
             clean[key] = value

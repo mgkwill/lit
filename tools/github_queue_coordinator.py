@@ -209,13 +209,14 @@ def required_frozen_specs(db):
 
 def record(db, number, phase, **details):
     previous = db.execute("SELECT phase FROM proposals WHERE number=?", (number,)).fetchone()[0]
+    if phase == previous and not details:
+        return
     with db:
-        db.execute("UPDATE proposals SET phase=? WHERE number=?", (phase, number))
-        if phase != previous or details:
-            db.execute("INSERT INTO events(number,kind,data,created) VALUES (?,?,?,?)",
-                       (number, phase, encoded(details), time.time()))
-    if phase != previous or details:
-        output(event=phase, number=number, **details)
+        if phase != previous:
+            db.execute("UPDATE proposals SET phase=? WHERE number=?", (phase, number))
+        db.execute("INSERT INTO events(number,kind,data,created) VALUES (?,?,?,?)",
+                   (number, phase, encoded(details), time.time()))
+    output(event=phase, number=number, **details)
 
 
 def action(db, github, number, kind, pr):
@@ -433,7 +434,10 @@ def tick(db, github, manifest, args):
         remaining = rotate(ordinary, getattr(args, 'proposal_cursor', 0))[:limit-len(priority)]
         ordered = priority + remaining
         priority_numbers = {row['number'] for row in priority}
+    stop_event = getattr(args, 'stop_event', None)
     for row in ordered:
+        if stop_event is not None and stop_event.is_set():
+            return
         spec = json.loads(row['spec'])
         if limit is not None:
             # Advance even on a transient failure so one stuck task cannot
@@ -444,6 +448,8 @@ def tick(db, github, manifest, args):
             if 'task' in spec:
                 locks.enter_context(ownership.fence(args.state, spec['task']))
             proposal_tick(db, github, manifest, args, specs, row)
+    if stop_event is not None and stop_event.is_set():
+        return
     reconcile_integration(db, github, manifest, args)
 
 
@@ -503,14 +509,16 @@ def proposal_tick(db, github, manifest, args, specs, row):
         record(db, number, "queued")
         since = row["stale_since"] if row["entry_id"] == entry["id"] else None
         if not conflict_entry(pr):
-            with db:
-                db.execute("UPDATE proposals SET stale_since=NULL,entry_id=? WHERE number=?",
-                           (entry["id"], number))
+            if row["stale_since"] is not None or row["entry_id"] != entry["id"]:
+                with db:
+                    db.execute("UPDATE proposals SET stale_since=NULL,entry_id=? WHERE number=?",
+                               (entry["id"], number))
             return
         since = since if since is not None else time.time()
-        with db:
-            db.execute("UPDATE proposals SET stale_since=?,entry_id=? WHERE number=?",
-                       (since, entry["id"], number))
+        if row["stale_since"] != since or row["entry_id"] != entry["id"]:
+            with db:
+                db.execute("UPDATE proposals SET stale_since=?,entry_id=? WHERE number=?",
+                           (since, entry["id"], number))
         if time.time() - since < args.stale_seconds:
             return
         main = snapshot["ref"]["target"]["oid"]

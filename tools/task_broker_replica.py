@@ -67,10 +67,18 @@ class Authority:
         db.execute('PRAGMA synchronous=FULL')
         return db
 
-    def validate(self, data):
+    def validate(self, data, previous_data=None):
         with staging_file(self.root) as path:
             path.write_bytes(data)
             verify_checkpoint(path, self.manifest)
+            incoming_rev = broker_db.read_mutation_revision_path(path)
+        if previous_data is not None:
+            with staging_file(self.root) as prev_path:
+                prev_path.write_bytes(previous_data)
+                previous_rev = broker_db.read_mutation_revision_path(prev_path)
+            if previous_rev is not None:
+                if incoming_rev is None or incoming_rev < previous_rev:
+                    raise Rejected('checkpoint mutation revision regressed')
 
     def head(self, row):
         return {name: row[name] for name in ('holder', 'epoch', 'revision', 'sha256')} | {
@@ -120,7 +128,8 @@ class Authority:
                 if revision != row['revision']:
                     raise Rejected('checkpoint revision differs')
                 if checksum != row['sha256']:
-                    self.validate(data)
+                    previous = bytes(db.execute('SELECT snapshot FROM authority WHERE id=1').fetchone()[0])
+                    self.validate(data, previous_data=previous)
                     db.execute('UPDATE authority SET revision=revision+1,sha256=?,snapshot=? WHERE id=1',
                                (checksum, data))
                     return self.head(row) | {'revision':row['revision']+1,'sha256':checksum}
@@ -215,6 +224,7 @@ class BrokerReplica:
         self.root = Path(root)
         self.state = None
         self.pending = None
+        self._pending_meta = None
         self._last_synced_revision = None
         self._last_synced_stat = None
         self.sync_backups = 0
@@ -242,7 +252,7 @@ class BrokerReplica:
             verify_checkpoint(path,manifest)
             with path.open('rb') as source:
                 os.fsync(source.fileno())
-            if any((self.root/('queue.sqlite'+suffix)).exists() for suffix in ('-wal','-journal','-shm')):
+            if broker_db.has_sidecars(self.root/'queue.sqlite'):
                 raise ReplicaUnavailable('local SQLite sidecar requires offline recovery')
             os.replace(path,self.root/'queue.sqlite')
             directory=os.open(self.root,os.O_RDONLY)
@@ -251,6 +261,8 @@ class BrokerReplica:
             finally:
                 os.close(directory)
         self.state = head
+        self.pending = None
+        self._pending_meta = None
         self._last_synced_revision = None
         self._last_synced_stat = None
 
@@ -273,7 +285,14 @@ class BrokerReplica:
             self.sync_errors += 1
             raise ReplicaUnavailable('replica acknowledged different authority')
         self.state = result
+        meta = self._pending_meta
         self.pending = None
+        self._pending_meta = None
+        if meta is not None:
+            rev, sig = meta
+            if rev is not None and (self._last_synced_revision is None or rev >= self._last_synced_revision):
+                self._last_synced_revision = rev
+                self._last_synced_stat = sig
         self.sync_uploads += 1
 
     def _file_signature(self, path):
@@ -283,23 +302,23 @@ class BrokerReplica:
     def sync(self, *, force=False):
         self.flush()
         db_path = self.root / 'queue.sqlite'
-        # Check mutation_revision and file identity before executing a full backup.
-        # Pure read GETs and no-op ticks skip sqlite3.backup() safely.
-        rev_before = None
-        sig_before = None
+        # Fail closed on unexpected sidecars or unreadable/missing mutation_revision.
+        if broker_db.has_sidecars(db_path):
+            self.sync_errors += 1
+            raise ReplicaUnavailable('local SQLite sidecar requires offline recovery')
         try:
-            if not broker_db.has_sidecars(db_path):
-                rev_before = broker_db.read_mutation_revision_path(db_path)
-                sig_before = self._file_signature(db_path)
+            rev_before = broker_db.read_mutation_revision_path(db_path)
+            sig_before = self._file_signature(db_path)
         except (OSError, sqlite3.Error):
-            rev_before = None
-            sig_before = None
-        if (rev_before is not None and self._last_synced_revision is not None
-                and rev_before < self._last_synced_revision):
+            self.sync_errors += 1
+            raise ReplicaUnavailable('local mutation revision unavailable') from None
+        if rev_before is None:
+            self.sync_errors += 1
+            raise ReplicaUnavailable('local mutation revision unavailable')
+        if self._last_synced_revision is not None and rev_before < self._last_synced_revision:
             self.sync_errors += 1
             raise ReplicaUnavailable('local mutation revision regressed')
         if (not force and self.pending is None
-                and rev_before is not None and sig_before is not None
                 and rev_before == self._last_synced_revision
                 and sig_before == self._last_synced_stat):
             self.sync_skips += 1
@@ -311,14 +330,15 @@ class BrokerReplica:
                     source.execute(f'PRAGMA busy_timeout={broker_db.BUSY_TIMEOUT_MS}')
                     source.backup(target)
                 self.pending = path.read_bytes()
+                self._pending_meta = (rev_before, sig_before)
             self.sync_backups += 1
             if digest(self.pending) == self.state['sha256']:
                 self.pending = None
-            else:
-                self.flush()
-            if rev_before is not None and sig_before is not None:
+                self._pending_meta = None
                 self._last_synced_revision = rev_before
                 self._last_synced_stat = sig_before
+            else:
+                self.flush()
             return True
         except ReplicaUnavailable:
             raise
@@ -376,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
                 'replica_http_request',
                 request_id=request_id,
                 method=self.command,
-                route=urlsplit(self.path).path,
+                route=obs.normalize_replica_route(urlsplit(self.path).path),
                 status=self._response_status or 500,
                 actor=actor or 'anonymous',
                 duration_ms=round((time.monotonic() - started) * 1000.0, 3),
@@ -474,6 +494,7 @@ def main():
         prev_int = signal.signal(signal.SIGINT, _on_stop)
         print(json.dumps({'port':server.server_port}),flush=True)
         shutdown_timeout = float(config.get('shutdown_timeout_seconds', 10.0))
+        drained = False
         try:
             server.timeout = 0.1
             while not server.stopping.is_set():
@@ -494,8 +515,11 @@ def main():
             drained = server.drain_connections(timeout=shutdown_timeout)
             signal.signal(signal.SIGTERM, prev_term)
             signal.signal(signal.SIGINT, prev_int)
-            obs.log_event('shutdown_complete', service='lit-task-broker-replica', drained=drained)
-    return 0
+            if drained:
+                obs.log_event('shutdown_complete', service='lit-task-broker-replica', drained=True)
+            else:
+                obs.log_event('shutdown_incomplete', service='lit-task-broker-replica', drained=False)
+    return 0 if drained else 1
 
 
 if __name__ == '__main__':

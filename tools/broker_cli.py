@@ -224,42 +224,52 @@ def cmd_init_pki(args):
 
 
 def cmd_revoke_client(args):
+    import task_ownership as ownership
     config_path = task_broker.private_file(args.config)
-    raw_bytes = config_path.read_bytes()
-    config = json.loads(raw_bytes.decode('utf-8'))
-    principals = config.get('principals')
-    if not isinstance(principals, dict):
-        raise ValueError('config is missing principals map')
-
     if args.cert:
         target_fp = _cert_fingerprint(args.cert)
     else:
         target_fp = args.fingerprint.strip().lower()
     if not FINGERPRINT_RE.fullmatch(target_fp):
         raise ValueError('invalid SHA-256 DER fingerprint')
-    if target_fp not in principals:
-        raise ValueError('fingerprint not present in broker principals')
 
-    removed = principals[target_fp]
-    updated_principals = {k: v for k, v in principals.items() if k != target_fp}
-    updated_config = dict(config)
-    updated_config['principals'] = updated_principals
-    remaining_owners = sorted({
-        p['owner'] for p in updated_principals.values()
-        if isinstance(p, dict) and p.get('role') == 'worker' and p.get('owner')
-    })
+    # Serialize concurrent config revocations across the full read-modify-write.
+    with ownership.state_lock(
+        config_path.parent,
+        '.' + config_path.name + '.lock',
+        'another config update is in progress',
+    ):
+        config_path = task_broker.private_file(config_path)
+        raw_bytes = config_path.read_bytes()
+        config = json.loads(raw_bytes.decode('utf-8'))
+        if not isinstance(config, dict):
+            raise ValueError('config root must be an object')
+        principals = config.get('principals')
+        if not isinstance(principals, dict):
+            raise ValueError('config is missing principals map')
+        if target_fp not in principals:
+            raise ValueError('fingerprint not present in broker principals')
 
-    backup_path = None
-    if not args.dry_run:
-        backup_dir = Path(args.backup_dir) if args.backup_dir else config_path.parent
-        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        stamp = f'{time.time_ns()}'
-        backup_path = backup_dir / f'{config_path.name}.bak.{stamp}'
-        with checkpoint.staging_file(backup_dir) as staged_backup:
-            staged_backup.write_bytes(raw_bytes)
-            staged_backup.chmod(0o600)
-            checkpoint.install_new(staged_backup, backup_path)
-        _atomic_write_private(config_path, (json.dumps(updated_config, indent=2) + '\n').encode('utf-8'))
+        removed = principals[target_fp]
+        updated_principals = {k: v for k, v in principals.items() if k != target_fp}
+        updated_config = dict(config)
+        updated_config['principals'] = updated_principals
+        remaining_owners = sorted({
+            p['owner'] for p in updated_principals.values()
+            if isinstance(p, dict) and p.get('role') == 'worker' and p.get('owner')
+        })
+
+        backup_path = None
+        if not args.dry_run:
+            backup_dir = Path(args.backup_dir) if args.backup_dir else config_path.parent
+            backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            stamp = f'{time.time_ns()}'
+            backup_path = backup_dir / f'{config_path.name}.bak.{stamp}'
+            with checkpoint.staging_file(backup_dir) as staged_backup:
+                staged_backup.write_bytes(raw_bytes)
+                staged_backup.chmod(0o600)
+                checkpoint.install_new(staged_backup, backup_path)
+            _atomic_write_private(config_path, (json.dumps(updated_config, indent=2) + '\n').encode('utf-8'))
 
     receipt = {
         'revoked_fingerprint': target_fp,

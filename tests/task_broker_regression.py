@@ -1175,20 +1175,37 @@ class BrokerTests(unittest.TestCase):
         # Other worker cert still works normally.
         self.assertEqual(self.call('other', '/claims')['claims'], [])
 
-        # Invalid config during SIGHUP must fail safe and keep existing allowlist.
+        # Invalid config during SIGHUP (including JSON array) must fail safe and keep existing allowlist.
         saved_config = self.path.read_text()
-        self.path.write_text('{not valid json')
-        self.path.chmod(0o600)
-        self.process.send_signal(signal.SIGHUP)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if 'reload_failed' in (self.root / 'service.log').read_text():
-                break
-            time.sleep(0.05)
-        self.assertIn('reload_failed', (self.root / 'service.log').read_text())
-        self.assertEqual(self.call('other', '/claims')['claims'], [])
+        for bad_payload in ('{not valid json', '[]'):
+            self.path.write_text(bad_payload)
+            self.path.chmod(0o600)
+            before_count = (self.root / 'service.log').read_text().count('reload_failed')
+            self.process.send_signal(signal.SIGHUP)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if (self.root / 'service.log').read_text().count('reload_failed') > before_count:
+                    break
+                time.sleep(0.05)
+            self.assertGreater((self.root / 'service.log').read_text().count('reload_failed'), before_count)
+            self.assertEqual(self.call('other', '/claims')['claims'], [])
         self.path.write_text(saved_config)
         self.path.chmod(0o600)
+
+    def test_observability_scrubs_substrings_and_normalizes_replica_routes(self):
+        import io
+        if str(CLI.parent) not in sys.path:
+            sys.path.insert(0, str(CLI.parent))
+        import broker_observability as obs
+        buf = io.StringIO()
+        obs.log_event('test', stream=buf, detail='prefix-ghp_secretvalue123-suffix')
+        entry = json.loads(buf.getvalue())
+        self.assertEqual(entry['detail'], '[redacted]')
+        self.assertNotIn('ghp_secretvalue123', buf.getvalue())
+        req_id = obs.normalize_request_id('x-lit_claim_v1_abcdef')
+        self.assertNotIn('lit_claim_v1_', req_id)
+        self.assertEqual(obs.normalize_replica_route('/head'), '/head')
+        self.assertEqual(obs.normalize_replica_route('/unknown/ghp_secretvalue'), '/other')
 
     def test_authenticated_prometheus_metrics_and_structured_json_logs(self):
         self.start()

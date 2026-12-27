@@ -414,7 +414,7 @@ class Handler(BaseHTTPRequestHandler):
                 if (set(body)!={'claim'} or not isinstance(body['claim'],str)
                         or not re.fullmatch(r'[0-9a-f]{32}',body['claim'])):
                     return self.reply(400,{'error':'invalid_publication_claim'})
-                return self.reply(200,reconcile_publication(self.server,state,body['claim']))
+                return self.reply(200,reconcile_publication(self.server,state,body['claim'],auth=auth))
             if self.path == '/policy':
                 if set(body)!={'observed_at','rules','workers'} or not isinstance(body['observed_at'],(int,float)) or not math.isfinite(body['observed_at']):
                     raise ValueError('invalid observation')
@@ -655,14 +655,15 @@ def publication_receipt(claim, head, branch, author, number):
         k:claim[k] for k in ('task','generation','claim','base')}
 
 
-def reconcile_publication(server, state, claim_id):
+def reconcile_publication(server, state, claim_id, auth=None):
+    effective_auth = auth if auth is not None else server.auth
     with queue.database(state) as db:
         initial=db.execute('SELECT task FROM claims WHERE claim=?',(claim_id,)).fetchone()
         if not initial:
             raise admission.Rejected('publication_not_found',404)
         with ownership.fence(state,initial['task']):
             claim=db.execute('SELECT * FROM claims WHERE claim=?',(claim_id,)).fetchone()
-            if claim['phase']!='active' or claim['owner'] not in server.owners:
+            if claim['phase']!='active' or claim['owner'] not in effective_auth.owners:
                 raise admission.Rejected('assignment_revoked')
             publication=db.execute('SELECT * FROM publications WHERE claim=?',(claim_id,)).fetchone()
             job=db.execute('SELECT * FROM publication_jobs WHERE claim=?',(claim_id,)).fetchone()
@@ -804,14 +805,19 @@ class PolicyGitHub(queue.GitHub):
 
 def coordinate(server, token_source, api_url):
     config=server.config;root=Path(config['state'])
-    args=SimpleNamespace(state=root,stale_seconds=config.get('stale_seconds',120),test_git_remote=None,max_proposals=4)
+    args=SimpleNamespace(state=root,stale_seconds=config.get('stale_seconds',120),
+                         test_git_remote=None,max_proposals=4,stop_event=server.stopping)
     next_tick=0
     while not server.stopping.is_set():
         try:
             replica=server.replica
             with server.replica_lock if replica else nullcontext():
+                if server.stopping.is_set():
+                    break
                 if replica:
                     replica.confirm()
+                    if server.stopping.is_set():
+                        break
                 try:
                     next_tick=coordinate_turn(server,root,args,token_source,api_url,next_tick)
                 finally:
@@ -827,18 +833,20 @@ def coordinate(server, token_source, api_url):
 
 def coordinate_turn(server,root,args,token_source,api_url,next_tick):
     for _ in range(8):
+        if server.stopping.is_set():
+            return next_tick
         if not admission.run_registration(server):
             break
     try:
-        if time.monotonic() >= next_tick:
+        if not server.stopping.is_set() and time.monotonic() >= next_tick:
             with queue.writer(root) as db:
                 saved = db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
-                if saved:
+                if saved and not server.stopping.is_set():
                     manifest = json.loads(saved[0])
                     github = PolicyGitHub(server, api_url, token_source())
                     github.authenticate_writer(manifest['repo'], force=True)
                     queue.tick(db, github, manifest, args)
-            if saved:
+            if saved and not server.stopping.is_set():
                 server.last_cycle = time.time()
                 server.last_error = None
             next_tick = time.monotonic() + server.config.get('poll_seconds', 5)
@@ -854,6 +862,8 @@ def reload_auth(server, config_path):
     """Atomically reload principal fingerprints and derived worker owners."""
     try:
         updated = json.loads(private_file(config_path).read_text())
+        if not isinstance(updated, dict):
+            raise ValueError('config_root_must_be_object')
         for key in IMMUTABLE_CONFIG_KEYS:
             if updated.get(key) != server.config.get(key):
                 raise ValueError('immutable_config_changed')
@@ -868,7 +878,7 @@ def reload_auth(server, config_path):
             owners=len(new_auth.owners),
         )
         return True
-    except (ValueError, OSError, KeyError, TypeError) as error:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
         if server.metrics is not None:
             server.metrics.inc_reload(ok=False)
         obs.log_event('reload_failed', error=type(error).__name__)
@@ -887,6 +897,8 @@ def main():
     service_locks=ExitStack()
     try:
         config=json.loads(private_file(args.config).read_text())
+        if not isinstance(config, dict):
+            raise ValueError('config root must be an object')
         manifest=config['manifest']
         if (set(manifest)!={'repo','main_ruleset','freeze_ruleset'}
                 or not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+',manifest['repo'])
@@ -1019,6 +1031,7 @@ def main():
                 json.dump({'port':server.server_port},ready)
             Path(ready.name).replace(args.ready_file)
         shutdown_timeout=float(config.get('shutdown_timeout_seconds', 10.0))
+        exit_code=0
         try:
             server.timeout=0.1
             while not server.stopping.is_set():
@@ -1049,12 +1062,15 @@ def main():
             worker.join(timeout=max(0.0, deadline-time.monotonic()))
             drained_worker=not worker.is_alive()
             classified=0
+            classified_ok=False
             synced=False
-            try:
-                with queue.writer(root) as db:
-                    classified=admission.classify_inflight(db)
-            except (ownership.AuthorityBusy, OSError, sqlite3.Error):
-                pass
+            if drained_worker:
+                try:
+                    with queue.writer(root) as db:
+                        classified=admission.classify_inflight(db)
+                    classified_ok=True
+                except (ownership.AuthorityBusy, OSError, sqlite3.Error) as error:
+                    obs.log_event('shutdown_classify_failed', error=type(error).__name__)
             if replica and drained_worker:
                 with server.replica_lock:
                     try:
@@ -1062,6 +1078,8 @@ def main():
                         synced=True
                     except (OSError, sqlite3.Error) as error:
                         obs.log_event('shutdown_sync_failed', error=type(error).__name__)
+            elif not replica:
+                synced=True
             try:
                 server.server_close()
             except OSError:
@@ -1069,11 +1087,15 @@ def main():
             signal.signal(signal.SIGTERM, prev_term)
             signal.signal(signal.SIGINT, prev_int)
             signal.signal(signal.SIGHUP, prev_hup)
+            clean=drained_http and drained_worker and classified_ok and synced
+            if not clean:
+                exit_code=1
             obs.log_event(
-                'shutdown_complete',
+                'shutdown_complete' if clean else 'shutdown_incomplete',
                 drained_http=drained_http,
                 drained_worker=drained_worker,
                 classified=classified,
+                classified_ok=classified_ok,
                 synced=synced,
             )
     except (ValueError,OSError,KeyError,ownership.AuthorityBusy) as error:
@@ -1081,7 +1103,7 @@ def main():
         return 1
     finally:
         service_locks.close()
-    return 0
+    return exit_code
 
 
 if __name__ == '__main__':

@@ -11,7 +11,27 @@ RUN apt-get update \
 
 WORKDIR /opt/openlit-broker
 COPY pyproject.toml ./
-COPY tools/ ./tools/
+COPY \
+    tools/broker_admission.py \
+    tools/broker_cli.py \
+    tools/broker_db.py \
+    tools/broker_observability.py \
+    tools/github_app_credentials.py \
+    tools/github_queue_coordinator.py \
+    tools/task_broker.py \
+    tools/task_broker_checkpoint.py \
+    tools/task_broker_client.py \
+    tools/task_broker_failover.py \
+    tools/task_broker_freeze_proposal.py \
+    tools/task_broker_policy_observer.py \
+    tools/task_broker_quorum.py \
+    tools/task_broker_quorum_backup.py \
+    tools/task_broker_quorum_backup_job.py \
+    tools/task_broker_renew_client.py \
+    tools/task_broker_replica.py \
+    tools/task_broker_workspace.py \
+    tools/task_ownership.py \
+    ./tools/
 
 RUN pip install --no-cache-dir --no-build-isolation .
 
