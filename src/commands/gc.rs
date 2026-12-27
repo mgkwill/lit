@@ -878,34 +878,12 @@ fn collect_refs_recursive(
             })?;
             let trimmed = content.trim();
             if let Some(target) = trimmed.strip_prefix("ref:") {
-                let target = target.trim();
-                validate_symbolic_ref_target(target, &path.display().to_string())?;
-                let target_path = repo_root.join(".lit").join(target);
-                let target_meta = fs::symlink_metadata(&target_path).map_err(|e| {
-                    LitError::repository(format!(
-                        "Refusing to prune: symbolic ref {} target missing or unreadable: {e}",
-                        path.display()
-                    ))
-                })?;
-                if !target_meta.file_type().is_file() {
-                    return Err(LitError::repository(format!(
-                        "Refusing to prune: symbolic ref {} target is not a regular file",
-                        path.display()
-                    )));
-                }
-                let target_content = read_ref_file(repo_root, &target_path).map_err(|e| {
-                    LitError::repository(format!(
-                        "Refusing to prune: cannot read symbolic ref {} target: {e}",
-                        path.display()
-                    ))
-                })?;
-                let target_trimmed = target_content.trim();
-                if !target_trimmed.starts_with("ref:") {
-                    roots.push((
-                        require_valid_oid(target_trimmed, &target_path.display().to_string())?,
-                        expected,
-                    ));
-                }
+                let resolved = resolve_symbolic_ref_chain(
+                    repo_root,
+                    target.trim(),
+                    &path.display().to_string(),
+                )?;
+                roots.push((resolved, expected));
             } else {
                 roots.push((
                     require_valid_oid(trimmed, &path.display().to_string())?,
@@ -920,6 +898,49 @@ fn collect_refs_recursive(
         }
     }
     Ok(())
+}
+
+fn resolve_symbolic_ref_chain(
+    repo_root: &Path,
+    initial_target: &str,
+    source: &str,
+) -> Result<ObjectHash, LitError> {
+    const MAX_SYMREF_DEPTH: usize = 64;
+    let mut visited = HashSet::new();
+    let mut current = initial_target.to_owned();
+    for _ in 0..MAX_SYMREF_DEPTH {
+        validate_symbolic_ref_target(&current, source)?;
+        let target_path = repo_root.join(".lit").join(&current);
+        if !visited.insert(target_path.clone()) {
+            return Err(LitError::repository(format!(
+                "Refusing to prune: symbolic ref cycle involving '{current}' from {source}"
+            )));
+        }
+        let meta = fs::symlink_metadata(&target_path).map_err(|e| {
+            LitError::repository(format!(
+                "Refusing to prune: symbolic ref target '{current}' from {source} missing or unreadable: {e}"
+            ))
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(LitError::repository(format!(
+                "Refusing to prune: symbolic ref target '{current}' from {source} is not a regular file"
+            )));
+        }
+        let content = read_ref_file(repo_root, &target_path).map_err(|e| {
+            LitError::repository(format!(
+                "Refusing to prune: cannot read symbolic ref target '{current}' from {source}: {e}"
+            ))
+        })?;
+        let trimmed = content.trim();
+        if let Some(next) = trimmed.strip_prefix("ref:") {
+            current = next.trim().to_owned();
+        } else {
+            return require_valid_oid(trimmed, &target_path.display().to_string());
+        }
+    }
+    Err(LitError::repository(format!(
+        "Refusing to prune: symbolic ref chain from {source} exceeded maximum depth ({MAX_SYMREF_DEPTH})"
+    )))
 }
 
 fn collect_head_root(
@@ -1340,7 +1361,14 @@ fn collect_merge_roots(
                     format!("Refusing to prune: malformed original_index in worktree.json: {e}")
                 })?;
                 for entry in idx.entries.values() {
-                    // Preserve every saved merge index entry as a local blob to match recovery validation.
+                    // External 40-hex Git submodule IDs have no local blob; preserve all other
+                    // saved merge index entries (including 192-hex native blobs) for recovery.
+                    if entry.mode == "160000"
+                        && entry.hash.len() == 40
+                        && entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        continue;
+                    }
                     roots.push((
                         require_valid_oid(
                             &entry.hash,

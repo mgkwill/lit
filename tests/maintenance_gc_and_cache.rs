@@ -689,6 +689,112 @@ fn gc_prune_works_across_real_tx_begin_and_rollback() {
 }
 
 #[test]
+fn gc_rejects_symbolic_ref_chain_type_mismatch_and_cycles() {
+    let f = RepoFixture::new();
+    fs::write(f.repo.join("a.txt"), "hello\n").unwrap();
+    f.run(&["add", "a.txt"]);
+    f.run(&["commit", "-m", "init"]);
+
+    let store = ObjectStore::new(&f.repo);
+    let orphan = store
+        .write(&Object::Blob(Blob::new(b"blob target".to_vec())))
+        .unwrap();
+
+    // Multi-hop chain: heads/topic -> refs/tags/alias -> refs/tags/end -> blob.
+    let tags_dir = f.repo.join(".lit/refs/tags");
+    fs::create_dir_all(&tags_dir).unwrap();
+    fs::write(tags_dir.join("end"), format!("{orphan}\n")).unwrap();
+    fs::write(tags_dir.join("alias"), "ref: refs/tags/end\n").unwrap();
+    let topic = f.repo.join(".lit/refs/heads/topic");
+    fs::write(&topic, "ref: refs/tags/alias\n").unwrap();
+
+    let err = f.run_err(&["gc", "--prune"]);
+    assert!(err.contains("expected 'commit'"), "{err}");
+    assert!(store.exists(&orphan));
+    fs::remove_file(&topic).unwrap();
+    fs::remove_file(tags_dir.join("alias")).unwrap();
+    fs::remove_file(tags_dir.join("end")).unwrap();
+
+    // Symbolic cycle: heads/cyc_a -> refs/heads/cyc_b -> refs/heads/cyc_a.
+    let cyc_a = f.repo.join(".lit/refs/heads/cyc_a");
+    let cyc_b = f.repo.join(".lit/refs/heads/cyc_b");
+    fs::write(&cyc_a, "ref: refs/heads/cyc_b\n").unwrap();
+    fs::write(&cyc_b, "ref: refs/heads/cyc_a\n").unwrap();
+    let cyc_err = f.run_err(&["gc", "--prune"]);
+    assert!(cyc_err.contains("cycle"), "{cyc_err}");
+    assert!(store.exists(&orphan));
+}
+
+#[test]
+fn gc_merge_saved_index_allows_external_gitlink_and_retains_native_160000_blob() {
+    let f = RepoFixture::new();
+    fs::write(f.repo.join("a.txt"), "hello\n").unwrap();
+    f.run(&["add", "a.txt"]);
+    let base = f.run(&["commit", "-m", "init"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let store = ObjectStore::new(&f.repo);
+    let native_blob = store
+        .write(&Object::Blob(Blob::new(
+            b"native blob under 160000".to_vec(),
+        )))
+        .unwrap();
+    let orphan = store
+        .write(&Object::Blob(Blob::new(b"removable orphan".to_vec())))
+        .unwrap();
+
+    let mut saved_idx = Index::new();
+    saved_idx.add("ext_sub".into(), "a".repeat(40), "160000".into());
+    saved_idx.add(
+        "native_160000".into(),
+        native_blob.to_string(),
+        "160000".into(),
+    );
+    let idx_bytes = serde_json::to_vec_pretty(&saved_idx).unwrap();
+
+    let merge_dir = f.repo.join(".lit/merge");
+    fs::create_dir_all(&merge_dir).unwrap();
+    fs::write(merge_dir.join("MERGE_HEAD"), format!("{base}\n")).unwrap();
+    fs::write(merge_dir.join("ORIG_HEAD"), format!("{base}\n")).unwrap();
+    fs::write(merge_dir.join("FORMAT"), b"2").unwrap();
+    fs::write(merge_dir.join("conflicts.json"), b"[]").unwrap();
+    let wt_doc = serde_json::json!({
+        "abortable": true,
+        "aborting": false,
+        "changes": {},
+        "created_dirs": [],
+        "original_index": idx_bytes
+    });
+    fs::write(
+        merge_dir.join("worktree.json"),
+        serde_json::to_vec_pretty(&wt_doc).unwrap(),
+    )
+    .unwrap();
+
+    let pruned = f.run(&["gc", "--prune"]);
+    assert_eq!(pruned["objects_pruned"], 1);
+    assert!(!store.exists(&orphan));
+    assert!(store.exists(&native_blob));
+}
+
+#[test]
+fn gc_dry_run_repack_preserves_single_empty_pack_estimate() {
+    let f = RepoFixture::new();
+    let packs_dir = f.repo.join(".lit/packs");
+    fs::create_dir_all(&packs_dir).unwrap();
+    let pack_path = packs_dir.join("pack-empty.pack");
+    let idx_path = packs_dir.join("pack-empty.idx");
+    lit::commands::gc::write_pack(&[], &pack_path).unwrap();
+    lit::commands::gc::write_pack_index(&[], &idx_path).unwrap();
+
+    let dry = f.run(&["gc", "--dry-run", "--repack"]);
+    assert_eq!(dry["packs_before"], 1);
+    assert_eq!(dry["packs_after"], 1);
+}
+
+#[test]
 fn gc_repack_consolidates_multiple_packs_safely_with_persistent_reader() {
     let f = RepoFixture::new();
     let mut commits = Vec::new();
