@@ -16,8 +16,6 @@ jobs:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      RELEASE_TAG: 0.1.1
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +61,24 @@ jobs:
       - name: Check signature verification vectors
         run: cargo test --locked --release --target ${{ matrix.target }} --test signature_vectors
 
+      - name: Set up Python for package tests
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+
+      - name: Read release version from Cargo.toml
+        shell: bash
+        run: |
+          python - <<'PYVER'
+          import os, re, tomllib
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["package"]["version"]
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?", version):
+              raise SystemExit(f"Invalid package version: {version!r}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"RELEASE_TAG={version}\n")
+          PYVER
+
       - name: Package artifact (unix)
         if: runner.os != 'Windows'
         run: |
@@ -74,11 +90,6 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           Compress-Archive -LiteralPath 'target/${{ matrix.target }}/release/${{ matrix.artifact }}', 'LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.txt' -DestinationPath "openlit-$env:RELEASE_TAG-${{ matrix.target }}.zip"
-
-      - name: Set up Python for package tests
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.12'
 
       - name: Verify dependency notice inventory
         run: |
@@ -117,4 +128,97 @@ jobs:
             signed-${{ matrix.target }}/*
             signed-${{ matrix.target }}.pub
             qualification-${{ matrix.target }}.json
+          if-no-files-found: error
+
+  # Optional static Linux musl builds. Uploaded under the `static-musl-*` prefix
+  # so publisher-signing.yml's `openlit-*` pattern continues to collect exactly
+  # the five primary qualification targets.
+  build-static-musl:
+    name: Build static musl (optional) ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+            cc_env: CC_x86_64_unknown_linux_musl
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+            cc_env: CC_aarch64_unknown_linux_musl
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Set up Python for packaging and smoke tests
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+
+      - name: Read release version from Cargo.toml
+        run: |
+          python - <<'PYVER'
+          import os, re, tomllib
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["package"]["version"]
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?", version):
+              raise SystemExit(f"Invalid package version: {version!r}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"RELEASE_TAG={version}\n")
+          PYVER
+
+      - name: Build static musl release binary
+        run: |
+          export "${{ matrix.linker_env }}=musl-gcc"
+          export "${{ matrix.cc_env }}=musl-gcc"
+          cargo build --locked --release --target ${{ matrix.target }}
+          cargo test --locked --release --target ${{ matrix.target }} --test signature_vectors
+
+      - name: Verify static linkage and quick start
+        run: |
+          bin="target/${{ matrix.target }}/release/lit"
+          file "$bin"
+          if ldd "$bin" >/dev/null 2>&1; then
+            echo "Expected a statically linked binary, but ldd succeeded:" >&2
+            ldd "$bin" >&2
+            exit 1
+          fi
+          python -B tests/docs_smoke.py "$bin"
+
+      - name: Package static musl artifact
+        run: |
+          mkdir -p static-musl-package static-musl-dist
+          cp "target/${{ matrix.target }}/release/lit" LICENSE NOTICE.md THIRD_PARTY_NOTICES.txt static-musl-package/
+          archive="openlit-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
+          tar -czf "static-musl-dist/$archive" -C static-musl-package lit LICENSE NOTICE.md THIRD_PARTY_NOTICES.txt
+          (cd static-musl-dist && sha256sum "$archive" > SHA256SUMS)
+
+      - name: Upload optional static musl artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: static-musl-${{ matrix.target }}
+          path: static-musl-dist/*
           if-no-files-found: error

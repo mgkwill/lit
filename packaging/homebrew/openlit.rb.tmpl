@@ -1,0 +1,38 @@
+# Homebrew formula template for OpenLit.
+# Populate placeholders only after verifying each archive's Minisign signature
+# against keys/openlit.pub and confirming SHA256SUMS digests match.
+class Openlit < Formula
+  desc "Version control for people and coding agents, with JSON output and Git interoperability"
+  homepage "https://github.com/mgkwill/Lit"
+  version "{{VERSION}}"
+  license "MIT"
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "{{RELEASE_BASE_URL}}/openlit-{{VERSION}}-aarch64-apple-darwin.tar.gz"
+      sha256 "{{SHA256_DARWIN_ARM64}}"
+    else
+      url "{{RELEASE_BASE_URL}}/openlit-{{VERSION}}-x86_64-apple-darwin.tar.gz"
+      sha256 "{{SHA256_DARWIN_X86_64}}"
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.arm?
+      url "{{RELEASE_BASE_URL}}/openlit-{{VERSION}}-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "{{SHA256_LINUX_ARM64}}"
+    else
+      url "{{RELEASE_BASE_URL}}/openlit-{{VERSION}}-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "{{SHA256_LINUX_X86_64}}"
+    end
+  end
+
+  def install
+    bin.install "lit"
+    doc.install "LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.txt"
+  end
+
+  test do
+    assert_equal "lit #{version}", shell_output("#{bin}/lit --version").strip
+  end
+end

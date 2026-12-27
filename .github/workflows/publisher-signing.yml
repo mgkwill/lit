@@ -58,10 +58,22 @@ jobs:
           mkdir "$RUNNER_TEMP/publisher-output"
           cp -R "$RUNNER_TEMP/publisher-candidate" "$RUNNER_TEMP/publisher-output/bundle"
           cp "$RUNNER_TEMP/assembly.json" "$RUNNER_TEMP/signing.json" "$RUNNER_TEMP/publisher-verification.json" keys/openlit.pub "$RUNNER_TEMP/publisher-output/"
+      - name: Read release version from Cargo.toml
+        id: version
+        run: |
+          python - <<'PYVER'
+          import os, re, tomllib
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["package"]["version"]
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?", version):
+              raise SystemExit(f"Invalid package version: {version!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+          PYVER
       - name: Retain verified signed candidate only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: openlit-0.1.1-publisher-signed
+          name: openlit-${{ steps.version.outputs.version }}-publisher-signed
           path: ${{ runner.temp }}/publisher-output/
           if-no-files-found: error
           retention-days: 14

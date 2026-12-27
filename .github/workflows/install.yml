@@ -45,6 +45,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install pinned Minisign for disposable-key tests
+        shell: bash
+        run: python -B tools/release/fetch_minisign.py "$RUNNER_TEMP/minisign" >> "$GITHUB_PATH"
       - run: python -B tests/install_script_regression.py
       - run: python -B tests/dependency_notice_regression.py
       - run: python -B tests/provenance_export_regression.py
@@ -56,9 +59,6 @@ jobs:
           if (-not $Tool) { throw 'Windows SDK SignTool not found' }
           $Tool.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - run: python -B tests/release_signing_regression.py
-      - name: Install pinned Minisign for disposable-key tests
-        shell: bash
-        run: python -B tools/release/fetch_minisign.py "$RUNNER_TEMP/minisign" >> "$GITHUB_PATH"
       - run: python -B tests/minisign_release_regression.py
       - run: python -B tests/ci_minisign_regression.py
       - run: python -B tests/release_attribution_regression.py

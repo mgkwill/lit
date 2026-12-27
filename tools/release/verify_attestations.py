@@ -9,6 +9,23 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def read_version(manifest_path=None):
+    path = Path(manifest_path) if manifest_path is not None else ROOT / 'Cargo.toml'
+    data = tomllib.loads(path.read_text(encoding='utf-8'))
+    version = data['package']['version']
+    if not isinstance(version, str) or not re.fullmatch(
+        r'[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?', version
+    ):
+        raise ValueError(f'Invalid package version in {path}: {version!r}')
+    return version
+
+
+VERSION = read_version()
 
 TARGETS = {
     'x86_64-unknown-linux-gnu': '.tar.gz',
@@ -25,11 +42,11 @@ def digest(path):
 
 
 def manifest_files(folder):
-    """Require all five 0.1.1 distributions, no duplicates or path escapes."""
+    """Require all five release distributions, no duplicates or path escapes."""
     manifest = folder / 'SHA256SUMS'
     if manifest.is_symlink():
         raise ValueError('Checksum manifest must not be a symlink')
-    expected = {f'openlit-0.1.1-{target}{ext}' for target, ext in TARGETS.items()}
+    expected = {f'openlit-{VERSION}-{target}{ext}' for target, ext in TARGETS.items()}
     seen = set()
     for line in manifest.read_text().splitlines():
         match = re.fullmatch(r'([a-f0-9]{64})  ([A-Za-z0-9._-]+)', line)

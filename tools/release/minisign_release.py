@@ -1,4 +1,4 @@
-"""Sign or verify OpenLit 0.1.1 archives. This tool never publishes anything."""
+"""Sign or verify OpenLit release archives. This tool never publishes anything."""
 import argparse
 import hashlib
 import json
@@ -6,8 +6,23 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 
-VERSION = "0.1.1"
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def read_version(manifest_path=None):
+    path = Path(manifest_path) if manifest_path is not None else ROOT / "Cargo.toml"
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    version = data["package"]["version"]
+    if not isinstance(version, str) or not re.fullmatch(
+        r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?", version
+    ):
+        raise ValueError(f"Invalid package version in {path}: {version!r}")
+    return version
+
+
+VERSION = read_version()
 TARGETS = {
     "x86_64-unknown-linux-gnu": ".tar.gz",
     "aarch64-unknown-linux-gnu": ".tar.gz",
@@ -15,7 +30,6 @@ TARGETS = {
     "aarch64-apple-darwin": ".tar.gz",
     "x86_64-pc-windows-msvc": ".zip",
 }
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def digest(path):
