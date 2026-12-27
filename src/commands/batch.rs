@@ -37,6 +37,34 @@ enum Operation {
         author: Option<String>,
         metadata: Option<Value>,
     },
+    Diff {
+        #[serde(default)]
+        staged: bool,
+        #[serde(default)]
+        stat: bool,
+        #[serde(default)]
+        word_diff: bool,
+        ref1: Option<String>,
+        ref2: Option<String>,
+    },
+    Show {
+        object: String,
+    },
+    Search {
+        query: String,
+        #[serde(default)]
+        messages: bool,
+        metadata: Option<String>,
+        max_results: Option<usize>,
+    },
+    Verify {},
+    Blame {
+        file: String,
+    },
+    Reflog {
+        ref_name: Option<String>,
+        count: Option<usize>,
+    },
 }
 
 pub fn execute(atomic: bool, dry_run: bool) -> Result<BatchResponse, LitError> {
@@ -98,12 +126,12 @@ fn execute_lines(
                     if rollback && !operation.supports_rollback() {
                         Err((
                             "BATCH_OPERATION_NOT_ROLLBACK_SAFE",
-                            "Batch rollback supports add, commit, snapshot, status, log, and branch listing".into(),
+                            "Batch rollback supports add, commit, snapshot, status, log, diff, show, search, verify, blame, reflog, and branch listing".into(),
                         ))
                     } else if dry_run {
                         Ok(serde_json::json!({"dry_run": true}))
                     } else {
-                        apply(operation, locked_ctx)
+                        apply(operation, &ctx, locked_ctx)
                             .map_err(|error| (error.error_code(), error.user_message().to_owned()))
                     }
                 });
@@ -185,6 +213,25 @@ fn parse_operation(input: &str, command: &mut String) -> Result<Operation, Strin
     {
         return Err("Add requires a non-empty files array of non-empty paths".into());
     }
+    if matches!(
+        &operation,
+        Operation::Diff {
+            ref1: None,
+            ref2: Some(_),
+            ..
+        }
+    ) {
+        return Err("Diff 'ref2' requires 'ref1'".into());
+    }
+    if matches!(&operation, Operation::Show { object } if object.trim().is_empty()) {
+        return Err("Show requires a non-empty object reference".into());
+    }
+    if matches!(&operation, Operation::Search { query, .. } if query.is_empty()) {
+        return Err("Search requires a non-empty query".into());
+    }
+    if matches!(&operation, Operation::Blame { file } if file.trim().is_empty()) {
+        return Err("Blame requires a non-empty file path".into());
+    }
     Ok(operation)
 }
 
@@ -201,19 +248,20 @@ impl Operation {
 
 fn apply(
     operation: Operation,
+    ctx: &crate::context::RepoContext,
     locked_ctx: Option<&crate::context::RepoContext>,
 ) -> Result<Value, LitError> {
     use crate::commands;
     let value = match operation {
         Operation::Add { files } => serde_json::to_value(match locked_ctx {
-            Some(ctx) => commands::add::execute_locked_in(ctx, files)?,
-            None => commands::add::execute(files)?,
+            Some(lctx) => commands::add::execute_locked_in(lctx, files)?,
+            None => commands::add::execute_in(ctx, files)?,
         }),
         Operation::Commit { message, author } => serde_json::to_value(match locked_ctx {
-            Some(ctx) => commands::commit::execute_locked(&ctx.root, message, author)?,
-            None => commands::commit::execute(message, author)?,
+            Some(lctx) => commands::commit::execute_locked(&lctx.root, message, author)?,
+            None => commands::commit::execute_in(ctx, message, author)?,
         }),
-        Operation::Status {} => serde_json::to_value(commands::status::execute()?),
+        Operation::Status {} => serde_json::to_value(commands::status::execute_in(ctx)?),
         Operation::Branch { name, delete, all } => {
             serde_json::to_value(commands::branch::execute(name, delete, all)?)
         }
@@ -228,9 +276,37 @@ fn apply(
             author,
             metadata,
         } => serde_json::to_value(match locked_ctx {
-            Some(ctx) => commands::snapshot::execute_locked(&ctx.root, message, author, metadata)?,
+            Some(lctx) => {
+                commands::snapshot::execute_locked(&lctx.root, message, author, metadata)?
+            }
             None => commands::snapshot::execute(message, author, metadata)?,
         }),
+        Operation::Diff {
+            staged,
+            stat,
+            word_diff,
+            ref1,
+            ref2,
+        } => serde_json::to_value(commands::diff::execute(
+            staged, stat, word_diff, ref1, ref2,
+        )?),
+        Operation::Show { object } => serde_json::to_value(commands::show::execute(object)?),
+        Operation::Search {
+            query,
+            messages,
+            metadata,
+            max_results,
+        } => serde_json::to_value(commands::search::execute(
+            query,
+            messages,
+            metadata,
+            max_results.unwrap_or(100),
+        )?),
+        Operation::Verify {} => serde_json::to_value(commands::verify::execute()?),
+        Operation::Blame { file } => serde_json::to_value(commands::blame::execute(file)?),
+        Operation::Reflog { ref_name, count } => {
+            serde_json::to_value(commands::reflog::execute(ref_name, count.unwrap_or(20))?)
+        }
     };
     value.map_err(|e| e.to_string().into())
 }

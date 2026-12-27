@@ -478,9 +478,17 @@ enum Commands {
         #[arg(short, long)]
         port: Option<u16>,
 
+        /// Host or IP address to bind (non-loopback requires --token)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
         /// Bearer token for authentication
         #[arg(long, env = "LIT_API_TOKEN", hide_env_values = true)]
         token: Option<String>,
+
+        /// Authorized repository mapping (name=/path), repeatable
+        #[arg(long = "repo")]
+        repos: Vec<String>,
 
         /// Use stdio transport (for SSH pipe mode)
         #[arg(long)]
@@ -506,6 +514,18 @@ enum Commands {
         /// Use HTTP transport on specified port
         #[arg(long)]
         port: Option<u16>,
+
+        /// Bearer token for HTTP authentication
+        #[arg(long, env = "LIT_MCP_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+
+        /// Authorized repository mapping (name=/path), repeatable
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+
+        /// Allowed HTTP Origin header value, repeatable
+        #[arg(long = "allowed-origin")]
+        allowed_origins: Vec<String>,
     },
 
     /// Multi-agent swarm coordination
@@ -1161,18 +1181,38 @@ fn run() {
         // Phase 3
         Commands::Serve {
             port,
+            host,
             token,
+            repos,
             stdio,
             daemon,
         } => {
             if stdio {
+                if !repos.is_empty() || token.is_some() || host != "127.0.0.1" {
+                    run!(Err::<crate::response::ServeResponse, _>(
+                        crate::errors::LitError::with_code(
+                            crate::errors::ErrorCode::InvalidInput,
+                            "--repo, --token, and --host are not supported with --stdio",
+                        )
+                    ));
+                }
                 run!(commands::serve::execute_stdio())
             } else if daemon {
+                if !repos.is_empty() || host != "127.0.0.1" {
+                    run!(Err::<crate::response::ServeResponse, _>(
+                        crate::errors::LitError::with_code(
+                            crate::errors::ErrorCode::InvalidInput,
+                            "--repo and non-loopback --host are not supported with --daemon",
+                        )
+                    ));
+                }
                 let port = port.unwrap_or(network::lit_protocol::DEFAULT_PORT);
                 run!(commands::transport_server::execute_daemon(port, token))
             } else {
                 let port = port.unwrap_or(3000);
-                run!(commands::serve::execute(port, token))
+                run!(commands::serve::execute_with_options(
+                    port, &host, token, repos
+                ))
             }
         }
         Commands::Bundle { command } => match command {
@@ -1194,12 +1234,41 @@ fn run() {
                 run!(commands::bundle::execute_unbundle(file, force))
             }
         },
-        Commands::McpServe { stdio, port } => {
+        Commands::McpServe {
+            stdio,
+            port,
+            token,
+            repos,
+            allowed_origins,
+        } => {
+            if stdio && port.is_some() {
+                run!(Err::<crate::response::McpServeResponse, _>(
+                    crate::errors::LitError::with_code(
+                        crate::errors::ErrorCode::InvalidInput,
+                        "Cannot combine --stdio with --port",
+                    )
+                ));
+            }
             if let Some(p) = port {
-                run!(commands::mcp_serve::execute_http(p))
+                run!(commands::mcp_serve::execute_http_with_options(
+                    p,
+                    token,
+                    repos,
+                    allowed_origins
+                ))
             } else {
-                let _ = stdio;
-                run!(commands::mcp_serve::execute_stdio(), false)
+                if token.is_some() || !allowed_origins.is_empty() {
+                    run!(Err::<crate::response::McpServeResponse, _>(
+                        crate::errors::LitError::with_code(
+                            crate::errors::ErrorCode::InvalidInput,
+                            "--token and --allowed-origin are only supported with --port",
+                        )
+                    ));
+                }
+                run!(
+                    commands::mcp_serve::execute_stdio_with_options(repos),
+                    false
+                )
             }
         }
         Commands::Swarm { command } => match command {
