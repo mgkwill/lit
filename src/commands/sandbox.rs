@@ -777,7 +777,7 @@ pub(super) fn run_command_with_timeout(
     })
 }
 
-fn read_bounded_stream_into<R: Read>(
+pub(super) fn read_bounded_stream_into<R: Read>(
     mut reader: R,
     out: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 ) -> bool {

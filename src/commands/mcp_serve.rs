@@ -1712,7 +1712,7 @@ fn extended_v2_tools(ont: &ontology::LitOntology) -> Vec<McpTool> {
         "description": "Authorized logical repository ID"
     });
     vec![
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         McpTool {
             name: "lit_workspace".into(),
             description: "Inspect the pinned base and HEAD of an agent workspace (arbitrary filesystem destination creation is disabled over MCP)".into(),
@@ -2512,7 +2512,7 @@ fn dispatch_tool_in_ctx(
         }
 
         // Extended MCP 2025-03-26 tools
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         "lit_workspace" => {
             let action = args
                 .get("action")

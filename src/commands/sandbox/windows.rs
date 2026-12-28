@@ -508,17 +508,25 @@ pub(super) fn execute_with_job_object(
     let stderr_raw = stderr_read.0 as usize;
     std::mem::forget(stderr_read);
 
+    let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let (stdout_tx, stdout_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let reader = PipeReader(stdout_raw);
-        let _ = stdout_tx.send(super::read_bounded_stream(reader));
-    });
+    {
+        let buf = std::sync::Arc::clone(&stdout_buf);
+        std::thread::spawn(move || {
+            let reader = PipeReader(stdout_raw);
+            let _ = stdout_tx.send(super::read_bounded_stream_into(reader, &buf));
+        });
+    }
 
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let (stderr_tx, stderr_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let reader = PipeReader(stderr_raw);
-        let _ = stderr_tx.send(super::read_bounded_stream(reader));
-    });
+    {
+        let buf = std::sync::Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let reader = PipeReader(stderr_raw);
+            let _ = stderr_tx.send(super::read_bounded_stream_into(reader, &buf));
+        });
+    }
 
     let mut timed_out = false;
     loop {
@@ -567,12 +575,15 @@ pub(super) fn execute_with_job_object(
         -1
     };
 
-    let stdout_res = stdout_rx.recv_timeout(Duration::from_millis(500));
-    let stderr_res = stderr_rx.recv_timeout(Duration::from_millis(500));
-    let output_complete = stdout_res.as_ref().is_ok_and(|r| r.reached_eof)
-        && stderr_res.as_ref().is_ok_and(|r| r.reached_eof);
-    let stdout = stdout_res.map(|r| r.bytes).unwrap_or_default();
-    let stderr = stderr_res.map(|r| r.bytes).unwrap_or_default();
+    let stdout_eof = stdout_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or(false);
+    let stderr_eof = stderr_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or(false);
+    let output_complete = stdout_eof && stderr_eof;
+    let stdout = stdout_buf.lock().map(|b| b.clone()).unwrap_or_default();
+    let stderr = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
     drop(job);
 
     Ok(super::CommandOutcome {

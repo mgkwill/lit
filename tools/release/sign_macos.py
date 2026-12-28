@@ -15,18 +15,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def run(*args):
+def run(*args, include_stderr=True):
     result = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=1800)
     if result.returncode:
         raise RuntimeError(f'{args[0]} failed ({result.returncode}): {result.stderr}')
-    return result.stdout + result.stderr
-
-
-def run_stdout(*args):
-    result = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=1800)
-    if result.returncode:
-        raise RuntimeError(f'{args[0]} failed ({result.returncode}): {result.stderr}')
-    return result.stdout
+    return (result.stdout + result.stderr) if include_stderr else result.stdout
 
 
 def require_identity(team, certificate):
@@ -34,7 +27,7 @@ def require_identity(team, certificate):
         raise ValueError('A ten-character Apple Team ID is required')
     if not re.fullmatch(r'[A-Fa-f0-9]{40}', certificate):
         raise ValueError('An exact Developer ID certificate SHA-1 fingerprint is required')
-    identities = run_stdout('security', 'find-identity', '-v', '-p', 'codesigning')
+    identities = run('security', 'find-identity', '-v', '-p', 'codesigning', include_stderr=False)
     if not re.search(r'\b' + certificate.upper() + r' "Developer ID Application: [^"\n]+ \(' + team + r'\)"', identities):
         raise ValueError('The requested Developer ID Application identity is unavailable')
 
@@ -81,14 +74,15 @@ def main():
             '-srcfolder', payload, dmg)
         run('codesign', '--sign', args.certificate, '--timestamp',
             '--identifier', 'org.openlit.distribution', dmg)
-        submission = json.loads(run_stdout('xcrun', 'notarytool', 'submit', dmg, '--wait',
-                                           '--keychain-profile', args.notary_profile, '--output-format', 'json'))
+        submission = json.loads(run('xcrun', 'notarytool', 'submit', dmg, '--wait',
+                                    '--keychain-profile', args.notary_profile, '--output-format', 'json',
+                                    include_stderr=False))
         if submission.get('status') != 'Accepted':
             raise ValueError(f'Notarization was not accepted: {submission.get("status")}')
         run('xcrun', 'stapler', 'staple', dmg)
         run('xcrun', 'stapler', 'validate', dmg)
         verify(dmg, args.team, args.certificate, runtime=False)
-        if run_stdout('spctl', '--status').strip() != 'assessments enabled':
+        if run('spctl', '--status', include_stderr=False).strip() != 'assessments enabled':
             raise ValueError('Gatekeeper assessment is disabled')
         run('spctl', '--assess', '--type', 'open', '--context', 'context:primary-signature', dmg)
         # Only expose a distribution after every signing gate succeeds.
