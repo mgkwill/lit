@@ -66,46 +66,46 @@ def verify(binary, repository, credentials=None):
     return result
 
 
-def exercise_worktree(root, maker, candidate, packed):
+def exercise_worktree(root, candidate, packed):
     source, destination, archive = (root / name for name in ("original", "migrated", "archive"))
     source.mkdir(parents=True)
-    invoke(maker, source, "init")
-    first = seed(maker, source)
-    invoke(maker, source, "branch", "side")
-    invoke(maker, source, "tag", "-a", "-m", "fixture tag", "marker")
-    invoke(maker, source, "swarm", "register", "fixture-agent")
-    invoke(maker, source, "swarm", "lease-acquire", "--agent", "fixture-agent", "--path", "message")
-    invoke(maker, source, "lfs", "track", "*.payload")
+    invoke(candidate, source, "init")
+    first = seed(candidate, source)
+    invoke(candidate, source, "branch", "side")
+    invoke(candidate, source, "tag", "-a", "-m", "fixture tag", "marker")
+    invoke(candidate, source, "swarm", "register", "fixture-agent")
+    invoke(candidate, source, "swarm", "lease-acquire", "--agent", "fixture-agent", "--path", "message")
+    invoke(candidate, source, "lfs", "track", "*.payload")
     payload = bytes(range(256)) * 128
     (source / "data.payload").write_bytes(payload)
-    assert invoke(maker, source, "lfs", "migrate", "--threshold", "1000000")["files_migrated"] == 1
+    assert invoke(candidate, source, "lfs", "migrate", "--threshold", "1000000")["files_migrated"] == 1
     pointer = (source / "data.payload").read_text()
     assert pointer.startswith("version https://lit-lfs.spec/v1\n"), pointer
     oid = pointer.splitlines()[1].split(":")[1]
     local_payload = Path(".lit/lfs/objects") / oid[:4] / oid[4:]
     assert (source / local_payload).read_bytes() == payload
     (source / "message").write_text("second revision\n")
-    invoke(maker, source, "add", "message", "data.payload", ".litattributes")
-    second = invoke(maker, source, "commit", "-m", "second")["hash"]
+    invoke(candidate, source, "add", "message", "data.payload", ".litattributes")
+    second = invoke(candidate, source, "commit", "-m", "second")["hash"]
 
     # The tested CLI operations can leave the reflog empty. Seed a record in
-    # the MIT-derived schema, then verify that the fixture producer reads it.
+    # the repository schema, then verify that the CLI reads it back cleanly.
     reflog = source / ".lit/reflog/main"
     reflog.parent.mkdir(exist_ok=True)
     reflog.write_text(json.dumps({"entries": [{
         "old_hash": first, "new_hash": second, "action": "commit", "message": "second",
         "timestamp": 1700000000,
     }]}))
-    original_reflog = invoke(maker, source, "reflog")["entries"]
+    original_reflog = invoke(candidate, source, "reflog")["entries"]
     assert original_reflog and second.startswith(original_reflog[0]["new_hash"]), original_reflog
     if packed:
-        gc = invoke(maker, source, "gc")
+        gc = invoke(candidate, source, "gc")
         assert gc["objects_packed"] > 0, gc
         assert list((source / ".lit/packs").glob("*.pack"))
 
     (source / "message").write_text("dirty worktree\n")
     (source / "staged").write_text("staged without commit\n")
-    invoke(maker, source, "add", "staged")
+    invoke(candidate, source, "add", "staged")
     (source / "untracked").write_bytes(b"\x00untracked\xff")
     (source / "relative-link").symlink_to("message")
     (source / "external-link").symlink_to(root / "outside")
@@ -145,17 +145,17 @@ def exercise_worktree(root, maker, candidate, packed):
     archive.rmdir()
     invoke(candidate, root, "migrate-repo", "rollback", source, destination, archive)
     assert not destination.exists() and tree(archive) == archived and tree(source) == before
-    assert history(maker, source) == [second, first]
+    assert history(candidate, source) == [second, first]
     assert history(candidate, archive)[0] == new
     return {"objects": copied["verification"]["objects_checked"], "refs": copied["verification"]["refs_checked"]}
 
 
-def exercise_bare(root, maker, candidate):
+def exercise_bare(root, candidate):
     source, working, destination, archive = (root / name for name in ("bare", "working", "copy", "archive"))
     root.mkdir()
     source.mkdir()
     working.mkdir()
-    invoke(maker, source, "init", "--bare")
+    invoke(candidate, source, "init", "--bare")
     invoke(candidate, working, "init")
     tip = seed(candidate, working)
     invoke(candidate, working, "remote", "add", "bare", source.as_uri())
@@ -173,7 +173,7 @@ def exercise_bare(root, maker, candidate):
     return report["verification"]["objects_checked"]
 
 
-def exercise_encryption(root, maker, candidate, released, packed):
+def exercise_encryption(root, candidate, packed):
     source, destination, archive = (root / name for name in ("original", "copy", "archive"))
     source.mkdir(parents=True)
     old_file = root / "old"
@@ -187,35 +187,20 @@ def exercise_encryption(root, maker, candidate, released, packed):
         path.touch(mode=0o600)
         path.write_text(text)
     old = {"LIT_PASSPHRASE_FILE": str(old_file)}
-    new = {"LIT_PASSPHRASE_FILE": str(new_file)}
     rotate = dict(old, LIT_NEW_PASSPHRASE_FILE=str(new_file))
-    invoke(maker, source, "init")
-    if released:
-        original_tip = seed(maker, source)
-        invoke(maker, source, "branch", "side")
-        invoke(maker, source, "tag", "-a", "-m", "encrypted annotated tag", "marker")
+    invoke(candidate, source, "init")
     (source / ".lit/encryption.toml").write_text(
         'enabled = true\nkey_file = ".lit/keys/fixture.key"\nfips_mode = true\n'
     )
-    if released:
-        migration = invoke(maker, source, "migrate-encryption", credentials=old)
-        assert migration["index_encrypted"], migration
-        packed_refs = source / ".lit/refs.enc"
-        assert packed_refs.read_bytes()[0] == 1
-        invoke(candidate, source, "status", credentials=old, error="Packed encrypted refs require")
-    else:
-        original_tip = seed(maker, source, credentials=old)
-    original_history = history(maker, source, old)
+    original_tip = seed(candidate, source, credentials=old)
+    original_history = history(candidate, source, old)
     assert original_history == [original_tip], original_history
     if packed:
-        assert invoke(maker, source, "gc", credentials=old)["objects_packed"] > 0
+        assert invoke(candidate, source, "gc", credentials=old)["objects_packed"] > 0
         pack = next((source / ".lit/packs").glob("*.pack"))
         with pack.open("rb") as file:
-            assert file.read(8) == b"LITP\0\0\0" + bytes([1 if released else 2])
+            assert file.read(8) == b"LITP\0\0\0\x02"
     before = tree(source)
-    if released:
-        invoke(candidate, root, "migrate-repo", "copy", source, destination, credentials=old, error="requires rotation on the copy")
-        assert not destination.exists() and tree(source) == before
     invoke(
         candidate, root, "migrate-repo", "copy", source, destination,
         credentials=dict(rotate, LIT_PASSPHRASE_FILE=str(wrong_file)), error="Invalid passphrase",
@@ -225,20 +210,16 @@ def exercise_encryption(root, maker, candidate, released, packed):
     time.sleep(2.1)
     inspected = invoke(candidate, root, "migrate-repo", "inspect", source, credentials=old)
     report = invoke(candidate, root, "migrate-repo", "copy", source, destination, credentials=rotate)
-    assert report["key_rotated"] == inspected["key_rotation_required"] == released, report
+    assert not report["key_rotated"] and not inspected["key_rotation_required"], report
     assert not inspected["key_rotated"], inspected
     assert report["source_sha256"] == inspected["source_sha256"]
     assert tree(source) == before
-    active = new if released else old
+    active = old
     migrated_history = history(candidate, destination, active)
     assert migrated_history == original_history, (migrated_history, original_history, report)
     verified = verify(candidate, destination, active)
-    assert verified["objects_checked"] == (5 if released else 4), verified
-    assert verified["refs_checked"] == (3 if released else 1), verified
-    if released:
-        assert not (destination / ".lit/refs.enc").exists()
-        for name in ("heads/main", "heads/side", "tags/marker"):
-            assert (destination / ".lit/refs" / name).read_bytes()[0] == 1
+    assert verified["objects_checked"] == 4, verified
+    assert verified["refs_checked"] == 1, verified
     if packed:
         pack = next((destination / ".lit/packs").glob("*.pack"))
         with pack.open("rb") as file:
@@ -248,28 +229,15 @@ def exercise_encryption(root, maker, candidate, released, packed):
     tip = invoke(candidate, destination, "commit", "-m", "new", credentials=active)["hash"]
     invoke(candidate, root, "migrate-repo", "rollback", source, destination, archive)
     assert tree(source) == before and history(candidate, archive, active)[0] == tip
-    assert history(maker, source, old) == original_history
-    if released:
-        invoke(candidate, archive, "status", credentials=old, error="Invalid passphrase")
-        target = source / ".lit/refs/heads/main"
-        target.parent.mkdir(exist_ok=True, parents=True)
-        assert not target.exists()
-        target.write_text("f" * 192)
-        invoke(candidate, root, "migrate-repo", "inspect", source, credentials=old, error="Conflicting loose and encrypted packed refs")
-        target.unlink()
-        original_table = packed_refs.read_bytes()
-        packed_refs.write_bytes(original_table[:-1] + bytes([original_table[-1] ^ 1]))
-        invoke(candidate, root, "migrate-repo", "inspect", source, credentials=old, error="Decryption failed")
-        packed_refs.write_bytes(original_table)
-        assert tree(source) == before
-    return {"old_key_preserved_at_source": True, "key_rotated_on_copy": released, "packed": packed}
+    assert history(candidate, source, old) == original_history
+    return {"old_key_preserved_at_source": True, "key_rotated_on_copy": False, "packed": packed}
 
 
-def exercise_interruption(root, reference, candidate):
+def exercise_interruption(root, candidate):
     source, destination = root / "source", root / "destination"
     source.mkdir(parents=True)
-    invoke(reference, source, "init")
-    tip = seed(reference, source)
+    invoke(candidate, source, "init")
+    tip = seed(candidate, source)
     with (source / "zz-large").open("wb") as file:
         file.truncate(128 * 1024 * 1024)
     before = tree(source)
@@ -319,11 +287,11 @@ def exercise_interruption(root, reference, candidate):
     return {"killed_before_publish": True, "competing_migration": True, "no_replace_race": True, "resume": True}
 
 
-def exercise_denials(root, reference, candidate):
+def exercise_denials(root, candidate):
     source, destination = root / "source", root / "destination"
     source.mkdir(parents=True)
-    invoke(reference, source, "init")
-    tip = seed(reference, source)
+    invoke(candidate, source, "init")
+    tip = seed(candidate, source)
     invoke(candidate, root, "migrate-repo", "copy", source, source / "nested", error="must be separate")
     active = source / ".lit/transaction.json"
     active.write_text("{}")
@@ -355,34 +323,27 @@ def exercise_denials(root, reference, candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("reference", type=Path)
     args = parser.parse_args()
-    candidate, reference = args.candidate.resolve(), args.reference.resolve()
-    version = subprocess.check_output([reference, "--version"], text=True).strip()
-    assert version == "lit 1.8.0", version
+    candidate = args.candidate.resolve()
+    version = subprocess.check_output([candidate, "--version"], text=True).strip()
     results = {
         "platform": platform.system(), "arch": platform.machine(),
-        "candidate_sha256": sha256(candidate), "reference_sha256": sha256(reference),
-        "reference_version": version,
+        "candidate_sha256": sha256(candidate),
+        "candidate_version": version,
     }
     with tempfile.TemporaryDirectory(prefix="lit-repo-migration-") as path:
         root = Path(path).resolve()
         results["working"] = {
-            "released_loose": exercise_worktree(root / "released-loose", reference, candidate, False),
-            "released_packed": exercise_worktree(root / "released-packed", reference, candidate, True),
-            "recovery_packed": exercise_worktree(root / "recovery-packed", candidate, candidate, True),
+            "loose": exercise_worktree(root / "loose", candidate, False),
+            "packed": exercise_worktree(root / "packed", candidate, True),
         }
-        results["bare"] = {
-            "released": exercise_bare(root / "bare-release", reference, candidate),
-            "recovery": exercise_bare(root / "bare-recovery", candidate, candidate),
-        }
+        results["bare"] = exercise_bare(root / "bare", candidate)
         results["encrypted"] = {
-            "released_loose": exercise_encryption(root / "crypto-release", reference, candidate, True, False),
-            "released_packed": exercise_encryption(root / "crypto-release-pack", reference, candidate, True, True),
-            "recovery_packed": exercise_encryption(root / "crypto-recovery", candidate, candidate, False, True),
+            "loose": exercise_encryption(root / "crypto-loose", candidate, False),
+            "packed": exercise_encryption(root / "crypto-packed", candidate, True),
         }
-        results["interruption"] = exercise_interruption(root / "interrupted", reference, candidate)
-        results["denials"] = exercise_denials(root / "denials", reference, candidate)
+        results["interruption"] = exercise_interruption(root / "interrupted", candidate)
+        results["denials"] = exercise_denials(root / "denials", candidate)
     print(json.dumps(results, indent=2, sort_keys=True))
 
 

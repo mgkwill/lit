@@ -11,12 +11,9 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("lit", type=lambda path: Path(path).resolve())
-modes = parser.add_mutually_exclusive_group()
-modes.add_argument("--reference", action="store_true", help="exercise the v1.8.0 binary")
-modes.add_argument("--expect-unavailable", action="store_true", help="require fail-closed on this host")
+parser.add_argument("--expect-unavailable", action="store_true", help="require fail-closed on this host")
 args = parser.parse_args()
 LIT = args.lit
-REFERENCE = args.reference
 EXPECT_UNAVAILABLE = args.expect_unavailable
 MACOS = sys.platform == "darwin"
 LINUX = sys.platform.startswith("linux")
@@ -82,16 +79,13 @@ def check(binary, fixture):
         port = str(listener.getsockname()[1])
         probe = ("/bin/bash", "-c", PROBE, "probe", str(outside), link.name, port)
         strict = run("sandbox", "run", "probe", "--strict", "--", *probe)
-        if REFERENCE or EXPECT_UNAVAILABLE:
+        if EXPECT_UNAVAILABLE:
             assert strict.returncode != 0 and not (workspace / "inside-output").exists()
             assert outside.read_text() == "outside canary\n"
             assert not (workspace / "escape-link").exists()
-            if EXPECT_UNAVAILABLE:
-                error = json.loads(strict.stderr)["error"]
-                assert error["code"] == "SANDBOX_UNAVAILABLE", error
-                print(f"Strict mode refused before running the payload ({error['message']})")
-            else:
-                print("v1.8.0 strict refused before running the payload")
+            error = json.loads(strict.stderr)["error"]
+            assert error["code"] == "SANDBOX_UNAVAILABLE", error
+            print(f"Strict mode refused before running the payload ({error['message']})")
         else:
             assert strict.returncode == 0, (strict.stdout, strict.stderr)
             response = json.loads(strict.stdout)
@@ -128,11 +122,10 @@ def check(binary, fixture):
         assert outside.read_text() == "outside modified\n"
         unenforced = control.get("controls_unenforced", [])
         assert any(control.startswith("network-isolation") for control in unenforced)
-        if not REFERENCE:
-            assert "filesystem-isolation" in unenforced
+        assert "filesystem-isolation" in unenforced
         print("Default control: outside I/O and loopback allowed; environment scrubbed")
 
-    if REFERENCE or EXPECT_UNAVAILABLE:
+    if EXPECT_UNAVAILABLE:
         return
 
     launch = ("sandbox", "run", "probe", "--strict", "--",

@@ -143,8 +143,7 @@ jobs:
           python -B tests/authenticated_git_remote_regression.py target/release/lit
           python -B tests/workspace_regression.py target/release/lit
           python -B tests/docs_smoke.py target/release/lit
-          # Note: tests/repository_migration_regression.py requires an external
-          # lit 1.8.0 reference executable and is run outside standard CI.
+          python -B tests/repository_migration_regression.py target/release/lit
 
       - name: Reject clean merges that break the example application
         if: runner.os != 'Windows'
