@@ -25,13 +25,13 @@ jobs:
       tested_sha: ${{ steps.checkout.outputs.commit }}
     steps:
       - id: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify checked-out commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Test the required merge check
@@ -73,7 +73,7 @@ jobs:
     steps:
       - name: Checkout repository
         id: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -89,7 +89,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -114,7 +114,7 @@ jobs:
         run: cargo build --locked --release
 
       - name: Set up Python for qualification tests
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -143,8 +143,7 @@ jobs:
           python -B tests/authenticated_git_remote_regression.py target/release/lit
           python -B tests/workspace_regression.py target/release/lit
           python -B tests/docs_smoke.py target/release/lit
-          # Note: tests/repository_migration_regression.py requires an external
-          # lit 1.8.0 reference executable and is run outside standard CI.
+          python -B tests/repository_migration_regression.py target/release/lit
 
       - name: Reject clean merges that break the example application
         if: runner.os != 'Windows'
@@ -160,17 +159,18 @@ jobs:
       tested_sha: ${{ steps.checkout.outputs.commit }}
     steps:
       - id: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Verify checked-out commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: python3 -B audits/evidence/tools/verify_archive.py
+      - run: python3 -B audits/evidence/tools/verify_archive_2026_12_27.py
       - run: python3 -B tests/provenance_export_regression.py
       - run: python3 -B tests/provenance_redaction_regression.py
       - run: python3 -B audits/privacy/verify_sanitized_history.py

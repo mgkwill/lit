@@ -28,13 +28,14 @@ python3 -B tests/remote_regression.py target/release/lit
 python3 -B tests/authenticated_git_remote_regression.py target/release/lit
 python3 -B tests/sandbox_regression.py target/release/lit
 python3 -B tests/workspace_regression.py target/release/lit
+python3 -B tests/repository_migration_regression.py target/release/lit
 ```
 
 The authenticated remote fixture uses local HTTPS and SSH services. Read its
 requirements before running it; results are distinct from live GitHub access.
 Workspace tests require macOS or Linux. Windows strict sandbox tests require
-refusal before payload launch. Migration tests also take a separate reference
-binary; use the intended observed version and record both hashes.
+refusal before payload launch. Repository migration tests run directly against
+OpenLit (inspect, copy, rollback, interruption, and corruption denials).
 
 ### Clean merges that break the application
 

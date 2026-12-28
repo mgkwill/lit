@@ -15,7 +15,6 @@ from threading import Thread
 from urllib.parse import urlsplit
 
 LIT = None
-REFERENCE = False
 
 
 class Fixture:
@@ -180,28 +179,22 @@ def native_over_daemon(f):
 
 
 def native(f):
-    bare = f.make("native-bare" if REFERENCE else "native bare")
+    bare = f.make("native bare")
     source = f.make("native-source")
     f.lit(bare, "init", "--bare", ".")
     f.lit(source, "init", ".")
     (source / "story").write_text("base\n")
     f.lit(source, "add", "story")
     base = f.lit(source, "commit", "-m", "base")["hash"]
-    branch = "main" if REFERENCE else "release/trunk"
-    if not REFERENCE:
-        f.lit(source, "checkout", "-b", branch)
+    branch = "release/trunk"
+    f.lit(source, "checkout", "-b", branch)
     f.lit(source, "remote", "add", "origin", bare.as_uri())
     f.lit(source, "push", "origin", branch)
     args = ("clone", bare.as_uri(), str(f.root / "bare-probe"))
-    if REFERENCE:
-        failed = f.assert_failure(f.root, *args)
-        print("v1.8.0 bare clone exit:", failed.returncode, failed.stderr.strip())
-        (bare / ".lit/HEAD").write_text("ref: refs/heads/main\n")
-    else:
-        f.lit(f.root, *args)
-        assert (bare / ".lit/HEAD").read_text().strip() == f"ref: refs/heads/{branch}"
-        assert f.lit(f.root / "bare-probe", "status")["clean"]
-        (bare / ".lit/HEAD").unlink()  # simulate a legacy bare repository
+    f.lit(f.root, *args)
+    assert (bare / ".lit/HEAD").read_text().strip() == f"ref: refs/heads/{branch}"
+    assert f.lit(f.root / "bare-probe", "status")["clean"]
+    (bare / ".lit/HEAD").unlink()  # simulate a legacy bare repository
     client = f.root / "native-client"
     f.lit(f.root, "clone", bare.as_uri(), str(client))
     assert (client / "story").read_text() == "base\n"
@@ -210,22 +203,17 @@ def native(f):
     f.lit(source, "add", "story")
     tip = f.lit(source, "commit", "-m", "advance")["hash"]
     f.lit(source, "push", "origin", branch)
-    if not REFERENCE:
-        (client / "story").write_text("keep local edit\n")
-        f.assert_failure(client, "pull", "origin", branch)
-        assert (client / "story").read_text() == "keep local edit\n"
-        assert f.lit(client, "status")["head"] == base
-        (client / "story").write_text("base\n")
+    (client / "story").write_text("keep local edit\n")
+    f.assert_failure(client, "pull", "origin", branch)
+    assert (client / "story").read_text() == "keep local edit\n"
+    assert f.lit(client, "status")["head"] == base
+    (client / "story").write_text("base\n")
     result = f.lit(client, "pull", "origin", branch)
     assert result["fast_forward"]
     assert f.lit(client, "status")["head"] == tip
-    if REFERENCE:
-        assert (client / "story").read_text() == "base\n"
-        print("v1.8.0 pull advanced HEAD and left stale working bytes")
-    else:
-        assert (client / "story").read_text() == "remote change\n"
-        assert f.lit(client, "status")["clean"]
-        print("Native: first push, legacy bare clone, dirty refusal, fast-forward, clean index")
+    assert (client / "story").read_text() == "remote change\n"
+    assert f.lit(client, "status")["clean"]
+    print("Native: first push, legacy bare clone, dirty refusal, fast-forward, clean index")
 
 
 def seed_git(f):
@@ -252,9 +240,6 @@ def git_flow(f, http):
     origin, source = seed_git(f)
     if http:
         with smart_http(f) as (url, requests):
-            if REFERENCE:
-                reference_git(f, url)
-                return
             f.assert_failure(f.root, "--airgapped", "clone", url, "blocked")
             assert not requests, "airgap check must precede endpoint discovery"
             exchange(f, origin, source, url)
@@ -263,26 +248,8 @@ def git_flow(f, http):
             print("Smart HTTP upload-pack and receive-pack requests observed:",
                   sum(path.endswith("git-upload-pack") for _, path, _ in requests),
                   sum(path.endswith("git-receive-pack") for _, path, _ in requests))
-    elif REFERENCE:
-        reference_git(f, origin.as_uri())
     else:
         exchange(f, origin, source, origin.as_uri())
-
-
-def reference_git(f, url):
-    client = f.make("reference-git-client")
-    f.lit(client, "init", ".")
-    (client / "a").write_text("native seed")
-    f.lit(client, "add", "a")
-    f.lit(client, "commit", "-m", "seed")
-    f.lit(client, "checkout", "-b", "release/trunk")
-    f.lit(client, "remote", "add", "origin", url)
-    results = [
-        f.assert_failure(f.root, "clone", url, "reference-git-clone").returncode,
-        *(f.assert_failure(client, verb, "origin", "release/trunk").returncode
-          for verb in ("fetch", "pull", "push")),
-    ]
-    print(f"v1.8.0 Git {url.split(':')[0]} clone/fetch/pull/push exits: {results}")
 
 
 def exchange(f, origin, source, url):
@@ -357,14 +324,12 @@ def exchange(f, origin, source, url):
 
 
 def main():
-    global LIT, REFERENCE
+    global LIT
     LIT = Path(sys.argv[1]).resolve()
-    REFERENCE = "--reference" in sys.argv[2:]
     with tempfile.TemporaryDirectory() as root:
         native(Fixture(Path(root)))
-    if not REFERENCE:
-        with tempfile.TemporaryDirectory() as root:
-            native_over_daemon(Fixture(Path(root)))
+    with tempfile.TemporaryDirectory() as root:
+        native_over_daemon(Fixture(Path(root)))
     for http in (False, True):
         with tempfile.TemporaryDirectory() as root:
             git_flow(Fixture(Path(root)), http)
