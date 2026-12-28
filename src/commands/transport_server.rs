@@ -5,16 +5,17 @@
 
 use crate::core::refs::ExpectedRef;
 use crate::core::{Object, ObjectHash};
-use crate::errors::LitError;
+use crate::errors::{ErrorCode, LitError};
 use crate::response::ServeResponse;
 use crate::storage::ObjectStore;
+use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use tiny_http::Method;
 
 /// Maximum decompressed object payload accepted by the server (64 MiB).
@@ -34,8 +35,96 @@ pub const MAX_DAEMON_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UPLOAD_ID_LEN: usize = 64;
 /// TTL for abandoned partial upload files.
 const UPLOAD_TTL_SECS: u64 = 3600;
-/// Daemon per-IP connection rate limit (connections per 60s window).
-const DAEMON_MAX_CONNS_PER_MIN: u32 = 200;
+/// Maximum simultaneous staged upload sessions per staging directory.
+const MAX_ACTIVE_UPLOADS: usize = 64;
+/// Maximum aggregate staged bytes allowed per staging directory (256 MiB).
+const MAX_TOTAL_STAGED_BYTES: u64 = 256 * 1024 * 1024;
+/// Process-wide lock table serializing concurrent chunks for the same upload_id.
+static UPLOAD_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn acquire_upload_lock(upload_id: &str) -> Arc<Mutex<()>> {
+    let mut table = UPLOAD_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .entry(upload_id.to_owned())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn check_staging_quota(
+    staging_dir: &Path,
+    new_part_path: &Path,
+    total_size: u64,
+) -> Result<(), (u16, &'static str)> {
+    if new_part_path.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return Ok(());
+    };
+    let mut active = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("part") {
+            continue;
+        }
+        active += 1;
+        if let Ok(meta) = entry.metadata() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+    }
+    if active >= MAX_ACTIVE_UPLOADS {
+        return Err((429, "Too many active chunked upload sessions"));
+    }
+    if total_bytes.saturating_add(total_size) > MAX_TOTAL_STAGED_BYTES {
+        return Err((507, "Upload staging quota exceeded"));
+    }
+    Ok(())
+}
+
+fn check_or_bind_upload_meta(
+    staging_dir: &Path,
+    upload_id: &str,
+    target_hash: &str,
+    total_size: u64,
+) -> Result<(), (u16, &'static str, &'static str)> {
+    let meta_path = staging_dir.join(format!("{upload_id}.meta"));
+    let expected = format!("{target_hash} {total_size}\n");
+    match fs::read_to_string(&meta_path) {
+        Ok(existing) => {
+            if existing != expected {
+                return Err((
+                    409,
+                    "UPLOAD_MISMATCH",
+                    "Upload session parameters do not match existing stage",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts
+                .open(&meta_path)
+                .map_err(|_| (409, "UPLOAD_MISMATCH", "Upload session metadata conflict"))?;
+            f.write_all(expected.as_bytes())
+                .map_err(|_| (500, "IO_ERROR", "Failed to write upload metadata"))?;
+            Ok(())
+        }
+        Err(_) => Err((500, "IO_ERROR", "Failed to read upload metadata")),
+    }
+}
+
+fn remove_upload_stage(staging_dir: &Path, upload_id: &str) {
+    let _ = fs::remove_file(staging_dir.join(format!("{upload_id}.part")));
+    let _ = fs::remove_file(staging_dir.join(format!("{upload_id}.meta")));
+}
 /// Daemon socket read/write timeout.
 const DAEMON_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -610,6 +699,13 @@ fn handle_upload_objects(body: &str, repo_root: &Path) -> Result<(u16, String), 
             .and_then(|v| v.as_str())
             .ok_or("Missing 'data' field in object entry")?;
         let compressed = base64_decode(b64_data)?;
+        if compressed.len() as u64 > MAX_COMPRESSED_OBJECT_BYTES {
+            return Ok(error_json(
+                413,
+                "INVALID_INPUT",
+                "Compressed object exceeds size limit",
+            ));
+        }
         let raw = match decompress_bounded(&compressed, MAX_DECOMPRESSED_BYTES) {
             Ok(raw) => raw,
             Err(DecompressError::TooLarge) => {
@@ -704,9 +800,19 @@ fn handle_upload_object_chunk(body: &str, repo_root: &Path) -> Result<(u16, Stri
         Ok(dir) => dir,
         Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", msg)),
     };
+    let upload_lock = acquire_upload_lock(upload_id);
+    let _upload_guard = upload_lock.lock().unwrap_or_else(|e| e.into_inner());
     cleanup_stale_uploads(&staging_dir);
 
     let part_path = staging_dir.join(format!("{upload_id}.part"));
+    if let Err((status, msg)) = check_staging_quota(&staging_dir, &part_path, total_size) {
+        return Ok(error_json(status, "INVALID_INPUT", msg));
+    }
+    if let Err((status, code, msg)) =
+        check_or_bind_upload_meta(&staging_dir, upload_id, declared, total_size)
+    {
+        return Ok(error_json(status, code, msg));
+    }
     let current_len = match fs::symlink_metadata(&part_path) {
         Ok(meta) if meta.is_file() => meta.len(),
         Ok(_) => return Ok(error_json(400, "INVALID_INPUT", "Invalid upload stage")),
@@ -795,7 +901,7 @@ fn handle_upload_object_chunk(body: &str, repo_root: &Path) -> Result<(u16, Stri
             .to_string(),
         ))
     })();
-    let _ = fs::remove_file(&part_path);
+    remove_upload_stage(&staging_dir, upload_id);
     result
 }
 
@@ -1022,9 +1128,19 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
         Ok(dir) => dir,
         Err((status, msg)) => return Ok(error_json(status, "INVALID_INPUT", msg)),
     };
+    let upload_lock = acquire_upload_lock(upload_id);
+    let _upload_guard = upload_lock.lock().unwrap_or_else(|e| e.into_inner());
     cleanup_stale_uploads(&staging_dir);
 
     let part_path = staging_dir.join(format!("{upload_id}.part"));
+    if let Err((status, msg)) = check_staging_quota(&staging_dir, &part_path, total_size) {
+        return Ok(error_json(status, "INVALID_INPUT", msg));
+    }
+    if let Err((status, code, msg)) =
+        check_or_bind_upload_meta(&staging_dir, upload_id, oid, total_size)
+    {
+        return Ok(error_json(status, code, msg));
+    }
 
     if let Some(ref manager) = enc_manager {
         use std::io::Seek;
@@ -1197,9 +1313,7 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
             ))
         })();
         drop(file);
-        if part_path.exists() {
-            let _ = fs::remove_file(&part_path);
-        }
+        remove_upload_stage(&staging_dir, upload_id);
         return result;
     }
 
@@ -1282,9 +1396,7 @@ fn handle_lfs_chunk(body: &str, repo_root: &Path) -> Result<(u16, String), LitEr
             .to_string(),
         ))
     })();
-    if part_path.exists() {
-        let _ = fs::remove_file(&part_path);
-    }
+    remove_upload_stage(&staging_dir, upload_id);
     result
 }
 
@@ -1479,7 +1591,8 @@ fn cleanup_stale_uploads(dir: &Path) {
             .and_then(|m| now.duration_since(m).ok())
             .is_some_and(|age| age.as_secs() > UPLOAD_TTL_SECS);
         if expired {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path.with_extension("meta"));
         }
     }
 }
@@ -1576,6 +1689,15 @@ fn update_remote_ref_cas(
                     .map_err(|e| (500, e))?
                     {
                         return Err((409, "Push rejected: non-fast-forward update".into()));
+                    }
+                }
+            }
+            // Never allow non-force overwrite of an existing tag with a different hash,
+            // even when an explicit CAS expectation is supplied.
+            if kind == "tags" && !force {
+                if let Some(ref old) = current {
+                    if old != hash {
+                        return Err((409, "Push rejected: tag already exists".into()));
                     }
                 }
             }
@@ -1756,32 +1878,8 @@ fn decompress_bounded(compressed: &[u8], limit: u64) -> Result<Vec<u8>, Decompre
 
 // ── Hardened `lit://` TCP daemon ──
 
-struct DaemonRateLimiter {
-    clients: HashMap<IpAddr, (Instant, u32)>,
-}
-
-impl DaemonRateLimiter {
-    fn new() -> Self {
-        Self {
-            clients: HashMap::new(),
-        }
-    }
-
-    fn check(&mut self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let window = Duration::from_secs(60);
-        let entry = self.clients.entry(ip).or_insert((now, 0));
-        if now.duration_since(entry.0) >= window {
-            *entry = (now, 1);
-            true
-        } else if entry.1 < DAEMON_MAX_CONNS_PER_MIN {
-            entry.1 += 1;
-            true
-        } else {
-            false
-        }
-    }
-}
+const DAEMON_WORKER_COUNT: usize = 8;
+const DAEMON_QUEUE_CAPACITY: usize = 32;
 
 /// Start the hardened `lit://` protocol daemon using the current repository (or multi-repo root).
 pub fn execute_daemon(port: u16, token: Option<String>) -> Result<ServeResponse, LitError> {
@@ -1796,6 +1894,14 @@ pub fn execute_daemon_at(
     token: Option<String>,
     root: PathBuf,
 ) -> Result<ServeResponse, LitError> {
+    if let Some(ref t) = token {
+        if t.trim().is_empty() {
+            return Err(LitError::with_code(
+                ErrorCode::InvalidInput,
+                "Daemon bearer token must not be empty or whitespace",
+            ));
+        }
+    }
     let canonical_root = fs::canonicalize(&root)
         .map_err(|e| LitError::io(format!("Invalid daemon root '{}': {e}", root.display())))?;
     let bind_addr = format!("127.0.0.1:{port}");
@@ -1809,8 +1915,17 @@ pub fn execute_daemon_at(
     }
     eprintln!("Press Ctrl+C to stop");
 
-    let rate_limiter = Arc::new(Mutex::new(DaemonRateLimiter::new()));
+    let rate_limiter = Arc::new(Mutex::new(super::serve::RateLimiter::new()));
     let token = Arc::new(token);
+    let repo_root_shared = Arc::new(canonical_root);
+    let pool = super::serve::BoundedPool::new(
+        "lit-daemon",
+        DAEMON_WORKER_COUNT,
+        DAEMON_QUEUE_CAPACITY,
+        move |stream: TcpStream| {
+            handle_daemon_connection(stream, &repo_root_shared, token.as_deref());
+        },
+    );
 
     for stream in listener.incoming() {
         let stream = match stream {
@@ -1827,11 +1942,16 @@ pub fn execute_daemon_at(
                 }
             }
         }
-        let repo = canonical_root.clone();
-        let expected_token = Arc::clone(&token);
-        std::thread::spawn(move || {
-            handle_daemon_connection(stream, &repo, expected_token.as_deref());
-        });
+        if let Err(
+            std::sync::mpsc::TrySendError::Full(mut rejected)
+            | std::sync::mpsc::TrySendError::Disconnected(mut rejected),
+        ) = pool.try_send(stream)
+        {
+            let err_body = error_json(503, "SERVICE_UNAVAILABLE", "Daemon busy").1;
+            let resp = serde_json::json!({"status": 503, "body": err_body});
+            let _ = writeln!(rejected, "{resp}");
+            let _ = rejected.flush();
+        }
     }
 
     Ok(ServeResponse {
@@ -1885,12 +2005,12 @@ fn handle_daemon_connection(stream: TcpStream, root: &Path, expected_token: Opti
                     .and_then(|v| v.as_str())
                     .and_then(|s| s.strip_prefix("Bearer "))
             });
-            let authorized = supplied.is_some_and(|s| {
-                bool::from(subtle::ConstantTimeEq::ct_eq(
-                    s.as_bytes(),
-                    expected.as_bytes(),
-                ))
-            });
+            let authorized = !expected.trim().is_empty()
+                && supplied.is_some_and(|s| {
+                    let a = sha2::Sha256::digest(s.as_bytes());
+                    let b = sha2::Sha256::digest(expected.as_bytes());
+                    bool::from(subtle::ConstantTimeEq::ct_eq(a.as_slice(), b.as_slice()))
+                });
             if !authorized {
                 let err_body = error_json(401, "AUTH_FAILED", "Unauthorized").1;
                 let resp = serde_json::json!({"status": 401, "body": err_body});
@@ -1932,6 +2052,7 @@ fn handle_daemon_connection(stream: TcpStream, root: &Path, expected_token: Opti
             }
         };
 
+        crate::crypto::encryption::clear_dek_cache();
         let (status, response_body) = match route_transport_request(method, path, body, &repo_path)
         {
             Some(Ok((s, b))) => (s, b),

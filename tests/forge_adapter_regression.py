@@ -302,12 +302,20 @@ class ForgeAdapterTests(unittest.TestCase):
             forged["evidence"].pop("signature", None)
             forged["evidence"].pop("signature_alg", None)
             forged["evidence"]["merge_event_id"] = "fake-evt"
-            forged["evidence"]["actions"] = {"app_id": fa.GITHUB_ACTIONS_APP_ID, "event": "merge_group", "check_run_id": 1}
+            forged["evidence"]["actions"] = {
+                "app_id": fa.GITHUB_ACTIONS_APP_ID,
+                "event": "merge_group",
+                "check_run_id": 1,
+                "run_id": 100,
+                "check_suite_id": 200,
+            }
             forged["tested_identity"]["app_id"] = fa.GITHUB_ACTIONS_APP_ID
             forged["tested_identity"]["kind"] = "github_actions_merge_group"
             forged["tested_identity"]["event"] = "merge_group"
             forged["tested_identity"]["run_id"] = 100
             forged["tested_identity"]["check_suite_id"] = 200
+            forged["candidate"]["first_parent"] = forged["base"]["oid"]
+            forged["integration_identity"]["repository"] = forged["policy_identity"]["repository"]
             forged["integration_identity"]["merge_commit"] = forged["candidate"]["oid"]
             forged["integration_identity"]["ref"] = forged["base"]["ref"]
             with self.assertRaises(fa.ReceiptVerificationError):

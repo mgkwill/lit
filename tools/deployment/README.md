@@ -48,6 +48,16 @@ state lives under `/var/lib/lit-task-broker`. Select an unused port. Verify a re
 mTLS `/health` request and the server identity; an active service flag alone is
 not a connection test.
 
+For container deployments ([docker-compose.yml](docker-compose.yml)):
+- Set `"listen": "0.0.0.0"` inside the container's `/etc/lit-task-broker/config.json`
+  (keep `"listen": "127.0.0.1"` for host systemd deployments); port publishing in
+  `docker-compose.yml` restricts host exposure to `127.0.0.1:19443`.
+- Ensure mounted `/etc/lit-task-broker*` directories are owned/readable by UID/GID
+  `10001:10001` with private key files mode `0600` in mode `0700` directories.
+- Run mTLS healthchecks using a dedicated client certificate (`curl --cacert ca.crt
+  --cert client.crt --key client.key https://127.0.0.1:19443/health`); unauthenticated
+  TCP or plain HTTP checks will be rejected.
+
 ## Policy observer
 
 The broker App may receive ruleset responses without `bypass_actors`. Missing

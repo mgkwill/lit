@@ -26,6 +26,7 @@ on:
       - 'audits/evidence/tools/**'
       - '.github/workflows/install.yml'
       - '.github/workflows/publisher-signing.yml'
+      - '.github/workflows/platform-signing.yml'
       - '.github/workflows/release.yml'
       - 'keys/openlit.pub'
 permissions:

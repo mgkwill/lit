@@ -231,8 +231,7 @@ fn parse_tree(mut body: &[u8]) -> Result<Vec<GitTreeEntry<'_>>, LitError> {
         if name.is_empty()
             || name.contains(['/', '\\'])
             || matches!(name, "." | "..")
-            || name.eq_ignore_ascii_case(".git")
-            || name.eq_ignore_ascii_case(".lit")
+            || crate::core::trees::is_reserved_vcs_component(name)
         {
             return Err(format!("Unsupported Git tree path: {name}").into());
         }

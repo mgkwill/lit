@@ -21,6 +21,9 @@ def database_readonly(path):
 
 
 def verify_database(db, manifest):
+    journal_row = db.execute('PRAGMA journal_mode').fetchone()
+    if journal_row and str(journal_row[0]).lower() == 'wal':
+        raise ValueError('checkpoint must not use WAL journal mode')
     checks=[tuple(row) for row in db.execute('PRAGMA quick_check').fetchall()]
     if checks!=[('ok',)]:
         raise ValueError('checkpoint integrity check failed')
@@ -112,6 +115,11 @@ def expire_stale_artifacts_before_export(root, manifest, *, ttl_seconds=None, no
     with admission.artifact_store_lock(root):
         with closing(sqlite3.connect(source)) as rw:
             rw.row_factory=sqlite3.Row
+            rw.execute('PRAGMA busy_timeout=5000')
+            rw.execute('PRAGMA synchronous=FULL')
+            jrow=rw.execute('PRAGMA journal_mode').fetchone()
+            if jrow and str(jrow[0]).lower()=='wal':
+                raise ValueError('export requires a non-WAL database')
             with rw:
                 expired=admission.expire_unbound_artifacts(rw,ttl_seconds=ttl,now=ts)
             # Only unlink files AFTER the SQLite expiry transaction has committed.

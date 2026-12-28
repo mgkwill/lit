@@ -58,6 +58,11 @@ pub fn execute(command: Option<crate::BisectCommands>) -> Result<BisectResponse,
 }
 
 fn bisect_start(repo_root: &Path) -> Result<BisectResponse, LitError> {
+    if repo_root.join(".lit").join("bisect.json").exists() {
+        return Err(
+            "A bisect session is already in progress. Run `lit bisect reset` first.".into(),
+        );
+    }
     let (orig_branch, orig_commit) = match read_head_state(repo_root) {
         Ok(HeadState::Attached { branch, target }) => (Some(branch), Some(target)),
         Ok(HeadState::Detached { target }) => (None, Some(target)),
@@ -124,27 +129,28 @@ fn bisect_mark(repo_root: &Path, commit: &str, is_good: bool) -> Result<BisectRe
     }
 
     // Collect ancestors of all known good commits.
-    let good_ancestors = collect_ancestors(&store, &state.good);
+    let good_ancestors = collect_ancestors(&store, &state.good)?;
 
     // Pick the earliest known bad commit (one that has no other known bad commit as ancestor).
     let bad_set: HashSet<&str> = state.bad.iter().map(|s| s.as_str()).collect();
-    let target_bad = state
-        .bad
-        .iter()
-        .find(|b| {
-            let anc = collect_ancestors(&store, std::slice::from_ref(*b));
-            !anc.iter()
-                .any(|a| a.as_str() != b.as_str() && bad_set.contains(a.as_str()))
-        })
-        .cloned()
-        .unwrap_or_else(|| state.bad.last().unwrap().clone());
+    let mut target_bad = state.bad.last().unwrap().clone();
+    for b in &state.bad {
+        let anc = collect_ancestors(&store, std::slice::from_ref(b))?;
+        if !anc
+            .iter()
+            .any(|a| a.as_str() != b.as_str() && bad_set.contains(a.as_str()))
+        {
+            target_bad = b.clone();
+            break;
+        }
+    }
 
     if good_ancestors.contains(&target_bad) {
         return Err("Good commit must be an ancestor of the bad commit (good >= bad)".into());
     }
 
     // Collect all commits reachable from `target_bad` excluding `good_ancestors` AND `target_bad` itself.
-    let untested = collect_untested(&store, &target_bad, &good_ancestors);
+    let untested = collect_untested(&store, &target_bad, &good_ancestors)?;
     state.remaining = untested;
 
     if state.remaining.is_empty() {
@@ -169,7 +175,7 @@ fn bisect_mark(repo_root: &Path, commit: &str, is_good: bool) -> Result<BisectRe
 
     checkout_detached(repo_root, &store, &mid_hash)?;
 
-    let est_steps = (state.remaining.len() as f64).log2().ceil() as usize;
+    let est_steps = ((state.remaining.len() + 1) as f64).log2().ceil() as usize;
     save_bisect_state(repo_root, &state)?;
 
     let current_short = mid_hash[..16.min(mid_hash.len())].to_string();
@@ -192,24 +198,46 @@ fn bisect_reset(repo_root: &Path) -> Result<BisectResponse, LitError> {
     if bisect_path.exists() {
         let state = load_bisect_state(repo_root)?;
         let store = ObjectStore::new(repo_root);
-        if let Some(orig_commit) = &state.orig_commit {
-            let orig_obj = ObjectHash::from_hex(orig_commit.clone());
-            let orig_tree = match store.read(&orig_obj)? {
+        let old_head = match read_head_state(repo_root)? {
+            HeadState::Attached { target, .. } | HeadState::Detached { target } => Some(target),
+            HeadState::Unborn { .. } => None,
+        };
+        let (target_commit, target_branch) = if let Some(branch) = &state.orig_branch {
+            match crate::core::refs::read_ref(repo_root, &format!("heads/{branch}")) {
+                Ok(tip) => (Some(tip), Some(branch.as_str())),
+                Err(_) => (state.orig_commit.clone(), None),
+            }
+        } else {
+            (state.orig_commit.clone(), None)
+        };
+        if let Some(ref commit_hex) = target_commit {
+            let obj = ObjectHash::from_hex(commit_hex.clone());
+            let target_tree = match store.read(&obj)? {
                 Object::Commit(c) => c.tree,
                 _ => return Err("Original HEAD is not a commit".into()),
             };
             let current_tree = current_head_tree(repo_root, &store)?;
-            let publication = match &state.orig_branch {
+            let publication = match target_branch {
                 Some(branch) => RefPublication::HeadToBranch { name: branch },
-                None => RefPublication::Detached { hash: orig_commit },
+                None => RefPublication::Detached { hash: commit_hex },
             };
             if let Some(cur_t) = current_tree {
-                transition_tree(repo_root, &store, &cur_t, &orig_tree, publication)?;
+                transition_tree(repo_root, &store, &cur_t, &target_tree, publication)?;
             } else {
-                match &state.orig_branch {
+                match target_branch {
                     Some(branch) => update_head(repo_root, branch)?,
-                    None => crate::core::set_head_detached(repo_root, orig_commit)?,
+                    None => crate::core::set_head_detached(repo_root, commit_hex)?,
                 }
+            }
+            if let Some(prev) = old_head.as_deref() {
+                let _ = super::reflog::append_reflog(
+                    repo_root,
+                    "HEAD",
+                    prev,
+                    commit_hex,
+                    "bisect",
+                    "bisect reset",
+                );
             }
         } else if let Some(branch) = &state.orig_branch {
             update_head(repo_root, branch)?;
@@ -232,6 +260,10 @@ fn checkout_detached(
     store: &ObjectStore,
     commit_hex: &str,
 ) -> Result<(), LitError> {
+    let old_head = match read_head_state(repo_root)? {
+        HeadState::Attached { target, .. } | HeadState::Detached { target } => Some(target),
+        HeadState::Unborn { .. } => None,
+    };
     let hash = ObjectHash::from_hex(commit_hex.to_string());
     let tree_hash = match store.read(&hash)? {
         Object::Commit(c) => c.tree,
@@ -245,7 +277,18 @@ fn checkout_detached(
         &current_tree,
         &tree_hash,
         RefPublication::Detached { hash: commit_hex },
-    )
+    )?;
+    if let Some(prev) = old_head.as_deref() {
+        let _ = super::reflog::append_reflog(
+            repo_root,
+            "HEAD",
+            prev,
+            commit_hex,
+            "bisect",
+            "bisect checkout",
+        );
+    }
+    Ok(())
 }
 
 fn current_head_tree(
@@ -263,7 +306,7 @@ fn current_head_tree(
     }
 }
 
-fn collect_ancestors(store: &ObjectStore, roots: &[String]) -> HashSet<String> {
+fn collect_ancestors(store: &ObjectStore, roots: &[String]) -> Result<HashSet<String>, LitError> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     for r in roots {
@@ -273,20 +316,29 @@ fn collect_ancestors(store: &ObjectStore, roots: &[String]) -> HashSet<String> {
         if !visited.insert(hash.clone()) {
             continue;
         }
-        if let Ok(Object::Commit(c)) = store.read(&ObjectHash::from_hex(hash)) {
-            for p in c.parents {
-                queue.push_back(p.to_string());
+        match store.read(&ObjectHash::from_hex(hash))? {
+            Object::Commit(c) => {
+                for p in c.parents {
+                    queue.push_back(p.to_string());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Expected commit object during bisect, found {}",
+                    other.type_name()
+                )
+                .into());
             }
         }
     }
-    visited
+    Ok(visited)
 }
 
 fn collect_untested(
     store: &ObjectStore,
     bad: &str,
     good_ancestors: &HashSet<String>,
-) -> Vec<String> {
+) -> Result<Vec<String>, LitError> {
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
     let mut result = Vec::new();
@@ -298,13 +350,22 @@ fn collect_untested(
         if hash != bad {
             result.push(hash.clone());
         }
-        if let Ok(Object::Commit(c)) = store.read(&ObjectHash::from_hex(hash)) {
-            for p in c.parents {
-                queue.push_back(p.to_string());
+        match store.read(&ObjectHash::from_hex(hash))? {
+            Object::Commit(c) => {
+                for p in c.parents {
+                    queue.push_back(p.to_string());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Expected commit object during bisect, found {}",
+                    other.type_name()
+                )
+                .into());
             }
         }
     }
-    result
+    Ok(result)
 }
 
 fn load_bisect_state(repo_root: &Path) -> Result<BisectState, LitError> {

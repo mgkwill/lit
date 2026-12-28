@@ -456,12 +456,24 @@ def _validate_patchset_semantics(payload, expected_commit_count):
     for commit in commits:
         if not isinstance(commit, dict) or not isinstance(commit.get('files'), list):
             raise Rejected('invalid_artifact_payload', 400)
+        commit_paths = set()
         for entry in commit['files']:
             if not isinstance(entry, dict) or not isinstance(entry.get('path'), str):
                 raise Rejected('invalid_artifact_payload', 400)
-            _validate_artifact_rel_path(entry['path'])
+            path = entry['path']
+            _validate_artifact_rel_path(path)
             validate_file(entry)
-            paths.add(entry['path'])
+            if path in commit_paths:
+                raise Rejected('duplicate_artifact_path', 400)
+            parts = path.split('/')
+            for existing_path in commit_paths:
+                ex_parts = existing_path.split('/')
+                if (len(ex_parts) < len(parts) and parts[:len(ex_parts)] == ex_parts) or (
+                    len(parts) < len(ex_parts) and ex_parts[:len(parts)] == parts
+                ):
+                    raise Rejected('overlapping_artifact_path', 400)
+            commit_paths.add(path)
+            paths.add(path)
     return len(paths)
 
 
@@ -733,9 +745,9 @@ def register_artifact_manifest(db, state_dir, owner, data, *, kind,
             if existing:
                 if existing['kind'] != kind:
                     raise Rejected('artifact_kind_conflict', 409)
-                if existing['phase'] == 'expired':
+                if existing['phase'] in ('expired', 'rejected', 'done'):
                     db.execute(
-                        "UPDATE artifact_manifests SET phase='uploaded', created_at=?, commit_count=?, metadata=? WHERE artifact_id=?",
+                        "UPDATE artifact_manifests SET phase='uploaded', created_at=?, commit_count=?, metadata=?, claim=NULL WHERE artifact_id=?",
                         (time.time(), commit_count, meta_encoded, existing['artifact_id']),
                     )
                     db.commit()
@@ -829,6 +841,12 @@ def submit_v4_proposal(server, principal, body):
             existing_job = db.execute('SELECT * FROM publication_jobs WHERE claim=?', (row['claim'],)).fetchone()
             if existing_job:
                 if existing_job['digest'] != digest:
+                    raise Rejected('publication_request_conflict')
+                db.commit()
+                return status(db, principal, row['claim'])
+            existing_pub = db.execute('SELECT * FROM publications WHERE claim=?', (row['claim'],)).fetchone()
+            if existing_pub:
+                if existing_pub['digest'] != digest:
                     raise Rejected('publication_request_conflict')
                 db.commit()
                 return status(db, principal, row['claim'])

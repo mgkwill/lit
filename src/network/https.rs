@@ -138,9 +138,18 @@ fn delete(url: &str, token: Option<&str>) -> Result<ureq::Request, String> {
     Ok(apply_auth(shared_agent()?.delete(url), token))
 }
 
+const MAX_JSON_RESPONSE_BYTES: u64 = 24 * 1024 * 1024;
+
 fn read_json(resp: ureq::Response) -> Result<serde_json::Value, String> {
-    resp.into_json::<serde_json::Value>()
-        .map_err(|e| format!("Failed to parse response: {e}"))
+    let mut reader = resp.into_reader().take(MAX_JSON_RESPONSE_BYTES + 1);
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read response: {e}"))?;
+    if buf.len() as u64 > MAX_JSON_RESPONSE_BYTES {
+        return Err("HTTP JSON response exceeded maximum allowed size".to_string());
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("Failed to parse response: {e}"))
 }
 
 enum HttpError {
@@ -774,6 +783,12 @@ pub fn lfs_download_http(
         let chunk = base64_decode(b64)?;
         if chunk.is_empty() && (offset as u64) < size {
             return Err("LFS download stalled before reaching expected size".to_string());
+        }
+        if (full.len() as u64)
+            .checked_add(chunk.len() as u64)
+            .is_none_or(|n| n > size || n > MAX_LFS_BYTES)
+        {
+            return Err("LFS download exceeded declared size".to_string());
         }
         full.extend_from_slice(&chunk);
         offset += chunk.len();

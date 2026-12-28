@@ -34,7 +34,7 @@ COPY \
     tools/task_ownership.py \
     ./tools/
 
-RUN pip install --no-cache-dir --no-build-isolation .
+RUN pip install --no-cache-dir .
 
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1

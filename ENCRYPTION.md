@@ -2,7 +2,9 @@
 
 OpenLit can encrypt stored objects with AES-256-GCM. This protects data at rest;
 files checked out for editing remain readable to programs with filesystem access.
-The first OpenLit release is not a validated cryptographic product.
+OpenLit is **not** a FIPS 140-3 validated cryptographic product; the legacy
+`security.fips_mode` config field is retained for compatibility and is not a
+FIPS validation boundary.
 
 ## Use a passphrase file for automation
 
@@ -39,10 +41,14 @@ private file, then run:
 lit --passphrase-file /private/current-passphrase rotate-key
 ```
 
-Rotation rewrites loose and packed objects, the index, and references that were
-already encrypted. Native text refs stay in their existing format. If publication
-is interrupted, resume `rotate-key` with the new credential. The operation installs
-a repository-local key and retains the old key file because other repositories
+Rotation rewrites loose and packed objects, the index, `.lit/stash` (encrypted
+with v2 domain-separated AAD), and references. Encrypted repositories fail
+closed on unexpected plaintext refs or reflogs until rotated or sealed via
+`lit key enable-encryption` / `lit init --encrypt`. DEK memoization respects
+`cache_timeout_secs` and is cleared between requests in long-lived server and
+watch loops. If publication is interrupted, resume `rotate-key` with the new
+credential. The operation installs a repository-local key and retains the old
+key file because other repositories
 or backups may still need it. Test access with the new key before retiring an old
 one. Rotation does not revoke access to copies someone already has.
 

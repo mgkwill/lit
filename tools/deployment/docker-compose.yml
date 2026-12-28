@@ -15,7 +15,7 @@ services:
       - ${REPLICA_CONFIG_DIR:-/etc/lit-task-broker-replica}:/etc/lit-task-broker-replica:ro
       - replica-state:/var/lib/lit-task-broker-replica
     tmpfs:
-      - /tmp:mode=0700,size=64m
+      - /tmp:mode=0700,uid=10001,gid=10001,size=64m
     networks:
       - broker-internal
     restart: unless-stopped
@@ -39,7 +39,7 @@ services:
       - ${BROKER_CONFIG_DIR:-/etc/lit-task-broker}:/etc/lit-task-broker:ro
       - broker-state:/var/lib/lit-task-broker
     tmpfs:
-      - /tmp:mode=0700,size=64m
+      - /tmp:mode=0700,uid=10001,gid=10001,size=64m
     networks:
       - broker-internal
     restart: unless-stopped
@@ -69,7 +69,7 @@ services:
     volumes:
       - ${OBSERVER_CONFIG_DIR:-/etc/lit-task-broker-observer}:/etc/lit-task-broker-observer:ro
     tmpfs:
-      - /tmp:mode=0700,size=16m
+      - /tmp:mode=0700,uid=10001,gid=10001,size=16m
     networks:
       - broker-internal
     restart: unless-stopped
@@ -90,7 +90,7 @@ services:
       - ${BACKUP_CONFIG_DIR:-/etc/lit-task-broker-backup}:/etc/lit-task-broker-backup:ro
       - backup-vault:/var/lib/lit-task-broker-backup
     tmpfs:
-      - /tmp:mode=0700,size=64m
+      - /tmp:mode=0700,uid=10001,gid=10001,size=64m
     networks:
       - broker-internal
     restart: "no"

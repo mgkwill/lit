@@ -364,7 +364,9 @@ def verify_integration_receipt(receipt, *, expected_provider, hmac_key=None,
             raise ReceiptVerificationError("expected GitHub receipt kind")
         if "signature" in evidence or "signature_alg" in evidence:
             raise ReceiptVerificationError("GitHub receipt must not carry local HMAC evidence")
-        actions = evidence.get("actions") or {}
+        actions = evidence.get("actions")
+        if not isinstance(actions, dict):
+            raise ReceiptVerificationError("GitHub receipt evidence.actions must be an object")
         if (actions.get("app_id") != GITHUB_ACTIONS_APP_ID
                 or actions.get("event") != "merge_group"
                 or not actions.get("check_run_id")
@@ -372,6 +374,14 @@ def verify_integration_receipt(receipt, *, expected_provider, hmac_key=None,
                 or tested.get("app_id") != GITHUB_ACTIONS_APP_ID
                 or tested.get("event") != "merge_group"):
             raise ReceiptVerificationError("GitHub receipt lacks verified Actions merge_group evidence")
+        if actions.get("run_id") is not None and tested.get("run_id") != actions.get("run_id"):
+            raise ReceiptVerificationError("GitHub receipt tested/actions run_id mismatch")
+        if actions.get("check_suite_id") is not None and tested.get("check_suite_id") != actions.get("check_suite_id"):
+            raise ReceiptVerificationError("GitHub receipt tested/actions check_suite_id mismatch")
+        if candidate.get("first_parent") is not None and candidate.get("first_parent") != base.get("oid"):
+            raise ReceiptVerificationError("GitHub receipt candidate first_parent does not match base OID")
+        if integration.get("repository") is not None and integration.get("repository") != policy.get("repository"):
+            raise ReceiptVerificationError("GitHub receipt integration repository mismatch")
         if not _HEX40_RE.fullmatch(str(candidate.get("oid", ""))):
             raise ReceiptVerificationError("GitHub receipt missing valid candidate OID")
         if not _HEX40_RE.fullmatch(str(base.get("oid", ""))):

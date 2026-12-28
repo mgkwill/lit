@@ -23,7 +23,10 @@ def post_observation(url, context, payload):
     try:
         request=Request(url+'/policy',payload,{'Content-Type':'application/json'})
         with opener.open(request,timeout=10) as response:
-            result=json.load(response)
+            raw = response.read(65537)
+            if len(raw) > 65536:
+                return False
+            result = json.loads(raw)
             return isinstance(result,dict) and result.get('accepted') is True
     except (ValueError,OSError):
         return False
@@ -97,7 +100,7 @@ def main():
     parser.add_argument('--once',action='store_true')
     args=parser.parse_args()
     config=json.loads(Path(args.manifest).read_text())
-    api_url=args.api_url or config.get('api_base_url','https://api.github.com')
+    api_url=forge_adapter.validate_github_api_url(args.api_url or config.get('api_base_url','https://api.github.com'))
     parsed_api=urlsplit(api_url)
     if not args.github_app and parsed_api.port not in (None, 443):
         raise ValueError('--gh does not preserve non-default GHES ports; use --github-app')

@@ -207,17 +207,17 @@ fn load_track_patterns(repo_root: &Path) -> Vec<String> {
     }
 }
 
-/// Save LFS tracking patterns to .litattributes
+/// Save LFS tracking patterns to .litattributes atomically
 fn save_track_patterns(
     repo_root: &Path,
     patterns: &[String],
 ) -> Result<(), crate::errors::LitError> {
     let attrs_path = repo_root.join(".litattributes");
 
-    let existing = if attrs_path.exists() {
-        fs::read_to_string(&attrs_path).unwrap_or_default()
-    } else {
-        String::new()
+    let existing = match fs::read_to_string(&attrs_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("Failed to read .litattributes: {e}").into()),
     };
 
     let mut lines: Vec<String> = existing
@@ -230,19 +230,37 @@ fn save_track_patterns(
         lines.push(format!("{} filter=lfs diff=lfs merge=lfs -text", pat));
     }
 
-    fs::write(&attrs_path, lines.join("\n") + "\n")
-        .map_err(|e| format!("Failed to write .litattributes: {}", e).into())
+    let content = lines.join("\n") + "\n";
+    super::worktree::replace(&attrs_path, content.as_bytes())
 }
 
-/// Check if a file matches any LFS pattern
+fn validate_lfs_pattern(pattern: &str) -> Result<(), crate::errors::LitError> {
+    if pattern.is_empty() || pattern.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(crate::errors::LitError::with_code(
+            crate::errors::ErrorCode::InvalidInput,
+            format!("Invalid LFS pattern: {pattern:?} (must be non-empty without whitespace or control characters)"),
+        ));
+    }
+    Ok(())
+}
+
+/// Check if a file matches any LFS pattern (supports `*.ext`, exact paths, and globs).
 fn matches_lfs_pattern(file_path: &str, patterns: &[String]) -> bool {
     for pattern in patterns {
         if let Some(ext) = pattern.strip_prefix("*.") {
-            if file_path.ends_with(&format!(".{ext}")) {
+            if !ext.contains(['*', '?', '[', '/']) && file_path.ends_with(&format!(".{ext}")) {
                 return true;
             }
-        } else if file_path == pattern {
+        }
+        if file_path == pattern {
             return true;
+        }
+        if pattern.contains(['*', '?', '[']) {
+            if let Ok(re) = super::watch::compile_glob_pattern(pattern) {
+                if re.is_match(file_path) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -435,7 +453,7 @@ pub(crate) fn lfs_object_plaintext_size(
     let mut version = [0u8; 1];
     file.read_exact(&mut version)
         .map_err(|e| format!("Failed to read LFS object header: {e}"))?;
-    if version[0] != crate::crypto::encryption::ENCRYPTION_VERSION {
+    if !crate::crypto::encryption::is_encrypted_version_byte(version[0]) {
         return Err(
             "Legacy plaintext LFS object found in encrypted repository; run 'lit rotate-key' to encrypt it"
                 .into(),
@@ -448,10 +466,12 @@ pub(crate) fn lfs_object_plaintext_size(
 pub fn execute_track(patterns: Vec<String>) -> Result<LfsTrackResponse, crate::errors::LitError> {
     let repo_root = find_repo_root()?;
 
+    let _guard = super::transaction::lock_writes(&repo_root)?;
     let mut current = load_track_patterns(&repo_root);
     let mut added = Vec::new();
 
     for pat in &patterns {
+        validate_lfs_pattern(pat)?;
         if !current.contains(pat) {
             current.push(pat.clone());
             added.push(pat.clone());
@@ -475,8 +495,12 @@ pub fn execute_migrate(
     threshold: Option<u64>,
 ) -> Result<LfsMigrateResponse, crate::errors::LitError> {
     let repo_root = find_repo_root()?;
+    let _guard = super::transaction::lock_writes(&repo_root)?;
+    super::merge::require_inactive(&repo_root)?;
+    super::rebase::require_inactive(&repo_root)?;
     let threshold = threshold.unwrap_or(10 * 1024 * 1024);
 
+    let ignore = crate::core::ignore::IgnoreMatcher::load(&repo_root);
     let patterns = load_track_patterns(&repo_root);
     let mut files_migrated = 0u64;
     let mut bytes_saved = 0u64;
@@ -485,8 +509,24 @@ pub fn execute_migrate(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
-            name != ".lit" && name != ".git" && name != "target"
+            if crate::core::trees::is_reserved_vcs_component(&name) {
+                return false;
+            }
+            let rel = e
+                .path()
+                .strip_prefix(&repo_root)
+                .unwrap_or(e.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if e.file_type().is_dir() {
+                !ignore.should_prune_dir(&rel)
+            } else {
+                true
+            }
         })
     {
         let entry = match entry {
@@ -505,7 +545,7 @@ pub fn execute_migrate(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if rel_path == ".litattributes" {
+        if rel_path == ".litattributes" || ignore.is_ignored(&rel_path, false) {
             continue;
         }
 
@@ -531,8 +571,34 @@ pub fn execute_migrate(
         let original_size = content.len() as u64;
         let pointer = store_lfs_object(&repo_root, &content)?;
         let pointer_text = pointer.to_pointer_text();
-        fs::write(path, &pointer_text)
+
+        // Re-verify the file is still a regular non-symlink with unchanged content before atomic replace.
+        let post_meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("Failed to re-inspect {}: {}", rel_path, e))?;
+        if !post_meta.is_file() {
+            return Err(
+                format!("Path '{rel_path}' changed to non-regular file during migrate").into(),
+            );
+        }
+        let post_content =
+            fs::read(path).map_err(|e| format!("Failed to re-read {}: {}", rel_path, e))?;
+        if post_content != content {
+            return Err(format!("File '{rel_path}' changed concurrently during migrate").into());
+        }
+
+        let parent = path.parent().ok_or("Migrated file has no parent")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|e| format!("Failed to stage pointer for {}: {}", rel_path, e))?;
+        std::io::Write::write_all(&mut tmp, pointer_text.as_bytes())
             .map_err(|e| format!("Failed to write pointer for {}: {}", rel_path, e))?;
+        tmp.as_file()
+            .set_permissions(post_meta.permissions())
+            .map_err(|e| format!("Failed to preserve permissions for {}: {}", rel_path, e))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("Failed to sync pointer for {}: {}", rel_path, e))?;
+        tmp.persist(path)
+            .map_err(|e| format!("Failed to replace {}: {}", rel_path, e.error))?;
 
         bytes_saved += original_size.saturating_sub(pointer_text.len() as u64);
         files_migrated += 1;

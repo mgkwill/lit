@@ -79,6 +79,10 @@ impl WatchFilter {
     }
 }
 
+pub(super) fn compile_glob_pattern(pattern: &str) -> Result<Regex, String> {
+    WatchFilter::compile(pattern).map(|f| f.regex)
+}
+
 fn glob_to_regex(pattern: &str, anchored: bool) -> String {
     let mut out = String::with_capacity(pattern.len() * 2 + 12);
     out.push('^');
@@ -132,6 +136,11 @@ fn glob_to_regex(pattern: &str, anchored: bool) -> String {
                             out.push_str("\\-");
                             j += 1;
                         }
+                    }
+                    // Escape a leading literal `]` so `[!]]` / `[]a]` compiles cleanly in Rust regex.
+                    if j < close && chars[j] == ']' {
+                        out.push_str("\\]");
+                        j += 1;
                     }
                     while j < close {
                         if chars[j] == '\\' && j + 1 < close {
@@ -266,6 +275,7 @@ fn execute_in_internal(
             break;
         }
 
+        crate::crypto::encryption::clear_dek_cache();
         let current_state = scan_files(repo_root, compiled_filter.as_ref())?;
         let mut events = diff_snapshots(&last_state, &current_state);
         events.sort_by(|a, b| a.path.cmp(&b.path).then(a.event_type.cmp(&b.event_type)));
@@ -383,14 +393,24 @@ fn scan_files(
     repo_root: &Path,
     filter: Option<&WatchFilter>,
 ) -> Result<HashMap<String, FileStamp>, String> {
+    let ignore = crate::core::ignore::IgnoreMatcher::load(repo_root).with_default_content_dirs();
     let mut files = HashMap::new();
 
     for entry in WalkDir::new(repo_root).into_iter().filter_entry(|e| {
         if e.depth() == 0 {
             return true;
         }
-        let name = e.file_name().to_string_lossy();
-        !name.starts_with('.') && name != "target" && name != "node_modules"
+        let rel = e
+            .path()
+            .strip_prefix(repo_root)
+            .unwrap_or(e.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if e.file_type().is_dir() {
+            !ignore.should_prune_dir(&rel)
+        } else {
+            true
+        }
     }) {
         let entry = match entry {
             Ok(entry) => entry,

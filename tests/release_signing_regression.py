@@ -91,6 +91,15 @@ class ReleaseGates(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Developer ID Application identity is unavailable'):
                 mac.require_identity('ABCDE12345', 'A' * 40)
 
+    def test_require_identity_ignores_stderr_output(self):
+        spoofed = subprocess.CompletedProcess(
+            [], 0, stdout='',
+            stderr='1) ' + 'A' * 40 + ' "Developer ID Application: Spoof (ABCDE12345)"\n',
+        )
+        with patch.object(mac.subprocess, 'run', return_value=spoofed):
+            with self.assertRaisesRegex(ValueError, 'Developer ID Application identity is unavailable'):
+                mac.require_identity('ABCDE12345', 'A' * 40)
+
     def test_missing_apple_timestamp_or_runtime_is_rejected(self):
         for details in ('CodeDirectory flags=0x10000(runtime)\n', 'Timestamp=Nov 20 2026\nCodeDirectory flags=0x0(none)\n'):
             with patch.object(mac, 'run', side_effect=['', details]):

@@ -1,5 +1,6 @@
 use crate::crypto::encryption::{
-    repository_is_pristine, require_rotation_complete, EncryptionConfig, EncryptionManager,
+    lock_key_writes, repository_is_pristine, require_rotation_complete, EncryptionConfig,
+    EncryptionManager,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -88,9 +89,12 @@ impl Index {
     ) -> Result<(), String> {
         use std::io::Write;
 
+        let _key_guard =
+            lock_key_writes(repo_path, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+        require_rotation_complete(repo_path)?;
         let lit_dir = repo_path.join(".lit");
         let index_path = lit_dir.join("index");
-        let data = self.encode(repo_path, passphrase)?;
+        let data = self.encode_unlocked(repo_path, passphrase)?;
 
         let mut tmp = tempfile::NamedTempFile::new_in(&lit_dir)
             .map_err(|e| format!("Failed to create temp index: {e}"))?;
@@ -99,8 +103,29 @@ impl Index {
         tmp.as_file()
             .sync_all()
             .map_err(|e| format!("Failed to sync temp index: {e}"))?;
+        #[cfg(not(windows))]
         tmp.persist(&index_path)
             .map_err(|e| format!("Failed to persist index: {}", e.error))?;
+        #[cfg(windows)]
+        {
+            let mut pending = tmp;
+            let mut attempt = 0u32;
+            loop {
+                match pending.persist(&index_path) {
+                    Ok(_) => break,
+                    Err(e)
+                        if e.error.kind() == std::io::ErrorKind::PermissionDenied
+                            && attempt < 20 =>
+                    {
+                        pending = e.file;
+                        attempt += 1;
+                        let delay_ms = (5u64 * attempt as u64).min(50);
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    Err(e) => return Err(format!("Failed to persist index: {}", e.error)),
+                }
+            }
+        }
         #[cfg(unix)]
         {
             fs::File::open(&lit_dir)
@@ -111,6 +136,17 @@ impl Index {
     }
 
     pub(crate) fn encode(
+        &self,
+        repo_path: &Path,
+        passphrase: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let _key_guard =
+            lock_key_writes(repo_path, false).map_err(|e| format!("Lock encryption key: {e}"))?;
+        require_rotation_complete(repo_path)?;
+        self.encode_unlocked(repo_path, passphrase)
+    }
+
+    fn encode_unlocked(
         &self,
         repo_path: &Path,
         passphrase: Option<&str>,

@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -321,8 +322,14 @@ def reachable(url, context):
     opener=build_opener(NoRedirect(),HTTPSHandler(context=context))
     try:
         with opener.open(url+'/health',timeout=8) as response:
-            result=json.load(response)
-    except HTTPError:
+            raw = response.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                return False
+            result = json.loads(raw)
+    except HTTPError as error:
+        with error:
+            if error.code == 503:
+                return False
         raise RuntimeError('broker probe authorization or response failed') from None
     except URLError as error:
         # A stopped listener behind an SSH tunnel can close the TCP connection
@@ -330,7 +337,7 @@ def reachable(url, context):
         if isinstance(error.reason,ssl.SSLError) and not isinstance(error.reason,ssl.SSLEOFError):
             raise RuntimeError('broker probe TLS verification failed') from None
         return False
-    except (TimeoutError,ConnectionError):
+    except (TimeoutError,ConnectionError,HTTPException,json.JSONDecodeError):
         return False
     if result.get('service')!='lit-task-broker' or result.get('api_version')!=3:
         raise RuntimeError('broker probe identity differs')
@@ -428,6 +435,7 @@ def host(args):
 
 
 def main():
+    os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__)
     use=parser.add_subparsers(dest='mode',required=True)
     watcher=use.add_parser('watch')

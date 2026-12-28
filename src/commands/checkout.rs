@@ -1,7 +1,7 @@
 use super::worktree::{safe_path, switch_commit, HeadTarget};
 use crate::core::refs::{write_ref_cas_locked, ExpectedRef, HeadState};
 use crate::core::revparse::resolve_commit;
-use crate::core::{find_repo_root, read_head_state, read_ref, update_head, Object, ObjectHash};
+use crate::core::{read_head_state, read_ref, update_head, Object, ObjectHash};
 use crate::errors::LitError;
 use crate::response::CheckoutResponse;
 use crate::storage::{Index, ObjectStore};
@@ -17,7 +17,8 @@ pub fn execute_with_paths(
     create_new: bool,
     paths: Vec<String>,
 ) -> Result<CheckoutResponse, LitError> {
-    let repo_root = find_repo_root()?;
+    let ctx = crate::context::RepoContext::discover()?;
+    let repo_root = ctx.root.clone();
     let _guard = super::transaction::lock_writes(&repo_root)?;
     super::merge::require_inactive(&repo_root)?;
     super::rebase::require_inactive(&repo_root)?;
@@ -28,11 +29,19 @@ pub fn execute_with_paths(
         if create_new {
             return Err("Cannot use -b with path checkout".into());
         }
-        let rev_spec = target.as_deref().unwrap_or("HEAD");
-        let commit_hash = resolve_commit(&repo_root, rev_spec)?;
-        restore_paths(&repo_root, &commit_hash, &paths)?;
+        let label = target.as_deref().unwrap_or("INDEX").to_string();
+        match target.as_deref() {
+            Some(rev_spec) => {
+                let commit_hash = resolve_commit(&repo_root, rev_spec)?;
+                restore_paths(&ctx, Some(&commit_hash), &paths)?;
+            }
+            None => {
+                // Restore working-tree files from `.lit/index` without clobbering staged changes.
+                restore_paths(&ctx, None, &paths)?;
+            }
+        }
         return Ok(CheckoutResponse {
-            target: rev_spec.to_string(),
+            target: label,
             is_new_branch: false,
             is_detached: false,
         });
@@ -86,12 +95,25 @@ pub fn execute_with_paths(
         });
     }
 
-    // Check if `target` names an existing local branch.
-    let branch_ref_path = repo_root.join(".lit/refs/heads").join(&target);
-    let is_local_branch = match fs::symlink_metadata(&branch_ref_path) {
-        Ok(meta) => meta.is_file(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("Failed to inspect branch '{target}': {e}").into()),
+    // Validate target before probing `.lit/refs/heads` and treat ENOTDIR as not a local branch.
+    let is_local_branch = if crate::core::refs::validate_ref_name(&target).is_ok() {
+        let branch_ref_path = repo_root.join(".lit/refs/heads").join(&target);
+        match fs::symlink_metadata(&branch_ref_path) {
+            Ok(meta) => meta.is_file(),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                false
+            }
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => false,
+            Err(e) => return Err(format!("Failed to inspect branch '{target}': {e}").into()),
+        }
+    } else {
+        false
     };
 
     if is_local_branch {
@@ -163,12 +185,17 @@ fn restore_commit_files(repo_root: &Path, commit_hash: &ObjectHash) -> Result<()
         _ => return Err("Not a tree".into()),
     };
 
-    let mut index = Index::new();
+    let index_path = repo_root.join(".lit").join("index");
+    let had_index = index_path.exists();
+    let mut index = Index::load(repo_root)?;
     let staging = tempfile::tempdir_in(repo_root.join(".lit")).map_err(|e| e.to_string())?;
     let entries = crate::core::trees::collect_tree_entries_with_gitlinks(&tree, &store, "")?;
     let mut files = Vec::with_capacity(entries.len());
     for (number, (path, entry)) in entries.into_iter().enumerate() {
-        index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
+        // Rebuild a missing index from HEAD, but preserve existing staged entries otherwise.
+        if !had_index {
+            index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
+        }
         if entry.object_type == "gitlink" || entry.mode == "160000" {
             continue;
         }
@@ -183,62 +210,111 @@ fn restore_commit_files(repo_root: &Path, commit_hash: &ObjectHash) -> Result<()
         super::worktree::materialize(&prepared, &entry.mode, &blob.content)?;
         files.push((path, prepared));
     }
+    let mut created_dirs = Vec::new();
     for (path, prepared) in files {
         let target = safe_path(repo_root, &path)?;
-        fs::create_dir_all(target.parent().ok_or("Checkout path has no parent")?)
-            .map_err(|e| e.to_string())?;
+        super::worktree::ensure_parent_dirs_nofollow(repo_root, &path, &mut created_dirs)?;
         // Renaming replaces the directory entry without following its old symlink.
         replace_checkout_file(&prepared, &target)?;
     }
-    index.save(repo_root)?;
+    if !had_index {
+        index.save(repo_root)?;
+    }
     Ok(())
 }
 
 fn restore_paths(
-    repo_root: &Path,
-    commit_hash: &ObjectHash,
+    ctx: &crate::context::RepoContext,
+    commit_hash: Option<&ObjectHash>,
     paths: &[String],
 ) -> Result<(), LitError> {
+    let repo_root = &ctx.root;
     let store = ObjectStore::new(repo_root);
-    let Object::Commit(commit) = store.read(commit_hash)? else {
-        return Err("Not a commit".into());
-    };
-    let Object::Tree(tree) = store.read(&commit.tree)? else {
-        return Err("Not a tree".into());
-    };
-    let entries: std::collections::BTreeMap<String, crate::core::TreeEntry> =
-        crate::core::diff::collect_tree_entries(&tree, &store, "")?
-            .into_iter()
-            .collect();
-
     let mut index = Index::load(repo_root)?;
+
+    let entries: std::collections::BTreeMap<String, crate::core::TreeEntry> = match commit_hash {
+        Some(hash) => {
+            let Object::Commit(commit) = store.read(hash)? else {
+                return Err("Not a commit".into());
+            };
+            let Object::Tree(tree) = store.read(&commit.tree)? else {
+                return Err("Not a tree".into());
+            };
+            crate::core::trees::collect_tree_entries_with_gitlinks(&tree, &store, "")?
+                .into_iter()
+                .collect()
+        }
+        None => index
+            .entries
+            .iter()
+            .map(|(p, e)| {
+                (
+                    p.clone(),
+                    crate::core::TreeEntry {
+                        mode: e.mode.clone(),
+                        name: p.clone(),
+                        hash: ObjectHash::from_hex(e.hash.clone()),
+                        object_type: if e.mode == "160000" {
+                            "gitlink".to_string()
+                        } else {
+                            "blob".to_string()
+                        },
+                    },
+                )
+            })
+            .collect(),
+    };
+
     let staging = tempfile::tempdir_in(repo_root.join(".lit")).map_err(|e| e.to_string())?;
     let mut staged_writes = Vec::new();
     let mut counter = 0usize;
 
     for raw_path in paths {
-        let normalized = raw_path
+        let mut normalized = raw_path
             .replace('\\', "/")
             .trim_start_matches("./")
             .trim_end_matches('/')
             .to_string();
-        if normalized.is_empty() {
-            return Err("Path cannot be empty".into());
+        let prefix_str = ctx.invocation_prefix.to_string_lossy().replace('\\', "/");
+        if normalized == "." {
+            normalized = prefix_str;
+        } else if !prefix_str.is_empty() && !normalized.starts_with('/') {
+            normalized = format!("{}/{}", prefix_str.trim_end_matches('/'), normalized);
         }
-        // Validate path safety before lookup.
-        let _ = safe_path(repo_root, &normalized)?;
+        if normalized.is_empty() {
+            // Matching whole repo when invoked as `checkout -- .` at repo root.
+            if raw_path != "." && raw_path != "./" {
+                return Err("Path cannot be empty".into());
+            }
+        } else {
+            let _ = safe_path(repo_root, &normalized)?;
+        }
 
-        let prefix = format!("{normalized}/");
+        let prefix = if normalized.is_empty() {
+            String::new()
+        } else {
+            format!("{normalized}/")
+        };
         let matched: Vec<(&String, &crate::core::TreeEntry)> = entries
             .iter()
-            .filter(|(k, _)| k.as_str() == normalized || k.starts_with(&prefix))
+            .filter(|(k, _)| {
+                normalized.is_empty() || k.as_str() == normalized || k.starts_with(&prefix)
+            })
             .collect();
 
         if matched.is_empty() {
-            return Err(format!("Pathspec '{raw_path}' did not match any file in revision").into());
+            let source = if commit_hash.is_some() {
+                "revision"
+            } else {
+                "index"
+            };
+            return Err(format!("Pathspec '{raw_path}' did not match any file in {source}").into());
         }
 
         for (path, entry) in matched {
+            if entry.object_type == "gitlink" || entry.mode == "160000" {
+                continue;
+            }
             let target = safe_path(repo_root, path)?;
             if target.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
                 return Err(format!("Cannot replace checkout directory {path}").into());
@@ -258,14 +334,18 @@ fn restore_paths(
         }
     }
 
+    let mut created_dirs = Vec::new();
     for (path, hash, mode, prepared) in staged_writes {
         let target = safe_path(repo_root, &path)?;
-        fs::create_dir_all(target.parent().ok_or("Checkout path has no parent")?)
-            .map_err(|e| e.to_string())?;
+        super::worktree::ensure_parent_dirs_nofollow(repo_root, &path, &mut created_dirs)?;
         replace_checkout_file(&prepared, &target)?;
-        index.add(path, hash, mode);
+        if commit_hash.is_some() {
+            index.add(path, hash, mode);
+        }
     }
-    index.save(repo_root)?;
+    if commit_hash.is_some() {
+        index.save(repo_root)?;
+    }
     Ok(())
 }
 

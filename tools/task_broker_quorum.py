@@ -39,7 +39,17 @@ class EtcdStore:
     """Use linearizable reads and compare-and-swap over the etcd v3 gateway."""
     def __init__(self, config, repo, cluster_id=None):
         self.urls = tuple(config['urls'])
-        self.cluster_id = checked_cluster_id(cluster_id) if cluster_id is not None else None
+        cfg_cluster = config.get('cluster_id')
+        if cluster_id is not None and cfg_cluster is not None:
+            if checked_cluster_id(cluster_id) != checked_cluster_id(cfg_cluster):
+                raise ValueError('quorum cluster_id does not match config')
+            self.cluster_id = checked_cluster_id(cluster_id)
+        elif cluster_id is not None:
+            self.cluster_id = checked_cluster_id(cluster_id)
+        elif cfg_cluster is not None:
+            self.cluster_id = checked_cluster_id(cfg_cluster)
+        else:
+            self.cluster_id = None
         if len(set(self.urls)) != len(self.urls) or len(self.urls) < 3:
             raise ValueError('quorum requires separate configured etcd members')
         for url in self.urls:
@@ -265,12 +275,40 @@ class QuorumAuthority(Authority):
             raise ReplicaUnavailable('provider turn was fenced before submission')
         snap = records.get('snapshot')
         snap_raw = snapshot_bytes(snap.data) if snap is not None else b''
+        provider_error = None
+        provider_result = None
         try:
-            return self.provider(json.loads(data),github=self.github(token),snapshot_raw=snap_raw)
-        finally:
-            # This token is never reused for another provider turn. A lost
-            # acknowledgement remains an unknown provider outcome to the broker.
+            provider_result = self.provider(json.loads(data),github=self.github(token),snapshot_raw=snap_raw)
+        except BaseException as exc:
+            provider_error = exc
+
+        if provider_error is None:
+            # Never mask a definite provider return value with a cleanup failure.
+            try:
+                self.commit({'writer':ticket},{'writer':None})
+            except Exception:
+                pass
+            return provider_result
+
+        if isinstance(provider_error, queue.ApiError):
+            # Definite HTTP response (including 401 after promotion fenced this turn).
             self.commit({'writer':ticket},{'writer':None})
+            raise provider_error
+
+        # Uncertain outcome: revoke the token BEFORE deleting the writer marker.
+        # If revoke fails, leave the writer marker intact so fencing handles it.
+        revoked = False
+        try:
+            self.revoke(token)
+            revoked = True
+        except Exception:
+            pass
+        if revoked:
+            try:
+                self.commit({'writer':ticket},{'writer':None})
+            except Exception:
+                pass
+        raise provider_error
 
     def request(self, actor, route, data, epoch, revision):
         if actor=='backup':

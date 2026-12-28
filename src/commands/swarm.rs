@@ -285,7 +285,9 @@ pub fn execute_list() -> Result<SwarmResponse, crate::errors::LitError> {
             message: "No agents registered".to_string(),
             details: Some(serde_json::json!({
                 "agents": [],
-                "enforce_leases": enforce_leases_enabled(&repo_root),
+                "enforce_leases": false,
+                "enforce_leases_config": enforce_leases_enabled(&repo_root),
+                "lease_enforcement_note": "Advisories only: write-path lease enforcement is not active",
             })),
         });
     }
@@ -329,7 +331,9 @@ pub fn execute_list() -> Result<SwarmResponse, crate::errors::LitError> {
         message: format!("{} agent(s) registered", agent_list.len()),
         details: Some(serde_json::json!({
             "agents": agent_list,
-            "enforce_leases": enforce_leases_enabled(&repo_root),
+            "enforce_leases": false,
+            "enforce_leases_config": enforce_leases_enabled(&repo_root),
+            "lease_enforcement_note": "Advisories only: write-path lease enforcement is not active",
         })),
     })
 }
@@ -397,7 +401,9 @@ pub fn execute_lease_acquire(
             "path": file_path,
             "expires_at": expires_at,
             "expired_leases_pruned": pruned,
-            "enforced": enforced,
+            "enforced": false,
+            "enforce_leases_config": enforced,
+            "note": "Lease is advisory; write commands do not yet reject leased paths",
         })),
     })
 }
@@ -465,7 +471,9 @@ pub fn execute_lease_list() -> Result<SwarmResponse, LitError> {
         details: Some(serde_json::json!({
             "leases": leases,
             "expired_leases_pruned": pruned,
-            "enforce_leases": enforce_leases_enabled(&repo_root),
+            "enforce_leases": false,
+            "enforce_leases_config": enforce_leases_enabled(&repo_root),
+            "lease_enforcement_note": "Advisories only: write-path lease enforcement is not active",
         })),
     })
 }
@@ -480,7 +488,7 @@ fn lease_key(path: &str) -> Result<String, LitError> {
             Component::CurDir => {}
             Component::Normal(name) => {
                 let name = name.to_str().ok_or("Invalid lease path")?;
-                if name.eq_ignore_ascii_case(".lit") || name.eq_ignore_ascii_case(".git") {
+                if crate::core::trees::is_reserved_vcs_component(name) {
                     return Err("Repository metadata cannot be leased".into());
                 }
                 parts.push(name);

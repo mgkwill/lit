@@ -39,8 +39,8 @@ pub(super) enum HeadTarget<'a> {
 /// Safely switch working tree, index, and HEAD from commit `old` to commit `new`.
 ///
 /// Rejects staged changes or dirty/untracked files that would be overwritten, removes
-/// vanished tracked files (and empty parent directories), preserves modes/symlinks,
-/// and rolls back on failure.
+/// vanished tracked files (and empty parent directories), preserves modes/symlinks
+/// and `160000` gitlinks, handles file <-> directory replacements, and rolls back on failure.
 pub(super) fn switch_commit(
     root: &Path,
     old: &str,
@@ -49,6 +49,7 @@ pub(super) fn switch_commit(
 ) -> Result<(), LitError> {
     let previous = super::status::head_entries(root, Some(old))?;
     let next = super::status::head_entries(root, Some(new))?;
+    check_tree_prefix_collisions(next.keys().map(String::as_str))?;
     let index = Index::load(root)?;
     let legacy_clone = index.entries.is_empty() && !previous.is_empty();
     if !legacy_clone {
@@ -117,6 +118,11 @@ pub(super) fn switch_commit(
     }
 
     let paths: BTreeSet<_> = previous.keys().chain(next.keys()).collect();
+    let removable_files: BTreeSet<&str> = previous
+        .iter()
+        .filter(|(p, e)| !is_gitlink_entry(e) && !next.contains_key(*p))
+        .map(|(p, _)| p.as_str())
+        .collect();
     let mut changes = Vec::new();
     for (number, path) in paths.into_iter().enumerate() {
         let old_entry = previous.get(path);
@@ -127,8 +133,15 @@ pub(super) fn switch_commit(
         {
             continue;
         }
-        let target = safe_path(root, path)?;
-        if let Some(old_e) = old_entry {
+        let is_old_gitlink = old_entry.is_some_and(is_gitlink_entry);
+        let is_new_gitlink = new_entry.is_some_and(is_gitlink_entry);
+        if (is_old_gitlink && (new_entry.is_none() || is_new_gitlink))
+            || (is_new_gitlink && old_entry.is_none())
+        {
+            continue;
+        }
+        let target = safe_path_with_removals(root, path, &removable_files)?;
+        if let Some(old_e) = old_entry.filter(|_| !is_old_gitlink) {
             let bytes = working_bytes(&target, &old_e.mode).map_err(|_| {
                 format!("Cannot checkout: local changes to '{path}' would be overwritten")
             })?;
@@ -138,12 +151,15 @@ pub(super) fn switch_commit(
                 )
                 .into());
             }
-        } else if target.symlink_metadata().is_ok() {
-            return Err(
-                format!("Cannot checkout: untracked file '{path}' would be overwritten").into(),
-            );
+        } else if let Ok(meta) = target.symlink_metadata() {
+            if !(meta.is_dir() && dir_wholly_removable(root, path, &removable_files)) {
+                return Err(format!(
+                    "Cannot checkout: untracked file '{path}' would be overwritten"
+                )
+                .into());
+            }
         }
-        let incoming = if let Some(new_e) = new_entry {
+        let incoming = if let Some(new_e) = new_entry.filter(|_| !is_new_gitlink) {
             let Object::Blob(blob) = store.read(&new_e.hash)? else {
                 return Err(format!("Expected a blob for {path}").into());
             };
@@ -153,12 +169,14 @@ pub(super) fn switch_commit(
         } else {
             None
         };
-        let backup = old_entry.map(|e| (staging.path().join(format!("old-{number}")), e.clone()));
-        changes.push((target, incoming, backup));
+        let backup = old_entry
+            .filter(|_| !is_old_gitlink)
+            .map(|e| (staging.path().join(format!("old-{number}")), e.clone()));
+        changes.push((path.clone(), target, incoming, backup));
     }
 
     let index_path = metadata.join("index");
-    let old_index = fs::read(&index_path).map_err(io_error)?;
+    let old_index = fs::read(&index_path).ok();
     let head_path = metadata.join("HEAD");
     let head_text = match head_target {
         HeadTarget::Branch(branch) => {
@@ -169,83 +187,15 @@ pub(super) fn switch_commit(
     };
     let head_bytes = crate::core::refs::encode_ref_file(root, &head_path, &head_text)?;
 
-    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, Option<&PathBuf>)> = Vec::new();
-    let mut created_dirs = Vec::new();
-    let mut removed_parents = Vec::new();
-    let result = (|| {
-        for (target, incoming, backup) in &changes {
-            let parent = target.parent().ok_or("Worktree path has no parent")?;
-            let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
-            for dir in missing.into_iter().rev() {
-                fs::create_dir(dir).map_err(io_error)?;
-                created_dirs.push(dir.to_owned());
-            }
-            let backup_path = backup.as_ref().map(|(p, _)| p);
-            if let Some((bpath, expected)) = backup {
-                fs::rename(target, bpath).map_err(io_error)?;
-                applied.push((target, Some(bpath), None));
-                // Verify the displaced file still matches preflight to catch concurrent editor saves.
-                let displaced = working_bytes(bpath, &expected.mode).map_err(|_| {
-                    format!(
-                        "Path '{}' changed concurrently during update; rolling back",
-                        target.display()
-                    )
-                })?;
-                if Object::Blob(Blob::new(displaced)).hash() != expected.hash {
-                    return Err(format!(
-                        "Path '{}' changed concurrently during update; rolling back",
-                        target.display()
-                    )
-                    .into());
-                }
-                if incoming.is_none() {
-                    removed_parents.push(target.clone());
-                }
-            } else {
-                applied.push((target, backup_path, None));
-            }
-            if let Some(incoming) = incoming {
-                fs::hard_link(incoming, target).map_err(io_error)?;
-                applied.last_mut().expect("recorded worktree update").2 = Some(incoming);
-            }
-        }
-        replace(&index_path, &new_index.encode(root, None)?)?;
-        replace(&head_path, &head_bytes)?;
-        Ok::<_, LitError>(())
-    })();
-    if let Err(error) = result {
-        let mut restored = replace(&index_path, &old_index).is_ok();
-        for (target, backup, installed_from) in applied.into_iter().rev() {
-            if let Some(src) = installed_from {
-                restored &= remove_if_installed(target, src);
-            }
-            if let Some(backup) = backup {
-                // H5: Never overwrite a target recreated concurrently after displacement.
-                if target.symlink_metadata().is_ok() {
-                    restored = false;
-                } else {
-                    restored &= fs::rename(backup, target).is_ok();
-                }
-            }
-        }
-        for dir in created_dirs.into_iter().rev() {
-            let _ = fs::remove_dir(dir);
-        }
-        if !restored {
-            let recovery = staging.keep();
-            return Err(format!(
-                "{error}; worktree backups retained at {}",
-                recovery.display()
-            )
-            .into());
-        }
-        return Err(error);
-    }
-
-    for removed in removed_parents {
-        remove_empty_parents(root, &removed);
-    }
-    Ok(())
+    apply_worktree_changes(
+        root,
+        staging,
+        &changes,
+        &index_path,
+        old_index.as_deref(),
+        &new_index.encode(root, None)?,
+        Some((&head_path, &head_bytes)),
+    )
 }
 
 /// Remove empty parent directories of `file_path` strictly below `root`.
@@ -255,10 +205,10 @@ pub(super) fn remove_empty_parents(root: &Path, file_path: &Path) {
         if dir == root || !dir.starts_with(root) {
             break;
         }
-        if dir.file_name().is_some_and(|n| {
-            let s = n.to_string_lossy();
-            s.eq_ignore_ascii_case(".lit") || s.eq_ignore_ascii_case(".git")
-        }) {
+        if dir
+            .file_name()
+            .is_some_and(|n| crate::core::trees::is_reserved_vcs_component(&n.to_string_lossy()))
+        {
             break;
         }
         match fs::remove_dir(dir) {
@@ -300,6 +250,7 @@ pub(super) fn transition_tree(
         crate::core::trees::collect_tree_entries_with_gitlinks(&new_t, store, "")?
             .into_iter()
             .collect();
+    check_tree_prefix_collisions(next.keys().map(String::as_str))?;
 
     let index = Index::load(root)?;
     let legacy_empty = index.entries.is_empty() && !previous.is_empty();
@@ -366,6 +317,11 @@ pub(super) fn transition_tree(
     }
 
     let paths: BTreeSet<_> = previous.keys().chain(next.keys()).collect();
+    let removable_files: BTreeSet<&str> = previous
+        .iter()
+        .filter(|(p, e)| !is_gitlink_entry(e) && !next.contains_key(*p))
+        .map(|(p, _)| p.as_str())
+        .collect();
     let mut changes = Vec::new();
     for (number, path) in paths.into_iter().enumerate() {
         let old_entry = previous.get(path);
@@ -376,25 +332,25 @@ pub(super) fn transition_tree(
         {
             continue;
         }
-        let is_old_gitlink =
-            old_entry.is_some_and(|e| e.object_type == "gitlink" || e.mode == "160000");
-        let is_new_gitlink =
-            new_entry.is_some_and(|e| e.object_type == "gitlink" || e.mode == "160000");
+        let is_old_gitlink = old_entry.is_some_and(is_gitlink_entry);
+        let is_new_gitlink = new_entry.is_some_and(is_gitlink_entry);
         if is_old_gitlink && (new_entry.is_none() || is_new_gitlink) {
             continue;
         }
         if is_new_gitlink && old_entry.is_none() {
             continue;
         }
-        let target = safe_path(root, path)?;
+        let target = safe_path_with_removals(root, path, &removable_files)?;
         if let Some(old_e) = old_entry.filter(|_| !is_old_gitlink) {
             let bytes = working_bytes(&target, &old_e.mode)
                 .map_err(|_| format!("Refusing to overwrite local changes to '{path}'"))?;
             if Object::Blob(Blob::new(bytes)).hash() != old_e.hash {
                 return Err(format!("Refusing to overwrite local changes to '{path}'").into());
             }
-        } else if target.symlink_metadata().is_ok() {
-            return Err(format!("Refusing to overwrite untracked file '{path}'").into());
+        } else if let Ok(meta) = target.symlink_metadata() {
+            if !(meta.is_dir() && dir_wholly_removable(root, path, &removable_files)) {
+                return Err(format!("Refusing to overwrite untracked file '{path}'").into());
+            }
         }
         let incoming = if let Some(new_e) = new_entry.filter(|_| !is_new_gitlink) {
             let Object::Blob(blob) = store.read(&new_e.hash)? else {
@@ -409,7 +365,7 @@ pub(super) fn transition_tree(
         let backup = old_entry
             .filter(|_| !is_old_gitlink)
             .map(|e| (staging.path().join(format!("old-{number}")), e.clone()));
-        changes.push((target, incoming, backup));
+        changes.push((path.clone(), target, incoming, backup));
     }
 
     let index_path = metadata.join("index");
@@ -438,89 +394,15 @@ pub(super) fn transition_tree(
         RefPublication::None => None,
     };
 
-    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, Option<&PathBuf>)> = Vec::new();
-    let mut created_dirs = Vec::new();
-    let mut removed_parents = Vec::new();
-    let result = (|| {
-        for (target, incoming, backup) in &changes {
-            let parent = target.parent().ok_or("Worktree path has no parent")?;
-            let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
-            for dir in missing.into_iter().rev() {
-                fs::create_dir(dir).map_err(io_error)?;
-                created_dirs.push(dir.to_owned());
-            }
-            let backup_path = backup.as_ref().map(|(p, _)| p);
-            if let Some((bpath, expected)) = backup {
-                fs::rename(target, bpath).map_err(io_error)?;
-                applied.push((target, Some(bpath), None));
-                // Verify the displaced file still matches preflight to catch concurrent editor saves.
-                let displaced = working_bytes(bpath, &expected.mode).map_err(|_| {
-                    format!(
-                        "Path '{}' changed concurrently during update; rolling back",
-                        target.display()
-                    )
-                })?;
-                if Object::Blob(Blob::new(displaced)).hash() != expected.hash {
-                    return Err(format!(
-                        "Path '{}' changed concurrently during update; rolling back",
-                        target.display()
-                    )
-                    .into());
-                }
-                if incoming.is_none() {
-                    removed_parents.push(target.clone());
-                }
-            } else {
-                applied.push((target, backup_path, None));
-            }
-            if let Some(incoming) = incoming {
-                fs::hard_link(incoming, target).map_err(io_error)?;
-                applied.last_mut().expect("recorded worktree update").2 = Some(incoming);
-            }
-        }
-        replace(&index_path, &encoded_index)?;
-        if let Some((path, bytes)) = ref_write {
-            fs::create_dir_all(path.parent().ok_or("Ref has no parent")?).map_err(io_error)?;
-            replace(&path, &bytes)?;
-        }
-        Ok::<_, LitError>(())
-    })();
-    if let Err(error) = result {
-        let mut restored = match &old_index {
-            Some(bytes) => replace(&index_path, bytes).is_ok(),
-            None => true,
-        };
-        for (target, backup, installed_from) in applied.into_iter().rev() {
-            if let Some(src) = installed_from {
-                restored &= remove_if_installed(target, src);
-            }
-            if let Some(backup) = backup {
-                // H5: Never overwrite a target recreated concurrently after displacement.
-                if target.symlink_metadata().is_ok() {
-                    restored = false;
-                } else {
-                    restored &= fs::rename(backup, target).is_ok();
-                }
-            }
-        }
-        for dir in created_dirs.into_iter().rev() {
-            let _ = fs::remove_dir(dir);
-        }
-        if !restored {
-            let recovery = staging.keep();
-            return Err(format!(
-                "{error}; worktree backups retained at {}",
-                recovery.display()
-            )
-            .into());
-        }
-        return Err(error);
-    }
-
-    for removed in removed_parents {
-        remove_empty_parents(root, &removed);
-    }
-    Ok(())
+    apply_worktree_changes(
+        root,
+        staging,
+        &changes,
+        &index_path,
+        old_index.as_deref(),
+        &encoded_index,
+        ref_write.as_ref().map(|(p, b)| (p.as_path(), b.as_slice())),
+    )
 }
 
 /// Force-reconcile working tree and index to `target_tree`, removing any paths in
@@ -539,56 +421,104 @@ pub(super) fn force_install_tree(
         crate::core::trees::collect_tree_entries_with_gitlinks(&tree, store, "")?
             .into_iter()
             .collect();
+    check_tree_prefix_collisions(next.keys().map(String::as_str))?;
 
-    let staging = tempfile::tempdir_in(root.join(".lit")).map_err(io_error)?;
-    let mut prepared_files = Vec::with_capacity(next.len());
+    let metadata = root.join(".lit");
+    let staging = tempfile::tempdir_in(&metadata).map_err(io_error)?;
     let mut new_index = Index::new();
-
-    for (number, (path, entry)) in next.iter().enumerate() {
+    for (path, entry) in &next {
         new_index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
-        if entry.object_type == "gitlink" || entry.mode == "160000" {
+    }
+
+    let removable_files: BTreeSet<&str> = old_tracked
+        .iter()
+        .filter(|p| !next.contains_key(*p))
+        .map(String::as_str)
+        .collect();
+
+    let mut changes = Vec::new();
+    let mut counter = 0usize;
+    for path in &removable_files {
+        let target = safe_path_with_removals(root, path, &removable_files)?;
+        match target.symlink_metadata() {
+            Ok(meta) if meta.is_file() || meta.is_symlink() => {
+                let bpath = staging.path().join(format!("old-{counter}"));
+                counter += 1;
+                let mode = if meta.file_type().is_symlink() {
+                    "120000".to_string()
+                } else {
+                    super::status::regular_file_mode(&meta).to_string()
+                };
+                let bytes = working_bytes(&target, &mode).map_err(io_error)?;
+                let dummy = crate::core::TreeEntry {
+                    mode,
+                    name: String::new(),
+                    hash: Object::Blob(Blob::new(bytes)).hash(),
+                    object_type: "blob".to_string(),
+                };
+                changes.push(((*path).to_string(), target, None, Some((bpath, dummy))));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+
+    for (path, entry) in &next {
+        if is_gitlink_entry(entry) {
             continue;
         }
-        let target = safe_path(root, path)?;
-        if target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            return Err(format!("Cannot replace directory '{path}' with file").into());
-        }
+        let target = safe_path_with_removals(root, path, &removable_files)?;
+        let backup = match target.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {
+                if !dir_wholly_removable(root, path, &removable_files) {
+                    return Err(format!("Cannot replace directory '{path}' with file").into());
+                }
+                None
+            }
+            Ok(meta) if meta.is_file() || meta.is_symlink() => {
+                let bpath = staging.path().join(format!("old-{counter}"));
+                counter += 1;
+                let mode = if meta.file_type().is_symlink() {
+                    "120000".to_string()
+                } else {
+                    super::status::regular_file_mode(&meta).to_string()
+                };
+                let bytes = working_bytes(&target, &mode).map_err(io_error)?;
+                let dummy = crate::core::TreeEntry {
+                    mode,
+                    name: String::new(),
+                    hash: Object::Blob(Blob::new(bytes)).hash(),
+                    object_type: "blob".to_string(),
+                };
+                Some((bpath, dummy))
+            }
+            Ok(_) => return Err(format!("Cannot replace non-regular path '{path}'").into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(io_error(e)),
+        };
         let Object::Blob(blob) = store.read(&entry.hash)? else {
             return Err(format!("Expected a blob for {path}").into());
         };
-        let prepared = staging.path().join(number.to_string());
+        let prepared = staging.path().join(format!("new-{counter}"));
+        counter += 1;
         materialize(&prepared, &entry.mode, &blob.content)?;
-        prepared_files.push((target, prepared));
+        changes.push((path.clone(), target, Some(prepared), backup));
     }
 
-    // Remove tracked files that vanished in the target tree.
-    let mut removed_paths = Vec::new();
-    for path in old_tracked {
-        if !next.contains_key(path) {
-            let target = safe_path(root, path)?;
-            match target.symlink_metadata() {
-                Ok(meta) if meta.is_file() || meta.is_symlink() => {
-                    fs::remove_file(&target).map_err(io_error)?;
-                    removed_paths.push(target);
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(io_error(e)),
-            }
-        }
-    }
-    for removed in removed_paths {
-        remove_empty_parents(root, &removed);
-    }
+    let index_path = metadata.join("index");
+    let old_index = fs::read(&index_path).ok();
+    let encoded_index = new_index.encode(root, None)?;
 
-    for (target, prepared) in prepared_files {
-        let parent = target.parent().ok_or("Worktree path has no parent")?;
-        fs::create_dir_all(parent).map_err(io_error)?;
-        fs::rename(prepared, target).map_err(io_error)?;
-    }
-
-    new_index.save(root)?;
-    Ok(())
+    apply_worktree_changes(
+        root,
+        staging,
+        &changes,
+        &index_path,
+        old_index.as_deref(),
+        &encoded_index,
+        None,
+    )
 }
 
 fn install_checkout(
@@ -600,6 +530,7 @@ fn install_checkout(
 ) -> Result<(), LitError> {
     let previous = super::status::head_entries(root, old)?;
     let next = super::status::head_entries(root, Some(new))?;
+    check_tree_prefix_collisions(next.keys().map(String::as_str))?;
     let index = Index::load(root)?;
     let legacy_clone = index.entries.is_empty() && !previous.is_empty();
     if !legacy_clone
@@ -625,6 +556,11 @@ fn install_checkout(
         new_index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
     }
     let paths: BTreeSet<_> = previous.keys().chain(next.keys()).collect();
+    let removable_files: BTreeSet<&str> = previous
+        .iter()
+        .filter(|(p, e)| !is_gitlink_entry(e) && !next.contains_key(*p))
+        .map(|(p, _)| p.as_str())
+        .collect();
     let mut changes = Vec::new();
     for (number, path) in paths.into_iter().enumerate() {
         let old = previous.get(path);
@@ -635,16 +571,23 @@ fn install_checkout(
         {
             continue;
         }
-        let target = safe_path(root, path)?;
-        if let Some(old) = old {
+        let is_old_gitlink = old.is_some_and(is_gitlink_entry);
+        let is_new_gitlink = new.is_some_and(is_gitlink_entry);
+        if (is_old_gitlink && (new.is_none() || is_new_gitlink))
+            || (is_new_gitlink && old.is_none())
+        {
+            continue;
+        }
+        let target = safe_path_with_removals(root, path, &removable_files)?;
+        if let Some(old) = old.filter(|_| !is_old_gitlink) {
             let bytes = working_bytes(&target, &old.mode)
                 .map_err(|_| format!("Cannot overwrite modified path {path}"))?;
             if Object::Blob(Blob::new(bytes)).hash() != old.hash {
                 return Err(format!("Cannot overwrite modified path {path}").into());
             }
-        } else if target.symlink_metadata().is_ok() {
+        } else if let Ok(meta) = target.symlink_metadata() {
             if allow_matching_untracked
-                && new.is_some_and(|entry| {
+                && new.filter(|_| !is_new_gitlink).is_some_and(|entry| {
                     working_bytes(&target, &entry.mode)
                         .is_ok_and(|bytes| Object::Blob(Blob::new(bytes)).hash() == entry.hash)
                 })
@@ -652,9 +595,11 @@ fn install_checkout(
                 // The merge can index an identical existing file without replacing it.
                 continue;
             }
-            return Err(format!("Cannot overwrite untracked path {path}").into());
+            if !(meta.is_dir() && dir_wholly_removable(root, path, &removable_files)) {
+                return Err(format!("Cannot overwrite untracked path {path}").into());
+            }
         }
-        let incoming = if let Some(new) = new {
+        let incoming = if let Some(new) = new.filter(|_| !is_new_gitlink) {
             let Object::Blob(blob) = store.read(&new.hash)? else {
                 return Err(format!("Expected a blob for {path}").into());
             };
@@ -664,73 +609,250 @@ fn install_checkout(
         } else {
             None
         };
-        let backup = old.map(|e| (staging.path().join(format!("old-{number}")), e.clone()));
-        changes.push((target, incoming, backup));
+        let backup = old
+            .filter(|_| !is_old_gitlink)
+            .map(|e| (staging.path().join(format!("old-{number}")), e.clone()));
+        changes.push((path.clone(), target, incoming, backup));
     }
 
     let index_path = metadata.join("index");
-    let old_index = fs::read(&index_path).map_err(io_error)?;
-    let mut applied: Vec<(&PathBuf, Option<&PathBuf>, Option<&PathBuf>)> = Vec::new();
-    let mut created_dirs = Vec::new();
-    let result = (|| {
-        for (target, incoming, backup) in &changes {
-            let parent = target.parent().ok_or("Worktree path has no parent")?;
-            let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
-            for dir in missing.into_iter().rev() {
-                fs::create_dir(dir).map_err(io_error)?;
-                created_dirs.push(dir.to_owned());
+    let old_index = fs::read(&index_path).ok();
+    let encoded_index = new_index.encode(root, None)?;
+    let ref_bytes = match reference {
+        Some(path) => Some((
+            path,
+            crate::core::refs::encode_ref_file(root, path, &format!("{new}\n"))?,
+        )),
+        None => None,
+    };
+
+    apply_worktree_changes(
+        root,
+        staging,
+        &changes,
+        &index_path,
+        old_index.as_deref(),
+        &encoded_index,
+        ref_bytes.as_ref().map(|(p, b)| (*p, b.as_slice())),
+    )
+}
+
+fn is_gitlink_entry(entry: &crate::core::TreeEntry) -> bool {
+    entry.object_type == "gitlink" || entry.mode == "160000"
+}
+
+/// Reject exact and case-folded path prefix collisions inside an incoming tree
+/// (e.g., `"Sub"` symlink alongside `"sub/config.toml"` on case-insensitive filesystems).
+fn check_tree_prefix_collisions<'a>(paths: impl Iterator<Item = &'a str>) -> Result<(), LitError> {
+    let mut exact_files = BTreeSet::new();
+    let mut folded_files = std::collections::HashMap::<String, String>::new();
+    let mut all_paths = Vec::new();
+    for p in paths {
+        exact_files.insert(p);
+        folded_files.insert(p.to_lowercase(), p.to_owned());
+        all_paths.push(p);
+    }
+    for p in all_paths {
+        for (idx, _) in p.match_indices('/') {
+            let prefix = &p[..idx];
+            if exact_files.contains(prefix) {
+                return Err(format!("Tree path collision between '{prefix}' and '{p}'").into());
             }
-            if let Some((bpath, expected)) = backup {
-                fs::rename(target, bpath).map_err(io_error)?;
-                applied.push((target, Some(bpath), None));
-                let displaced = working_bytes(bpath, &expected.mode).map_err(|_| {
-                    format!(
-                        "Path '{}' changed concurrently during update; rolling back",
-                        target.display()
-                    )
-                })?;
-                if Object::Blob(Blob::new(displaced)).hash() != expected.hash {
+            let folded = prefix.to_lowercase();
+            if let Some(existing) = folded_files.get(&folded) {
+                if existing != prefix {
                     return Err(format!(
-                        "Path '{}' changed concurrently during update; rolling back",
-                        target.display()
+                        "Case-folded tree path collision between '{existing}' and '{p}'"
                     )
                     .into());
                 }
-            } else {
-                applied.push((target, None, None));
-            }
-            if let Some(incoming) = incoming {
-                // Do not overwrite a path created since preflight.
-                fs::hard_link(incoming, target).map_err(io_error)?;
-                applied.last_mut().expect("recorded worktree update").2 = Some(incoming);
             }
         }
-        replace(&index_path, &new_index.encode(root, None)?)?;
-        if let Some(path) = reference {
-            fs::create_dir_all(path.parent().ok_or("Branch has no ref directory")?)
-                .map_err(io_error)?;
-            let bytes = crate::core::refs::encode_ref_file(root, path, &format!("{new}\n"))?;
-            replace(path, &bytes)?;
+    }
+    Ok(())
+}
+
+/// Return true if every descendant entry under `dir_rel` on disk is a tracked file
+/// scheduled for removal in `removable_files` (allowing safe dir -> file transitions).
+fn dir_wholly_removable(root: &Path, dir_rel: &str, removable_files: &BTreeSet<&str>) -> bool {
+    let dir_path = root.join(dir_rel);
+    let mut found_any = false;
+    for entry in walkdir::WalkDir::new(&dir_path).follow_links(false) {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            continue;
         }
-        Ok::<_, LitError>(())
-    })();
-    if let Err(error) = result {
-        let mut restored = replace(&index_path, &old_index).is_ok();
-        for (target, backup, installed_from) in applied.into_iter().rev() {
-            if let Some(src) = installed_from {
-                restored &= remove_if_installed(target, src);
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            return false;
+        };
+        let Some(rel_str) = rel.to_str() else {
+            return false;
+        };
+        #[cfg(windows)]
+        let rel_norm = rel_str.replace('\\', "/");
+        #[cfg(not(windows))]
+        let rel_norm = rel_str.to_owned();
+        if !removable_files.contains(rel_norm.as_str()) {
+            return false;
+        }
+        found_any = true;
+    }
+    found_any || dir_path.read_dir().is_ok_and(|mut it| it.next().is_none())
+}
+
+/// Ensure every parent component of `rel_path` under `root` exists as a REAL non-symlink
+/// directory, creating missing directories one component at a time without following symlinks.
+pub(super) fn ensure_parent_dirs_nofollow(
+    root: &Path,
+    rel_path: &str,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<(), LitError> {
+    let mut cur = root.to_path_buf();
+    let mut parts = Path::new(rel_path).components().peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        let Component::Normal(name) = part else {
+            return Err(format!("Invalid worktree path {rel_path}").into());
+        };
+        if crate::core::trees::is_reserved_vcs_component(&name.to_string_lossy()) {
+            return Err(format!("Invalid worktree path {rel_path}").into());
+        }
+        cur.push(name);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!("Refusing non-directory parent for '{rel_path}'").into());
+                }
             }
-            if let Some(backup) = backup {
-                // H5: Never overwrite a target recreated concurrently after displacement.
-                if target.symlink_metadata().is_ok() {
-                    restored = false;
-                } else {
-                    restored &= fs::rename(backup, target).is_ok();
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(io_error)?;
+                created_dirs.push(cur.clone());
+            }
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    Ok(())
+}
+
+type WorktreeChange = (
+    String,
+    PathBuf,
+    Option<PathBuf>,
+    Option<(PathBuf, crate::core::TreeEntry)>,
+);
+
+/// Execute worktree changes in two phases (displace deletions first so file<->dir
+/// replacements succeed, then create dirs without following symlinks and install new files)
+/// with full rollback on any error.
+fn apply_worktree_changes(
+    root: &Path,
+    staging: tempfile::TempDir,
+    changes: &[WorktreeChange],
+    index_path: &Path,
+    old_index: Option<&[u8]>,
+    encoded_index: &[u8],
+    ref_write: Option<(&Path, &[u8])>,
+) -> Result<(), LitError> {
+    let mut displaced: Vec<(&PathBuf, &PathBuf)> = Vec::new();
+    let mut installed: Vec<(&PathBuf, &PathBuf)> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let mut removed_parents: Vec<PathBuf> = Vec::new();
+
+    let result = (|| {
+        // Phase 1: Displace all files being deleted or overwritten (frees paths for file<->dir).
+        for (rel_path, target, incoming, backup) in changes {
+            if let Some((bpath, expected)) = backup {
+                fs::rename(target, bpath).map_err(io_error)?;
+                displaced.push((target, bpath));
+                let actual = working_bytes(bpath, &expected.mode).map_err(|_| {
+                    format!(
+                        "Path '{}' changed concurrently during update; rolling back",
+                        rel_path
+                    )
+                })?;
+                if Object::Blob(Blob::new(actual)).hash() != expected.hash {
+                    return Err(format!(
+                        "Path '{}' changed concurrently during update; rolling back",
+                        rel_path
+                    )
+                    .into());
+                }
+                if incoming.is_none() {
+                    removed_parents.push(target.clone());
                 }
             }
         }
+        // Prune directories emptied by Phase 1 so dir -> file replacements succeed.
+        let mut pruned_dirs: Vec<PathBuf> = Vec::new();
+        for removed in &removed_parents {
+            let mut current = removed.parent();
+            while let Some(dir) = current {
+                if dir == root || !dir.starts_with(root) {
+                    break;
+                }
+                if dir.file_name().is_some_and(|n| {
+                    crate::core::trees::is_reserved_vcs_component(&n.to_string_lossy())
+                }) {
+                    break;
+                }
+                match fs::remove_dir(dir) {
+                    Ok(()) => {
+                        pruned_dirs.push(dir.to_owned());
+                        current = dir.parent();
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // Phase 2: Create missing parent directories safely (no symlink follow) and install files.
+        for (rel_path, target, incoming, _backup) in changes {
+            if let Some(incoming) = incoming {
+                ensure_parent_dirs_nofollow(root, rel_path, &mut created_dirs)?;
+                fs::hard_link(incoming, target).map_err(io_error)?;
+                installed.push((target, incoming));
+            }
+        }
+
+        replace(index_path, encoded_index)?;
+        if let Some((path, bytes)) = ref_write {
+            fs::create_dir_all(path.parent().ok_or("Ref has no parent")?).map_err(io_error)?;
+            replace(path, bytes)?;
+        }
+        let _ = pruned_dirs;
+        Ok::<_, LitError>(())
+    })();
+
+    if let Err(error) = result {
+        let mut restored = match old_index {
+            Some(bytes) => replace(index_path, bytes).is_ok(),
+            None => match fs::remove_file(index_path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == ErrorKind::NotFound => true,
+                Err(_) => false,
+            },
+        };
+        for (target, src) in installed.into_iter().rev() {
+            restored &= remove_if_installed(target, src);
+        }
         for dir in created_dirs.into_iter().rev() {
             let _ = fs::remove_dir(dir);
+        }
+        for (target, backup) in displaced.into_iter().rev() {
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            // Never overwrite a target recreated concurrently after displacement.
+            if target.symlink_metadata().is_ok() {
+                restored = false;
+            } else {
+                restored &= fs::rename(backup, target).is_ok();
+            }
         }
         if !restored {
             let recovery = staging.keep();
@@ -742,29 +864,52 @@ fn install_checkout(
         }
         return Err(error);
     }
+
+    for removed in removed_parents {
+        remove_empty_parents(root, &removed);
+    }
     Ok(())
 }
 
 pub(super) fn safe_path(root: &Path, path: &str) -> Result<PathBuf, LitError> {
+    safe_path_with_removals(root, path, &BTreeSet::new())
+}
+
+fn safe_path_with_removals(
+    root: &Path,
+    path: &str,
+    removable_files: &BTreeSet<&str>,
+) -> Result<PathBuf, LitError> {
     let mut target = root.to_owned();
     let mut parts = Path::new(path).components().peekable();
     if parts.peek().is_none()
         || path.contains('\\')
         || path
             .split('/')
-            .any(|part| part.eq_ignore_ascii_case(".lit") || part.eq_ignore_ascii_case(".git"))
+            .any(crate::core::trees::is_reserved_vcs_component)
     {
         return Err(format!("Invalid worktree path {path}").into());
     }
+    let mut prefix = String::new();
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
             return Err(format!("Invalid worktree path {path}").into());
         };
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(&name.to_string_lossy());
         target.push(name);
         if parts.peek().is_some() {
             match target.symlink_metadata() {
                 Ok(meta) if !meta.is_dir() => {
-                    return Err(format!("Blocked parent for {path}").into())
+                    // Allow a blocking non-directory ancestor ONLY if it is a tracked,
+                    // unmodified non-symlink path scheduled for removal in this transition.
+                    let removable =
+                        !meta.file_type().is_symlink() && removable_files.contains(prefix.as_str());
+                    if !removable {
+                        return Err(format!("Blocked parent for {path}").into());
+                    }
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}

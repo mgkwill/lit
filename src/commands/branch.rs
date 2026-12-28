@@ -57,6 +57,7 @@ pub fn execute_with_options(
             update_head(&repo_root, &target_branch)?;
         }
         delete_ref(&repo_root, &format!("heads/{old_branch}"))?;
+        let _ = super::reflog::rename_reflog(&repo_root, &old_branch, &target_branch);
         super::reflog::append_reflog(
             &repo_root,
             &target_branch,
@@ -75,8 +76,9 @@ pub fn execute_with_options(
                 &format!("renamed branch '{old_branch}' to '{target_branch}'"),
             )?;
         }
-        return Ok(BranchResponse::Create {
-            name: target_branch,
+        return Ok(BranchResponse::Rename {
+            old_name: old_branch,
+            new_name: target_branch,
         });
     }
 

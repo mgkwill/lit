@@ -25,7 +25,7 @@ EVIDENCE = re.compile(
     r"(?:runtime-readiness\.json|git-pin|implementation-commit|"
     r"(?:publication|stale|conflict)-[a-z0-9-]+\.json|"
     r"(?:window-[0-9]+-)?(?:initial|handoffs|overlaps)-verified-trees\.json|"
-    r"w[0-9]+-g[0-9]+(?:-retry[0-9]+)?-(?:pi\.jsonl|pi\.stderr|prompt\.txt|error\.txt|"
+    r"[a-z0-9-]+-g[0-9]+(?:-retry[0-9]+)?-(?:pi\.jsonl|pi\.stderr|prompt\.txt|error\.txt|"
     r"assignment-submissions\.json))"
 )
 

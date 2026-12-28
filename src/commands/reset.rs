@@ -36,6 +36,12 @@ pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, 
         }
     };
 
+    if soft && hard {
+        return Err(LitError::with_code(
+            crate::errors::ErrorCode::InvalidInput,
+            "Cannot combine --soft and --hard",
+        ));
+    }
     let mode = if soft {
         "soft"
     } else if hard {
@@ -49,16 +55,14 @@ pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, 
     // Collect tracked paths BEFORE resetting index/HEAD so --hard removes newly added files.
     let mut old_tracked = BTreeSet::new();
     if mode == "hard" {
-        if let Ok(index) = Index::load(&repo_root) {
+        if repo_root.join(".lit").join("index").exists() {
+            let index = Index::load(&repo_root)?;
             old_tracked.extend(index.entries.into_keys());
         }
-        if let Ok(old_tree) = get_commit_tree(&store, &ObjectHash::from_hex(old_head.clone())) {
-            if let Ok(entries) =
-                crate::core::trees::collect_tree_entries_with_gitlinks(&old_tree, &store, "")
-            {
-                old_tracked.extend(entries.into_iter().map(|(p, _)| p));
-            }
-        }
+        let old_tree = get_commit_tree(&store, &ObjectHash::from_hex(old_head.clone()))?;
+        let entries =
+            crate::core::trees::collect_tree_entries_with_gitlinks(&old_tree, &store, "")?;
+        old_tracked.extend(entries.into_iter().map(|(p, _)| p));
     }
 
     if mode == "hard" {
@@ -67,14 +71,22 @@ pub fn execute(target: String, soft: bool, hard: bool) -> Result<ResetResponse, 
         force_install_tree(&repo_root, &store, &old_tracked, &commit.tree)?;
     }
 
+    // For --mixed, validate & build the new index BEFORE moving HEAD so a corrupt target tree
+    // never leaves HEAD moved with a stale index.
+    let mixed_index = if mode == "mixed" {
+        Some(build_index_from_tree(&store, &commit.tree)?)
+    } else {
+        None
+    };
+
     // Move HEAD (and active branch ref if attached).
     match active_branch {
         Some(branch) => write_ref(&repo_root, &format!("heads/{branch}"), commit_hash.as_str())?,
         None => set_head_detached(&repo_root, commit_hash.as_str())?,
     }
 
-    if mode == "mixed" {
-        reset_index_to_tree(&repo_root, &store, &commit.tree)?;
+    if let Some(index) = mixed_index {
+        index.save(&repo_root)?;
     }
 
     super::reflog::record_head_move(
@@ -97,11 +109,7 @@ pub fn execute_resolve(repo_root: &Path, target: &str) -> Result<String, LitErro
     Ok(resolve_commit(repo_root, target)?.to_string())
 }
 
-fn reset_index_to_tree(
-    repo_root: &Path,
-    store: &ObjectStore,
-    tree_hash: &ObjectHash,
-) -> Result<(), LitError> {
+fn build_index_from_tree(store: &ObjectStore, tree_hash: &ObjectHash) -> Result<Index, LitError> {
     let tree = match store.read(tree_hash)? {
         Object::Tree(t) => t,
         _ => return Err("Not a tree".into()),
@@ -112,5 +120,5 @@ fn reset_index_to_tree(
     for (path, entry) in entries {
         index.add(path, entry.hash.to_string(), entry.mode);
     }
-    index.save(repo_root).map_err(Into::into)
+    Ok(index)
 }

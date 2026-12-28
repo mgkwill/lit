@@ -287,7 +287,9 @@ fn read_entry(
     // Migration inspection and rotation authenticate these entries explicitly.
     let legacy_encrypted = format == Format::Plain
         && cipher.is_some_and(EncryptionManager::is_enabled)
-        && compressed.first() == Some(&crate::crypto::encryption::ENCRYPTION_VERSION);
+        && compressed
+            .first()
+            .is_some_and(|&b| crate::crypto::encryption::is_encrypted_version_byte(b));
     let compressed = if format == Format::Encrypted || legacy_encrypted {
         cipher
             .filter(|cipher| cipher.is_enabled())
@@ -447,9 +449,13 @@ fn write_entries(
     let mut out = BufWriter::new(File::create(path)?);
     write_header(&mut out, PACK_MAGIC, count, format)?;
     let mut index = Vec::new();
+    let mut seen = std::collections::HashSet::with_capacity(count);
     let mut offset = HEADER_SIZE;
     for entry in entries {
         let (hash, kind, raw) = entry?;
+        if !seen.insert(hash.clone()) {
+            return Err(format!("Duplicate pack object ID: {}", hash.short()).into());
+        }
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
         encoder.write_all(&raw)?;
         let data = encode(encoder.finish()?)?;
@@ -482,6 +488,11 @@ pub(crate) fn write_index(
     write_header(&mut out, INDEX_MAGIC, entries.len(), format)?;
     let mut sorted: Vec<_> = entries.iter().collect();
     sorted.sort_by(|a, b| a.hash.as_str().cmp(b.hash.as_str()));
+    for pair in sorted.windows(2) {
+        if pair[0].hash == pair[1].hash {
+            return Err(format!("Duplicate pack index object ID: {}", pair[0].hash.short()).into());
+        }
+    }
     for entry in sorted {
         if !ObjectHash::is_full_hex(entry.hash.as_str()) {
             return Err("Invalid pack object ID".into());

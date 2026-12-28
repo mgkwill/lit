@@ -78,73 +78,102 @@ pub struct ConflictRegion {
     pub base: Vec<String>,
 }
 
-/// Find the common ancestor (merge base) between two commits
+/// Find the lowest common ancestor (merge base) between two commits.
+///
+/// Computes the full reachable ancestor sets (propagating object read errors)
+/// and selects a maximal common ancestor (one that is not an ancestor of any
+/// other common ancestor). Deterministic tie-breaking selects the candidate
+/// with the highest commit timestamp, then lexicographically smallest OID.
 pub fn find_merge_base(
     store: &ObjectStore,
     commit_a: &ObjectHash,
     commit_b: &ObjectHash,
 ) -> Result<Option<ObjectHash>, String> {
-    // BFS from both commits, first intersection is the merge base
-    let mut visited_a: HashMap<String, usize> = HashMap::new();
-    let mut visited_b: HashMap<String, usize> = HashMap::new();
-    let mut queue_a = vec![commit_a.clone()];
-    let mut queue_b = vec![commit_b.clone()];
-    let mut depth = 0usize;
+    let ancestors_a = collect_ancestors(store, commit_a)?;
+    let ancestors_b = collect_ancestors(store, commit_b)?;
 
-    // Alternating BFS from both sides
-    while !queue_a.is_empty() || !queue_b.is_empty() {
-        // Process queue A
-        let mut next_a = Vec::new();
-        for hash in &queue_a {
-            let key = hash.to_string();
-            if visited_b.contains_key(&key) {
-                return Ok(Some(hash.clone()));
-            }
-            if visited_a.contains_key(&key) {
-                continue;
-            }
-            visited_a.insert(key, depth);
+    let common: Vec<(ObjectHash, i64)> = ancestors_a
+        .iter()
+        .filter(|&(oid, _)| ancestors_b.contains_key(oid))
+        .map(|(oid, (ts, _))| (ObjectHash::from_hex(oid.clone()), *ts))
+        .collect();
 
-            if let Ok(Object::Commit(commit)) = store.read(hash) {
-                for parent in &commit.parents {
-                    if !visited_a.contains_key(&parent.to_string()) {
-                        next_a.push(parent.clone());
-                    }
-                }
-            }
-        }
-        queue_a = next_a;
-
-        // Process queue B
-        let mut next_b = Vec::new();
-        for hash in &queue_b {
-            let key = hash.to_string();
-            if visited_a.contains_key(&key) {
-                return Ok(Some(hash.clone()));
-            }
-            if visited_b.contains_key(&key) {
-                continue;
-            }
-            visited_b.insert(key, depth);
-
-            if let Ok(Object::Commit(commit)) = store.read(hash) {
-                for parent in &commit.parents {
-                    if !visited_b.contains_key(&parent.to_string()) {
-                        next_b.push(parent.clone());
-                    }
-                }
-            }
-        }
-        queue_b = next_b;
-        depth += 1;
-
-        // Safety limit
-        if depth > 10000 {
-            return Err("Merge base search exceeded depth limit".to_string());
-        }
+    if common.is_empty() {
+        return Ok(None);
     }
 
-    Ok(None) // No common ancestor
+    // Any parent of a common ancestor is strictly below that ancestor and cannot be an LCA.
+    let mut non_maximal = std::collections::HashSet::new();
+    for (oid, _) in &common {
+        if let Some((_, parents)) = ancestors_a.get(oid.as_str()) {
+            for p in parents {
+                if ancestors_b.contains_key(p.as_str()) {
+                    non_maximal.insert(p.clone());
+                }
+            }
+        }
+    }
+    // Also mark ancestors reachable from another common ancestor across multi-hop paths.
+    let mut maximal: Vec<(ObjectHash, i64)> = common
+        .into_iter()
+        .filter(|(oid, _)| !non_maximal.contains(oid.as_str()))
+        .collect();
+    if maximal.len() > 1 {
+        let mut dominated = std::collections::HashSet::new();
+        for (i, (cand, _)) in maximal.iter().enumerate() {
+            for (j, (other, _)) in maximal.iter().enumerate() {
+                if i != j && is_ancestor(store, cand, other)? {
+                    dominated.insert(i);
+                    break;
+                }
+            }
+        }
+        maximal = maximal
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, item)| (!dominated.contains(&i)).then_some(item))
+            .collect();
+    }
+
+    maximal.sort_by(|(ha, ta), (hb, tb)| tb.cmp(ta).then_with(|| ha.as_str().cmp(hb.as_str())));
+    Ok(maximal.into_iter().next().map(|(h, _)| h))
+}
+
+fn collect_ancestors(
+    store: &ObjectStore,
+    root: &ObjectHash,
+) -> Result<HashMap<String, (i64, Vec<String>)>, String> {
+    let mut visited: HashMap<String, (i64, Vec<String>)> = HashMap::new();
+    let mut stack = vec![root.clone()];
+    let mut steps = 0usize;
+    while let Some(hash) = stack.pop() {
+        let key = hash.to_string();
+        if visited.contains_key(&key) {
+            continue;
+        }
+        steps += 1;
+        if steps > 1_000_000 {
+            return Err("Merge base search exceeded commit limit".to_string());
+        }
+        let commit = match store.read(&hash)? {
+            Object::Commit(commit) => commit,
+            other => {
+                return Err(format!(
+                    "Expected commit object for {}, found {}",
+                    hash.short(),
+                    other.type_name()
+                ))
+            }
+        };
+        let parent_keys: Vec<String> = commit.parents.iter().map(ToString::to_string).collect();
+        for parent in commit.parents {
+            if !visited.contains_key(parent.as_str()) {
+                stack.push(parent);
+            }
+        }
+        visited.insert(key, (commit.timestamp, parent_keys));
+    }
+    Ok(visited)
 }
 
 /// Check if commit_a is an ancestor of commit_b (for fast-forward detection)
@@ -168,10 +197,18 @@ pub fn is_ancestor(
         if !visited.insert(key) {
             continue;
         }
-        if let Ok(Object::Commit(commit)) = store.read(&hash) {
-            for parent in &commit.parents {
-                queue.push(parent.clone());
+        let commit = match store.read(&hash)? {
+            Object::Commit(commit) => commit,
+            other => {
+                return Err(format!(
+                    "Expected commit object for {}, found {}",
+                    hash.short(),
+                    other.type_name()
+                ))
             }
+        };
+        for parent in &commit.parents {
+            queue.push(parent.clone());
         }
     }
 
@@ -413,6 +450,17 @@ fn edits(base: &[&str], side: &[&str]) -> Vec<Edit> {
     edits
 }
 
+fn edits_overlap(first: &Edit, next: &Edit) -> bool {
+    next.start < first.end
+        || (first.start == first.end && next.start == next.end && first.start == next.start)
+        || (first.start == first.end && next.start <= first.end)
+        || (next.start == next.end && next.start <= first.end)
+}
+
+fn edit_touches_region(edit: &Edit, start: usize, end: usize) -> bool {
+    edit.start < end || (edit.start == edit.end && edit.start <= end && edit.start >= start)
+}
+
 fn three_way_merge(base: &[&str], ours: &[&str], theirs: &[&str]) -> ThreeWayResult {
     let left = edits(base, ours);
     let right = edits(base, theirs);
@@ -433,20 +481,24 @@ fn three_way_merge(base: &[&str], ours: &[&str], theirs: &[&str]) -> ThreeWayRes
         let next = other.peek().expect("peeked edit");
         if &edit == next {
             other.next();
-        } else if next.start < edit.end
-            || (edit.start == edit.end && next.start == next.end && edit.start == next.start)
-        {
+        } else if edits_overlap(&edit, next) {
             let next = other.next().expect("peeked overlapping edit");
             let start = edit.start;
             let mut end = edit.end.max(next.end);
             let mut first_group = vec![edit];
             let mut other_group = vec![next];
             loop {
-                if first.peek().is_some_and(|edit| edit.start < end) {
+                if first
+                    .peek()
+                    .is_some_and(|edit| edit_touches_region(edit, start, end))
+                {
                     let edit = first.next().expect("peeked overlapping edit");
                     end = end.max(edit.end);
                     first_group.push(edit);
-                } else if other.peek().is_some_and(|edit| edit.start < end) {
+                } else if other
+                    .peek()
+                    .is_some_and(|edit| edit_touches_region(edit, start, end))
+                {
                     let edit = other.next().expect("peeked overlapping edit");
                     end = end.max(edit.end);
                     other_group.push(edit);
@@ -562,20 +614,24 @@ pub fn render_file_conflict_markers(
         let next = other.peek().expect("peeked edit");
         if &edit == next {
             other.next();
-        } else if next.start < edit.end
-            || (edit.start == edit.end && next.start == next.end && edit.start == next.start)
-        {
+        } else if edits_overlap(&edit, next) {
             let next = other.next().expect("peeked overlapping edit");
             let start = edit.start;
             let mut end = edit.end.max(next.end);
             let mut first_group = vec![edit];
             let mut other_group = vec![next];
             loop {
-                if first.peek().is_some_and(|e| e.start < end) {
+                if first
+                    .peek()
+                    .is_some_and(|e| edit_touches_region(e, start, end))
+                {
                     let e = first.next().expect("peeked overlapping edit");
                     end = end.max(e.end);
                     first_group.push(e);
-                } else if other.peek().is_some_and(|e| e.start < end) {
+                } else if other
+                    .peek()
+                    .is_some_and(|e| edit_touches_region(e, start, end))
+                {
                     let e = other.next().expect("peeked overlapping edit");
                     end = end.max(e.end);
                     other_group.push(e);
@@ -692,5 +748,54 @@ mod tests {
         assert_eq!(result.conflicts.len(), 2);
         assert_eq!(result.conflicts[0].ours, ["OURS"]);
         assert_eq!(result.conflicts[1].theirs, ["theirs again"]);
+    }
+
+    #[test]
+    fn test_three_way_merge_boundary_insert_vs_replace_conflicts() {
+        let base = ["a\n", "b\n", "c\n"];
+        let ours = ["X\n", "c\n"];
+        let theirs = ["Y\n", "a\n", "b\n", "c\n"];
+        let res = three_way_merge(&base, &ours, &theirs);
+        assert_eq!(res.conflicts.len(), 1);
+        assert_eq!(res.conflicts[0].ours, ["X"]);
+        assert_eq!(res.conflicts[0].theirs, ["Y", "a", "b"]);
+
+        let end_theirs = ["a\n", "b\n", "Z\n", "c\n"];
+        let end_res = three_way_merge(&base, &ours, &end_theirs);
+        assert_eq!(end_res.conflicts.len(), 1);
+    }
+
+    #[test]
+    fn test_find_merge_base_true_lca_unequal_depths() {
+        use crate::core::Commit;
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".lit/objects")).unwrap();
+        let store = ObjectStore::new(dir.path());
+        let empty_tree = store.write(&Object::Tree(Tree::new())).unwrap();
+        let mk = |parents: Vec<ObjectHash>, msg: &str| {
+            store
+                .write(&Object::Commit(Commit::new(
+                    empty_tree.clone(),
+                    parents,
+                    "a".into(),
+                    msg.into(),
+                )))
+                .unwrap()
+        };
+        let root = mk(vec![], "root");
+        let s1 = mk(vec![root.clone()], "s1");
+        let r1 = mk(vec![root.clone()], "r1");
+        let x1 = mk(vec![root], "x1");
+        let x2 = mk(vec![x1], "x2");
+        let x3 = mk(vec![x2], "x3");
+        let m4 = mk(vec![x3], "m4");
+        let d1 = mk(vec![m4.clone()], "d1");
+        let d2 = mk(vec![d1], "d2");
+        let d3 = mk(vec![d2], "d3");
+        let a = mk(vec![s1, d3], "A");
+        let e1 = mk(vec![m4.clone()], "e1");
+        let e2 = mk(vec![e1], "e2");
+        let b = mk(vec![r1, e2], "B");
+        assert_eq!(find_merge_base(&store, &a, &b).unwrap(), Some(m4));
     }
 }

@@ -121,6 +121,14 @@ def cmd_init_pki(args):
         if not WORKER_NAME_RE.fullmatch(worker):
             raise ValueError(f'invalid worker owner name: {worker!r}')
 
+    for label, value in (('--common-name', args.common_name), ('--server-cn', args.server_cn)):
+        if not value or '/' in value or '\n' in value or '\r' in value or '\x00' in value or any(ord(c) < 32 for c in value):
+            raise ValueError(f'invalid {label} value')
+    if not args.san or '\n' in args.san or '\r' in args.san or '\x00' in args.san or any(ord(c) < 32 for c in args.san):
+        raise ValueError('invalid --san value')
+    if not re.fullmatch(r'(?:(?:DNS:[A-Za-z0-9.*-]+|IP:[0-9a-fA-F:.]+)(?:,\s*)?)+', args.san):
+        raise ValueError('invalid --san entries (expected comma-separated DNS: or IP: values)')
+
     if out_dir.exists():
         info = out_dir.lstat()
         if not stat.S_ISDIR(info.st_mode):
@@ -279,8 +287,18 @@ def cmd_revoke_client(args):
 
         backup_path = None
         if not args.dry_run:
-            backup_dir = Path(args.backup_dir) if args.backup_dir else config_path.parent
-            backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if args.backup_dir:
+                backup_dir = Path(args.backup_dir)
+                if backup_dir.exists() or backup_dir.is_symlink():
+                    binfo = backup_dir.lstat()
+                    if stat.S_ISLNK(binfo.st_mode) or not stat.S_ISDIR(binfo.st_mode) or (binfo.st_mode & 0o077):
+                        raise ValueError('backup directory must be a non-symlink 0700 directory')
+                else:
+                    backup_dir.mkdir(mode=0o700, parents=True)
+                    backup_dir.chmod(0o700)
+            else:
+                backup_dir = config_path.parent
+                backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             stamp = f'{time.time_ns()}'
             backup_path = backup_dir / f'{config_path.name}.bak.{stamp}'
             with checkpoint.staging_file(backup_dir) as staged_backup:

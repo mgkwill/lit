@@ -167,6 +167,7 @@ class Forge:
         github = GitHub("https://api.github.com")
         checks = []
         for number, row in rows.items():
+            require(re.fullmatch(r"[0-9a-f]{40}", str(row.get("head", ""))), f"proposal #{number} has invalid head SHA")
             check = github.actions_check(repo, row["head"], "pull_request")
             require(check and check["app_id"] == ACTIONS_APP and check["check_run_id"],
                     f"proposal #{number} lacked its successful pull-request check")

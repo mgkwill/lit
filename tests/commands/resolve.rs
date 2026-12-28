@@ -97,10 +97,10 @@ fn test_resolve_ours_strategy() {
 
     // Verify merge state exists
     let merge_dir = temp.path().join(".lit").join("merge");
-    if !merge_dir.exists() {
-        // If the merge auto-resolved (no real conflict), skip gracefully
-        return;
-    }
+    assert!(
+        merge_dir.exists(),
+        "setup_merge_conflict must leave an active merge"
+    );
 
     let result = lit::commands::resolve::execute(
         Some("conflict.txt".to_string()),
@@ -128,9 +128,10 @@ fn test_resolve_theirs_strategy() {
     setup_merge_conflict(&temp);
 
     let merge_dir = temp.path().join(".lit").join("merge");
-    if !merge_dir.exists() {
-        return;
-    }
+    assert!(
+        merge_dir.exists(),
+        "setup_merge_conflict must leave an active merge"
+    );
 
     let result = lit::commands::resolve::execute(
         Some("conflict.txt".to_string()),
@@ -158,9 +159,10 @@ fn test_resolve_recursive_rejected() {
     setup_merge_conflict(&temp);
 
     let merge_dir = temp.path().join(".lit").join("merge");
-    if !merge_dir.exists() {
-        return;
-    }
+    assert!(
+        merge_dir.exists(),
+        "setup_merge_conflict must leave an active merge"
+    );
 
     let result = lit::commands::resolve::execute(
         Some("conflict.txt".to_string()),
@@ -186,9 +188,10 @@ fn test_resolve_missing_strategy() {
     setup_merge_conflict(&temp);
 
     let merge_dir = temp.path().join(".lit").join("merge");
-    if !merge_dir.exists() {
-        return;
-    }
+    assert!(
+        merge_dir.exists(),
+        "setup_merge_conflict must leave an active merge"
+    );
 
     let result =
         lit::commands::resolve::execute(Some("conflict.txt".to_string()), None, false, false);

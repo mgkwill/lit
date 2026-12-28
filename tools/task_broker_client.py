@@ -81,15 +81,21 @@ def main():
         opener=build_opener(NoRedirect(),HTTPSHandler(context=context))
         deadline=time.monotonic()+args.wait_seconds
         pending={}
+        MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+        def _read_bounded_json(stream):
+            raw_reply = stream.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw_reply) > MAX_RESPONSE_BYTES:
+                raise ValueError('broker response too large')
+            return json.loads(raw_reply)
         while True:
             request=Request(endpoint+path,payload,{'Content-Type':'application/json'})
             try:
                 with opener.open(request,timeout=max(.01,min(35,deadline-time.monotonic()))) as response:
-                    result=json.load(response);code=response.status
+                    result=_read_bounded_json(response);code=response.status
                     retry_after=response.headers.get('Retry-After','1')
             except HTTPError as error:
                 with error:
-                    result=json.load(error);code=error.code
+                    result=_read_bounded_json(error);code=error.code
                     retry_after=error.headers.get('Retry-After','1')
             except OSError as error:
                 if not standby or time.monotonic()>=deadline or not can_use_standby(error,payload is None):

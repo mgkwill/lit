@@ -42,7 +42,7 @@ def validate_sqlite(compressed, head):
         ('publication_jobs','phase',('done','rejected')),
         ('registration_jobs','phase',('done','rejected')),
         ('publications','phase',('published',)),
-        ('actions','status',('denied','observed','fenced_by_closure')),
+        ('actions','status',('denied','observed','fenced_by_closure','cancelled_before_send')),
         ('proposals','phase',sorted(queue.TERMINAL)),
     )
     blockers = []

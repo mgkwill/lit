@@ -255,9 +255,34 @@ fn prepare(
     let index = Path::new("index");
     if metadata.join(index).try_exists()? {
         let bytes = fs::read(checked_path(&metadata, index)?)?;
-        let plaintext = old.decrypt(&bytes)?;
+        let plaintext = if bytes == b"{\n  \"entries\": {}\n}"
+            && crate::crypto::encryption::repository_is_pristine(repo)?
+        {
+            bytes
+        } else {
+            old.decrypt(&bytes)?
+        };
         stage_bytes(&files.join(index), &new.encrypt(&plaintext)?)?;
         paths.push(index.into());
+    }
+
+    // Rotate (or initially encrypt) `.lit/stash` using domain-separated v2 AAD.
+    let stash = Path::new("stash");
+    if metadata.join(stash).try_exists()? {
+        let bytes = fs::read(checked_path(&metadata, stash)?)?;
+        let plaintext = if bytes
+            .first()
+            .is_some_and(|&b| crate::crypto::encryption::is_encrypted_version_byte(b))
+        {
+            old.decrypt_with_aad(&bytes, super::stash::STASH_AAD)?
+        } else {
+            bytes
+        };
+        stage_bytes(
+            &files.join(stash),
+            &new.encrypt_with_aad(&plaintext, super::stash::STASH_AAD)?,
+        )?;
+        paths.push(stash.into());
     }
 
     let mut refs_rotated = 0;

@@ -397,7 +397,7 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
         "expected 413 on oversized chunked body: {body}"
     );
 
-    // 7. Extended tool set (37 tools) with annotations
+    // 7. Extended tool set (35 tools on Linux/macOS v2, 34 without lit_workspace elsewhere; lit_init and lit_clone omitted) with annotations
     let list = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
     let (status, _, body) = http_request(
         port,
@@ -409,9 +409,24 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
     assert_eq!(status, 200);
     let parsed: Value = serde_json::from_str(&body).unwrap();
     let tools = parsed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let expected_count = 35;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let expected_count = 34;
+    assert_eq!(tools.len(), expected_count);
+    assert!(!tools.iter().any(|t| t["name"] == "lit_init"));
+    assert!(!tools.iter().any(|t| t["name"] == "lit_clone"));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(
+        tools.iter().any(|t| t["name"] == "lit_workspace"),
+        "missing extended tool lit_workspace"
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    assert!(
+        !tools.iter().any(|t| t["name"] == "lit_workspace"),
+        "unexpected lit_workspace on unsupported platform"
+    );
     for expected in [
-        "lit_workspace",
         "lit_sandbox",
         "lit_swarm",
         "lit_tx",
@@ -471,8 +486,39 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
     );
     assert!(!body.contains(repo_b.path().to_str().unwrap()));
 
+    let ws_req = json!({
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": {"name": "lit_workspace", "arguments": {"action": "create", "repo": "alpha"}}
+    });
+    let (_, _, body) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        &ws_req.to_string(),
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(
+            parsed["result"]["isError"], true,
+            "lit_workspace create should fail"
+        );
+        assert_eq!(
+            parsed["result"]["structuredContent"]["error"]["code"],
+            "INVALID_INPUT"
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        assert!(
+            parsed["result"].is_null(),
+            "expected JSON-RPC error on unsupported platform: {body}"
+        );
+        assert_eq!(parsed["error"]["code"], -32602);
+    }
+
     for forbidden in [
-        json!({"name": "lit_workspace", "arguments": {"action": "create", "repo": "alpha"}}),
         json!({"name": "lit_sandbox", "arguments": {"action": "run", "repo": "alpha"}}),
         json!({"name": "lit_remote", "arguments": {"action": "add", "name": "evil", "url": "file:///etc/passwd", "repo": "alpha"}}),
         json!({"name": "lit_remote", "arguments": {"action": "add", "name": "rel", "url": "../other-repo", "repo": "alpha"}}),

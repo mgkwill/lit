@@ -72,6 +72,11 @@ fn decode_reflog_bytes(repo_root: &Path, bytes: &[u8]) -> Result<String, crate::
         let decoded = manager.decrypt(bytes)?;
         String::from_utf8(decoded)
             .map_err(|e| format!("Invalid UTF-8 in decrypted reflog: {e}").into())
+    } else if EncryptionConfig::load(repo_root)?.enabled {
+        Err(
+            "Unencrypted reflog in encrypted repository. Run 'lit rotate-key' to encrypt it."
+                .into(),
+        )
     } else {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
@@ -237,6 +242,23 @@ pub(crate) fn record_head_move(
     append_reflog(repo_root, "HEAD", old_hash, new_hash, action, message)
 }
 
+pub(super) fn rename_reflog(
+    repo_root: &Path,
+    old_ref: &str,
+    new_ref: &str,
+) -> Result<(), crate::errors::LitError> {
+    let old_path = reflog_path(repo_root, old_ref);
+    if !old_path.exists() {
+        return Ok(());
+    }
+    let new_path = reflog_path(repo_root, new_ref);
+    if let Some(parent) = new_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create reflog dir: {e}"))?;
+    }
+    fs::rename(&old_path, &new_path)
+        .map_err(|e| format!("Failed to move reflog from '{old_ref}' to '{new_ref}': {e}").into())
+}
+
 pub fn execute(
     ref_name: Option<String>,
     count: usize,
@@ -244,7 +266,12 @@ pub fn execute(
     let repo_root = find_repo_root()?;
 
     let target_ref = match ref_name {
-        Some(r) => r,
+        Some(r) => {
+            if r != "HEAD" {
+                crate::core::refs::validate_ref_name(&r)?;
+            }
+            r
+        }
         None => get_current_branch(&repo_root).unwrap_or_else(|_| "HEAD".to_string()),
     };
 

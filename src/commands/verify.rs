@@ -253,53 +253,60 @@ fn verify_objects(
     let mut graph = HashMap::new();
     let mut seen = HashSet::new();
     let before = checks.len();
+    let mut sig_seen = HashSet::new();
     let scan = store.visit_verified(migration, |hash, object| {
         seen.insert(hash.clone());
+        let first_valid_copy = sig_seen.insert(hash.clone());
         let links = match object {
             Ok(Object::Blob(_)) => ObjectLinks::Blob,
             Ok(Object::Tree(tree)) => ObjectLinks::Tree(tree.entries),
             Ok(Object::Commit(commit)) => {
-                let res = if commit.pq_signature.is_some() {
-                    commit.verify_signature_with_scheme()
-                } else {
-                    Ok("")
-                };
-                record_object_signature(
-                    hash,
-                    "commit",
-                    commit.pq_signature.as_ref(),
-                    res,
-                    trust,
-                    sig_summary,
-                    checks,
-                );
+                if first_valid_copy {
+                    let res = if commit.pq_signature.is_some() {
+                        commit.verify_signature_with_scheme()
+                    } else {
+                        Ok("")
+                    };
+                    record_object_signature(
+                        hash,
+                        "commit",
+                        commit.pq_signature.as_ref(),
+                        res,
+                        trust,
+                        sig_summary,
+                        checks,
+                    );
+                }
                 ObjectLinks::Commit {
                     tree: commit.tree,
                     parents: commit.parents,
                 }
             }
             Ok(Object::Tag(tag)) => {
-                let res = if tag.pq_signature.is_some() {
-                    signed_tag_names.insert(hash.clone(), tag.tag_name.clone());
-                    tag.verify_signature_with_scheme()
-                } else {
-                    Ok("")
-                };
-                record_object_signature(
-                    hash,
-                    "tag",
-                    tag.pq_signature.as_ref(),
-                    res,
-                    trust,
-                    sig_summary,
-                    checks,
-                );
+                if first_valid_copy {
+                    let res = if tag.pq_signature.is_some() {
+                        signed_tag_names.insert(hash.clone(), tag.tag_name.clone());
+                        tag.verify_signature_with_scheme()
+                    } else {
+                        Ok("")
+                    };
+                    record_object_signature(
+                        hash,
+                        "tag",
+                        tag.pq_signature.as_ref(),
+                        res,
+                        trust,
+                        sig_summary,
+                        checks,
+                    );
+                }
                 ObjectLinks::Tag {
                     target: tag.target,
                     target_type: tag.target_type,
                 }
             }
             Err(error) => {
+                sig_seen.remove(hash);
                 checks.push(check(format!("object:{}", hash.short()), Err(error)));
                 return;
             }
@@ -518,7 +525,37 @@ fn verify_dag(
                 }
             }
             ObjectLinks::Tree(entries) => {
+                let mut seen_names = HashSet::new();
+                let mut seen_folded: HashMap<String, &str> = HashMap::new();
+                let mut extra_checks = Vec::new();
                 for entry in entries {
+                    if !crate::core::trees::is_valid_tree_entry_name(&entry.name) {
+                        extra_checks.push(check(
+                            format!("tree_entry:{}", hash.short()),
+                            Err(format!("Invalid tree entry name {:?}", entry.name)),
+                        ));
+                        continue;
+                    }
+                    if !seen_names.insert(entry.name.as_str()) {
+                        extra_checks.push(check(
+                            format!("tree_entry:{}", hash.short()),
+                            Err(format!("Duplicate tree entry name {:?}", entry.name)),
+                        ));
+                        continue;
+                    }
+                    let folded = entry.name.to_lowercase();
+                    if let Some(prev) = seen_folded.insert(folded, entry.name.as_str()) {
+                        if prev != entry.name.as_str() {
+                            extra_checks.push(VerifyResult {
+                                check: format!("portability:{}", hash.short()),
+                                status: "ok".into(),
+                                details: Some(format!(
+                                    "Case-colliding tree entries {:?} and {:?} may collide on case-insensitive filesystems",
+                                    prev, entry.name
+                                )),
+                            });
+                        }
+                    }
                     let expected = match (entry.mode.as_str(), entry.object_type.as_str()) {
                         ("040000", "tree") => Ok("tree"),
                         ("100644" | "100755" | "120000", "blob") => Ok("blob"),
@@ -541,6 +578,7 @@ fn verify_dag(
                         format!("Tree entry {:?}", entry.name),
                     );
                 }
+                checks.extend(extra_checks);
             }
             ObjectLinks::Tag {
                 target,
@@ -621,7 +659,17 @@ fn check_index_entries(
     valid_blob: impl Fn(&ObjectHash) -> bool,
 ) -> Result<(), String> {
     for (path, entry) in &index.entries {
-        if path != &entry.path || !ObjectHash::is_full_hex(&entry.hash) {
+        if path != &entry.path {
+            return Err(format!("Malformed index entry for {}", entry.path));
+        }
+        // External 40-hex Git submodule IDs have no local blob object.
+        if entry.mode == "160000"
+            && entry.hash.len() == 40
+            && entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        if !ObjectHash::is_full_hex(&entry.hash) {
             return Err(format!("Malformed index entry for {}", entry.path));
         }
         let hash = ObjectHash::from_hex(entry.hash.clone());

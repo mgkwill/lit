@@ -62,14 +62,34 @@ pub fn parse_ssh_url(url: &str) -> Result<SshUrl, String> {
             .split_once('/')
             .ok_or_else(|| format!("Invalid SSH URL (missing path): {url}"))?;
 
-        let (user, hostport) = if let Some((u, hp)) = userhost.split_once('@') {
+        let (user, hostport) = if let Some((u, hp)) = userhost.rsplit_once('@') {
+            if u.contains(':') {
+                return Err("Passwords in SSH URLs are not supported".to_string());
+            }
             validate_ssh_token("username", u)?;
             (Some(u.to_string()), hp)
         } else {
             (None, userhost)
         };
 
-        let (host, port) = if let Some((h, p)) = hostport.split_once(':') {
+        let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+            let (h, tail) = after_bracket
+                .split_once(']')
+                .ok_or_else(|| format!("Invalid IPv6 host in SSH URL: {hostport}"))?;
+            if h.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(format!("Invalid IPv6 address in SSH URL: {h}"));
+            }
+            if tail.is_empty() {
+                (h.to_string(), None)
+            } else if let Some(p) = tail.strip_prefix(':') {
+                let port_num = p
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid port in SSH URL: {p}"))?;
+                (h.to_string(), Some(port_num))
+            } else {
+                return Err(format!("Invalid IPv6 authority in SSH URL: {hostport}"));
+            }
+        } else if let Some((h, p)) = hostport.split_once(':') {
             let port_num = p
                 .parse::<u16>()
                 .map_err(|_| format!("Invalid port in SSH URL: {p}"))?;
@@ -184,7 +204,7 @@ impl SshPipe {
 
         // Terminate SSH option parsing before passing target/command.
         cmd.arg("--").arg(&target);
-        let remote_cmd = format!("cd {} && lit serve --stdio", shell_escape(&parsed.path));
+        let remote_cmd = format!("cd -- {} && lit serve --stdio", shell_escape(&parsed.path));
         cmd.arg(remote_cmd);
 
         cmd.stdin(Stdio::piped())

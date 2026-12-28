@@ -112,9 +112,14 @@ def v4_proposal_from_workspace(binary, workspace, expected_base, *, kind="patchs
             rev_list = git(exported, "rev-list", "--first-parent", "--reverse", f"{expected_base}..{head}").decode().splitlines()
             if not rev_list:
                 raise ValueError("Workspace pin does not match the broker assignment")
-            parents = git(exported, "rev-list", "--parents", "-n", "1", rev_list[0]).decode().split()
-            if len(parents) != 2 or parents[1] != expected_base:
-                raise ValueError("Workspace pin does not match the broker assignment")
+            for idx, cid in enumerate(rev_list):
+                parents = git(exported, "rev-list", "--parents", "-n", "1", git_id(cid)).decode().split()
+                if len(parents) != 2:
+                    raise ValueError("Workspace proposal commits must have exactly one parent")
+                if idx == 0 and parents[1] != expected_base:
+                    raise ValueError("Workspace pin does not match the broker assignment")
+            if run_lit(binary, workspace, "workspace", "info") != pin:
+                raise ValueError("Workspace changed during export")
             files = committed_changes(exported, expected_base, head)
         import hashlib
         return ({
@@ -137,9 +142,17 @@ def v4_proposal_from_workspace(binary, workspace, expected_base, *, kind="patchs
         rev_list = git(exported, "rev-list", "--first-parent", "--reverse", f"{expected_base}..{head}").decode().splitlines()
         if not 1 <= len(rev_list) <= max_commits:
             raise ValueError(f"Workspace must contain between 1 and {max_commits} commits above its pin")
-        parents = git(exported, "rev-list", "--parents", "-n", "1", rev_list[0]).decode().split()
-        if len(parents) != 2 or parents[1] != expected_base:
-            raise ValueError("Workspace pin does not match the broker assignment")
+        history = run_lit(binary, workspace, "log", "--count", str(len(rev_list) + 1))["commits"]
+        if len(history) != len(rev_list) + 1 or history[0]["hash"] != pin["head"] or history[-1]["hash"] != pin["base"]:
+            raise ValueError("Workspace history does not match its pin")
+        for idx, cid in enumerate(rev_list):
+            parents = git(exported, "rev-list", "--parents", "-n", "1", git_id(cid)).decode().split()
+            if len(parents) != 2:
+                raise ValueError("Workspace proposal commits must have exactly one parent")
+            if idx == 0 and parents[1] != expected_base:
+                raise ValueError("Workspace pin does not match the broker assignment")
+        if run_lit(binary, workspace, "workspace", "info") != pin:
+            raise ValueError("Workspace changed during export")
         commits = []
         all_paths = set()
         for commit_oid in rev_list:

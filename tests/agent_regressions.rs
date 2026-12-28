@@ -69,6 +69,16 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn run_verify_invalid(&self) -> Value {
+        let output = self.output(&["verify"], "");
+        assert!(
+            !output.status.success(),
+            "expected lit verify to exit non-zero on invalid repo: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     fn seed(&self) -> Value {
         fs::write(self.repo.join("a"), "base").unwrap();
         self.run(&["add", "a"], "");
@@ -652,7 +662,7 @@ fn merge_rejects_head_changes_and_resumes_the_same_two_parent_commit() {
 
         fs::write(merge.join("conflicts.json"), b"broken").unwrap();
         assert!(!f.output(&["resolve", "--continue"], "").status.success());
-        assert_eq!(f.run(&["verify"], "")["valid"], false);
+        assert_eq!(f.run_verify_invalid()["valid"], false);
         assert_eq!(fs::read_to_string(&branch).unwrap().trim(), main);
         fs::write(merge.join("conflicts.json"), conflicted).unwrap();
         assert_eq!(f.run(&["verify"], "")["valid"], true);
@@ -732,7 +742,7 @@ fn verify_reports_bad_transaction_metadata_and_rollback_preserves_worktree() {
         ),
     ] {
         fs::write(&journal, &bytes).unwrap();
-        let verify = f.run(&["verify"], "");
+        let verify = f.run_verify_invalid();
         assert_eq!(verify["valid"], false);
         assert!(
             verify["checks"].as_array().unwrap().iter().any(|check| {
@@ -1069,7 +1079,7 @@ fn verify_checks_typed_edges_from_detached_head_remote_refs_and_annotated_tags()
 }
 
 fn assert_verify_error(f: &Fixture, category: &str, detail: &str) {
-    let report = f.run(&["verify"], "");
+    let report = f.run_verify_invalid();
     assert_eq!(report["valid"], false, "{report}");
     assert!(
         report["checks"].as_array().unwrap().iter().any(|check| {
@@ -1256,17 +1266,16 @@ fn encrypted_gc_verify_and_rotation_work_through_the_cli() {
     }
 
     let f = Fixture::new();
-    let key_path = f.home.join("shared.key");
-    let config = EncryptionConfig {
-        enabled: true,
-        key_file: key_path.to_str().unwrap().to_owned(),
-        ..EncryptionConfig::default()
-    };
-    config.save(&f.repo).unwrap();
     let old_file = f.home.join("old-passphrase");
     let new_file = f.home.join("new-passphrase");
     fs::write(&old_file, OLD).unwrap();
     fs::write(&new_file, NEW).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&old_file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&new_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let call = |arguments: &[&str], credential: &std::path::Path| -> Value {
         let output = f
             .command(arguments)
@@ -1280,6 +1289,13 @@ fn encrypted_gc_verify_and_rotation_work_through_the_cli() {
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
+    };
+    call(&["key", "enable-encryption"], &old_file);
+    let raw_key_file = EncryptionConfig::load(&f.repo).unwrap().key_file;
+    let key_path = if let Some(rest) = raw_key_file.strip_prefix("~/") {
+        f.home.join(rest)
+    } else {
+        PathBuf::from(raw_key_file)
     };
 
     fs::write(f.repo.join("a"), "encrypted fixture payload").unwrap();
@@ -1317,7 +1333,9 @@ fn encrypted_gc_verify_and_rotation_work_through_the_cli() {
     tampered[offset + 17 + len - 1] ^= 1;
     let mut tampered_index = original_index.clone();
     let record = tampered_index[12..]
-        .chunks_exact_mut(208)
+        .as_chunks_mut::<208>()
+        .0
+        .iter_mut()
         .find(|record| &record[4..196] == tip.as_bytes())
         .unwrap();
     record[204..208]
@@ -1366,4 +1384,102 @@ fn encrypted_gc_verify_and_rotation_work_through_the_cli() {
     assert_eq!(status["clean"], true);
     assert_eq!(status["head"], tip);
     assert!(ObjectStore::new_with_encryption(&f.repo, Some(OLD)).is_err());
+}
+
+#[test]
+fn msgpack_output_is_named_map_without_trailing_newline() {
+    let f = Fixture::new();
+    f.seed();
+    let output = f
+        .command(&["--output", "msgpack", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let raw = output.stdout;
+    assert!(!raw.is_empty());
+    // Must decode as a named map with string keys, with zero trailing newline bytes.
+    let mut cursor = std::io::Cursor::new(&raw);
+    let decoded: Value = rmp_serde::from_read(&mut cursor).unwrap();
+    assert_eq!(
+        cursor.position() as usize,
+        raw.len(),
+        "unexpected trailing bytes (e.g. newline) after msgpack frame"
+    );
+    assert_eq!(decoded["status"], "ok");
+    assert_eq!(decoded["command"], "status");
+    assert!(decoded["data"].is_object());
+}
+
+#[test]
+fn command_schema_includes_defs_and_slugified_id_without_dangling_refs() {
+    let schema = lit::ontology::generate_command_schema("audit verify").unwrap();
+    assert_eq!(
+        schema["$id"],
+        "https://lit-vcs.dev/schema/v1/commands/audit-verify"
+    );
+    let defs = schema["$defs"].as_object().unwrap();
+    assert!(!defs.is_empty());
+    fn check_refs(val: &Value, defs: &serde_json::Map<String, Value>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(Value::String(r)) = map.get("$ref") {
+                    let target = r.strip_prefix("#/$defs/").expect("local $ref");
+                    assert!(defs.contains_key(target), "dangling $ref: {r}");
+                }
+                for v in map.values() {
+                    check_refs(v, defs);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    check_refs(v, defs);
+                }
+            }
+            _ => {}
+        }
+    }
+    check_refs(&schema, defs);
+}
+
+#[test]
+fn error_user_message_redacts_credentials_and_preserves_paths() {
+    let err = lit::errors::LitError::network(
+        "Failed pushing repo/path to https://alice:s3cr3t@example.com/org/repo.git?token=tok999 with Bearer abcDEF123",
+    );
+    let msg = err.user_message();
+    assert!(!msg.contains("s3cr3t"), "{msg}");
+    assert!(!msg.contains("tok999"), "{msg}");
+    assert!(!msg.contains("abcDEF123"), "{msg}");
+    assert!(msg.contains("repo/path"), "{msg}");
+    assert!(msg.contains("example.com"), "{msg}");
+}
+
+#[test]
+fn config_set_blocks_repo_auto_sign_and_validates_values() {
+    let f = Fixture::new();
+    let denied = f.output(&["config", "set", "agent.auto_sign", "true"], "");
+    assert!(!denied.status.success());
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(stderr.contains("agent.auto_sign"), "{stderr}");
+
+    assert!(!f
+        .output(&["config", "set", "core.default_output", "yaml"], "")
+        .status
+        .success());
+    assert!(!f
+        .output(&["config", "set", "merge.default_strategy", "bogus"], "")
+        .status
+        .success());
+    assert!(!f
+        .output(&["config", "set", "core.default_branch", "../bad"], "")
+        .status
+        .success());
+    assert!(f
+        .output(&["config", "set", "core.default_output", "msgpack"], "")
+        .status
+        .success());
 }

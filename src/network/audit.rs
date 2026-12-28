@@ -232,11 +232,19 @@ impl AuditLog {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts
             .open(&self.log_path)
             .map_err(|e| format!("Failed to open log file: {}", e))?;
+        if !file
+            .metadata()
+            .map_err(|e| format!("Failed to stat log file: {}", e))?
+            .file_type()
+            .is_file()
+        {
+            return Err("Audit log path must be a regular file".to_string());
+        }
 
         let _file_lock = lock_exclusive(&file, &self.log_path)?;
 
@@ -764,10 +772,24 @@ fn verify_with_key(
 
     let _proc_guard = PROCESS_AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let mut file = OpenOptions::new()
-        .read(true)
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
         .open(log_path)
         .map_err(|e| format!("Failed to open log file: {}", e))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("Failed to stat log file: {}", e))?
+        .file_type()
+        .is_file()
+    {
+        return Err("Audit log path must be a regular file".to_string());
+    }
     let _file_lock = lock_shared(&file, log_path)?;
 
     let mut content = String::new();

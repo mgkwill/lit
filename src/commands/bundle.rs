@@ -496,6 +496,8 @@ fn read_and_verify_bundle(bundle_path: &Path) -> Result<VerifiedBundle, LitError
     }
 
     // 5. Verify every object entry (bounds, no overlap, SHA-256, bounded zlib, ObjectHash).
+    const MAX_BUNDLE_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+    let mut total_uncompressed: u64 = 0;
     let mut objects = HashMap::with_capacity(manifest.objects.len());
     let mut cursor = 0u64;
     for entry in &manifest.objects {
@@ -525,6 +527,12 @@ fn read_and_verify_bundle(bundle_path: &Path) -> Result<VerifiedBundle, LitError
             .map_err(|e| format!("Decompress bundle object '{}': {e}", entry.hash))?;
         if raw.len() as u64 > MAX_OBJECT_BYTES {
             return Err("Bundle object exceeds maximum allowed size".into());
+        }
+        total_uncompressed = total_uncompressed
+            .checked_add(raw.len() as u64)
+            .ok_or("Bundle uncompressed size overflow")?;
+        if total_uncompressed > MAX_BUNDLE_UNCOMPRESSED_BYTES {
+            return Err("Bundle uncompressed payload exceeds maximum memory limit".into());
         }
         let obj = Object::from_bytes(&raw)?;
         if obj.type_name() != entry.object_type {
@@ -696,12 +704,14 @@ pub fn execute_verify_at(
     repo_root: Option<&Path>,
 ) -> Result<BundleResponse, LitError> {
     let verified = read_and_verify_bundle(bundle_path)?;
-    let store = repo_root.map(ObjectStore::new);
-    verify_closure(&verified, store.as_ref())?;
     let missing_prerequisites = match repo_root {
         Some(root) => check_prerequisites(root, &verified.manifest.prerequisites),
-        None => Vec::new(),
+        None => verified.manifest.prerequisites.clone(),
     };
+    if missing_prerequisites.is_empty() {
+        let store = repo_root.map(ObjectStore::new);
+        verify_closure(&verified, store.as_ref())?;
+    }
     if let Some(root) = repo_root {
         if missing_prerequisites.is_empty() && !verified.manifest.prerequisites.is_empty() {
             let prereq_hashes: Vec<ObjectHash> = verified

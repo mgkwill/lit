@@ -123,6 +123,14 @@ fn show_config() -> Result<ConfigResponse, LitError> {
         key: "security.network_audit_log".to_string(),
         value: view.network.audit_log.to_string(),
     });
+    if let Some(val) = view.get_value("security.audit_log_path") {
+        if !val.is_empty() {
+            entries.push(ConfigEntry {
+                key: "security.audit_log_path".to_string(),
+                value: val,
+            });
+        }
+    }
     if let Some(path) = &view.network.audit_log_path {
         entries.push(ConfigEntry {
             key: "security.network_audit_log_path".to_string(),
@@ -194,7 +202,6 @@ fn set_config(key: &str, value: &str) -> Result<ConfigResponse, LitError> {
         }
         "core.default_branch"
         | "core.default_output"
-        | "agent.auto_sign"
         | "merge.default_strategy"
         | "merge.auto_resolve"
         | "performance.parallel_io"
@@ -226,11 +233,15 @@ fn set_config(key: &str, value: &str) -> Result<ConfigResponse, LitError> {
                 value: value.to_string(),
             })
         }
+        "agent.auto_sign" => Err(
+            "Setting 'agent.auto_sign' via repo-local config is disabled. Configure signing policy via ~/.litconfig.toml or pass --sign explicitly."
+                .into(),
+        ),
         _ => Err(format!(
             "Setting '{}' is not supported via command line.\n\
              Supported keys: airgap.enabled, airgap.strict_mode, network.allow_loopback, \
-             core.*, agent.auto_sign, merge.*, performance.*, lfs.enabled\n\
-             For operator policy settings, edit ~/.litconfig.toml, ~/.lit/airgap.toml, or ~/.litconfig directly.",
+             core.*, merge.*, performance.*, lfs.enabled\n\
+             For operator policy settings (including agent.auto_sign), edit ~/.litconfig.toml, ~/.lit/airgap.toml, or ~/.litconfig directly.",
             key
         )
         .into()),

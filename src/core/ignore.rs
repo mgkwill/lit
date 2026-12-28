@@ -197,7 +197,7 @@ impl IgnoreMatcher {
         // Always protect VCS metadata directories.
         if path
             .split('/')
-            .any(|seg| seg.eq_ignore_ascii_case(".lit") || seg.eq_ignore_ascii_case(".git"))
+            .any(crate::core::trees::is_reserved_vcs_component)
         {
             return true;
         }
@@ -253,7 +253,7 @@ impl IgnoreMatcher {
         }
         if path
             .split('/')
-            .any(|seg| seg.eq_ignore_ascii_case(".lit") || seg.eq_ignore_ascii_case(".git"))
+            .any(crate::core::trees::is_reserved_vcs_component)
         {
             return true;
         }

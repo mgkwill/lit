@@ -115,14 +115,14 @@ impl MergeWorktree {
         &mut self,
         path: &str,
         original: Option<&TreeEntry>,
-        resolved: IndexEntry,
+        resolved: Option<IndexEntry>,
         #[cfg(unix)] permissions: Option<u32>,
     ) {
         self.changes.insert(
             path.to_owned(),
             FileChange {
                 before: index_entry(path, original),
-                after: Some(resolved),
+                after: resolved,
                 pending: false,
                 marked: false,
                 marked_entry: None,
@@ -147,9 +147,20 @@ impl MergeWorktree {
                 .into_iter()
                 .flatten()
             {
-                if entry.path != *path
-                    || !ObjectHash::is_full_hex(&entry.hash)
-                    || !matches!(entry.mode.as_str(), "100644" | "100755" | "120000")
+                if entry.path != *path {
+                    return Err(format!("Invalid merge checkpoint entry for {path}").into());
+                }
+                if entry.mode == "160000"
+                    && entry.hash.len() == 40
+                    && entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    continue;
+                }
+                if !ObjectHash::is_full_hex(&entry.hash)
+                    || !matches!(
+                        entry.mode.as_str(),
+                        "100644" | "100755" | "120000" | "160000"
+                    )
                 {
                     return Err(format!("Invalid merge checkpoint entry for {path}").into());
                 }

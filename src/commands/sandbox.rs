@@ -299,12 +299,11 @@ fn read_authoritative_meta(
 pub fn execute_init(name: Option<String>) -> Result<SandboxResponse, LitError> {
     let repo_root = crate::core::find_repo_root()?;
 
-    // Use CWD as the source tree when it is inside repo_root.
-    // This avoids copying the entire home directory when ~/.lit exists.
+    // Use CWD as the source tree when it is inside repo_root (never inside `.lit`/`.git`).
     let cwd =
         std::env::current_dir().map_err(|e| LitError::io(format!("cannot determine cwd: {e}")))?;
     let source = if cwd.starts_with(&repo_root) && cwd != repo_root {
-        cwd.clone()
+        resolve_sandbox_source(&repo_root, &cwd.to_string_lossy())?
     } else {
         repo_root.clone()
     };
@@ -465,7 +464,8 @@ pub fn execute_run_with_limits(
     validate_sandbox_name(&name)?;
     let sb_dir = sandbox_dir(&repo_root, &name);
 
-    if !sb_dir.join(SANDBOX_META).exists() {
+    let has_auth_meta = sandbox_auth_meta_path(&repo_root, &name).exists();
+    if !has_auth_meta && !sb_dir.join(SANDBOX_META).exists() {
         return Err(LitError::general(format!(
             "sandbox '{}' not found (expected at {})",
             name,
@@ -482,7 +482,7 @@ pub fn execute_run_with_limits(
     let sb_dir = if options.strict {
         strict_root(&repo_root, &sb_dir)?
     } else {
-        sb_dir
+        real_sandbox_dir(&repo_root, &name)?
     };
     let env = sandboxed_env(&sb_dir)?;
     let (outcome, controls_enforced, controls_unenforced) = if options.strict {
@@ -535,7 +535,11 @@ fn run_unconfined(
 ) -> Result<(CommandOutcome, Vec<String>, Vec<String>), LitError> {
     let mut enforced = vec!["environment-scrub".into()];
     #[cfg(not(windows))]
-    let mut unenforced = vec!["filesystem-isolation".into(), "network-isolation".into()];
+    let mut unenforced = vec![
+        "filesystem-isolation".into(),
+        "network-isolation".into(),
+        "pid-namespace-teardown".into(),
+    ];
     #[cfg(windows)]
     let unenforced = vec!["filesystem-isolation".into(), "network-isolation".into()];
 
@@ -657,46 +661,6 @@ pub(super) fn apply_unix_rlimits(
     Ok(())
 }
 
-pub(super) struct StreamReadResult {
-    pub(super) bytes: Vec<u8>,
-    pub(super) reached_eof: bool,
-}
-
-pub(super) fn read_bounded_stream<R: Read>(mut reader: R) -> StreamReadResult {
-    let mut buf = Vec::new();
-    let mut read_buf = [0u8; 8192];
-    let mut truncated = false;
-    let mut reached_eof = false;
-    loop {
-        match reader.read(&mut read_buf) {
-            Ok(0) => {
-                reached_eof = true;
-                break;
-            }
-            Ok(n) => {
-                if !truncated {
-                    let remaining = MAX_OUTPUT_BYTES.saturating_sub(buf.len());
-                    if n <= remaining {
-                        buf.extend_from_slice(&read_buf[..n]);
-                    } else {
-                        buf.extend_from_slice(&read_buf[..remaining]);
-                        truncated = true;
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    if truncated {
-        buf.extend_from_slice(TRUNCATION_NOTICE);
-    }
-    StreamReadResult {
-        bytes: buf,
-        reached_eof,
-    }
-}
-
 pub(super) fn run_command_with_timeout(
     command: &mut Command,
     timeout_secs: Option<u64>,
@@ -738,28 +702,28 @@ pub(super) fn run_command_with_timeout(
         active: kill_pgid_on_exit,
     };
 
+    let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let (stdout_tx, stdout_rx) = mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
+        let buf = std::sync::Arc::clone(&stdout_buf);
         std::thread::spawn(move || {
-            let _ = stdout_tx.send(read_bounded_stream(stdout));
+            let res = read_bounded_stream_into(stdout, &buf);
+            let _ = stdout_tx.send(res);
         });
     } else {
-        let _ = stdout_tx.send(StreamReadResult {
-            bytes: Vec::new(),
-            reached_eof: true,
-        });
+        let _ = stdout_tx.send(true);
     }
 
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let (stderr_tx, stderr_rx) = mpsc::channel();
     if let Some(stderr) = child.stderr.take() {
+        let buf = std::sync::Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            let _ = stderr_tx.send(read_bounded_stream(stderr));
+            let res = read_bounded_stream_into(stderr, &buf);
+            let _ = stderr_tx.send(res);
         });
     } else {
-        let _ = stderr_tx.send(StreamReadResult {
-            bytes: Vec::new(),
-            reached_eof: true,
-        });
+        let _ = stderr_tx.send(true);
     }
 
     let mut timed_out = false;
@@ -792,12 +756,13 @@ pub(super) fn run_command_with_timeout(
     };
 
     let wait_budget = Duration::from_millis(500);
-    let stdout_res = stdout_rx.recv_timeout(wait_budget);
-    let stderr_res = stderr_rx.recv_timeout(wait_budget);
-    let output_complete = stdout_res.as_ref().is_ok_and(|r| r.reached_eof)
-        && stderr_res.as_ref().is_ok_and(|r| r.reached_eof);
-    let stdout = stdout_res.map(|r| r.bytes).unwrap_or_default();
-    let stderr = stderr_res.map(|r| r.bytes).unwrap_or_default();
+    let stdout_eof = stdout_rx.recv_timeout(wait_budget).unwrap_or(false);
+    let stderr_eof = stderr_rx.recv_timeout(wait_budget).unwrap_or(false);
+    let output_complete = stdout_eof && stderr_eof;
+    // Preserve already-received bytes (including STRICT_READY) even if a detached
+    // descendant keeps stdout/stderr open past the wait budget.
+    let stdout = stdout_buf.lock().map(|b| b.clone()).unwrap_or_default();
+    let stderr = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
 
     Ok(CommandOutcome {
         stdout,
@@ -810,6 +775,55 @@ pub(super) fn run_command_with_timeout(
         timed_out,
         output_complete,
     })
+}
+
+pub(super) fn read_bounded_stream_into<R: Read>(
+    mut reader: R,
+    out: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) -> bool {
+    let mut chunk = [0u8; 8192];
+    let mut total = 0usize;
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                if truncated {
+                    if let Ok(mut buf) = out.lock() {
+                        buf.extend_from_slice(TRUNCATION_NOTICE);
+                    }
+                }
+                return true;
+            }
+            Ok(n) => {
+                if !truncated {
+                    let remaining = MAX_OUTPUT_BYTES.saturating_sub(total);
+                    if n <= remaining {
+                        if let Ok(mut buf) = out.lock() {
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        total += n;
+                    } else {
+                        if remaining > 0 {
+                            if let Ok(mut buf) = out.lock() {
+                                buf.extend_from_slice(&chunk[..remaining]);
+                            }
+                            total += remaining;
+                        }
+                        truncated = true;
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if truncated {
+                    if let Ok(mut buf) = out.lock() {
+                        buf.extend_from_slice(TRUNCATION_NOTICE);
+                    }
+                }
+                return false;
+            }
+        }
+    }
 }
 
 fn child_exited_without_reap(pid: u32) -> bool {
@@ -923,6 +937,7 @@ pub fn execute_diff(name: String) -> Result<SandboxResponse, LitError> {
 /// non-clobbering collisions, and rolls back on mid-apply failure.
 pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
     let repo_root = crate::core::find_repo_root()?;
+    let _write_guard = super::transaction::lock_writes(&repo_root)?;
     validate_sandbox_name(&name)?;
     let sb_dir = real_sandbox_dir(&repo_root, &name)?;
     let (meta, baseline) = read_authoritative_meta(&repo_root, &name)?;
@@ -1119,13 +1134,6 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
                 .get(rel)
                 .ok_or_else(|| LitError::io("missing baseline entry for modification"))?;
             let created_dirs = create_real_parents(&source_dir, rel)?;
-            // Re-verify destination still matches baseline before displacing.
-            verify_entry_matches(
-                &dst_path,
-                expected_base,
-                rel,
-                "destination changed concurrently",
-            )?;
             let backup_path = backup_dir.path().join(format!("mod-{idx}"));
             let had_backup = if dst_path.symlink_metadata().is_ok() {
                 fs::rename(&dst_path, &backup_path)
@@ -1134,14 +1142,31 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
             } else {
                 false
             };
-            // Journal displacement immediately BEFORE attempting installation so
+            // Journal displacement immediately BEFORE verifying/installing so
             // any subsequent error runs through the single rollback path.
             journal.push(ApplyJournalEntry::Replaced {
                 dst: dst_path.clone(),
                 installed_id: None,
-                backup: had_backup.then_some(backup_path),
+                backup: had_backup.then_some(backup_path.clone()),
                 created_dirs,
             });
+            // Verify the DISPLACED backup (post-rename) to close the TOCTOU window
+            // where a concurrent editor save lands between pre-check and rename.
+            if had_backup {
+                verify_entry_matches(
+                    &backup_path,
+                    expected_base,
+                    rel,
+                    "destination changed concurrently",
+                )?;
+            } else {
+                verify_entry_matches(
+                    &dst_path,
+                    expected_base,
+                    rel,
+                    "destination changed concurrently",
+                )?;
+            }
             let installed_id = apply_entry_create_new_verified(
                 &source_dir,
                 rel,
@@ -1163,19 +1188,19 @@ pub fn execute_apply(name: String) -> Result<SandboxResponse, LitError> {
                 .get(rel)
                 .ok_or_else(|| LitError::io("missing baseline entry for deletion"))?;
             if dst_path.symlink_metadata().is_ok() {
-                verify_entry_matches(
-                    &dst_path,
-                    expected_base,
-                    rel,
-                    "destination changed concurrently",
-                )?;
                 let backup_path = backup_dir.path().join(format!("del-{idx}"));
                 fs::rename(&dst_path, &backup_path)
                     .map_err(|e| LitError::io(format!("remove {}: {e}", dst_path.display())))?;
                 journal.push(ApplyJournalEntry::Deleted {
                     dst: dst_path,
-                    backup: backup_path,
+                    backup: backup_path.clone(),
                 });
+                verify_entry_matches(
+                    &backup_path,
+                    expected_base,
+                    rel,
+                    "destination changed concurrently",
+                )?;
                 applied_lines.push(format!("D {}", rel.display()));
             }
         }
@@ -1315,19 +1340,33 @@ enum ApplyJournalEntry {
 pub fn execute_list() -> Result<SandboxResponse, LitError> {
     let repo_root = crate::core::find_repo_root()?;
     let base = sandbox_base(&repo_root);
+    let meta_dir = sandbox_meta_dir(&repo_root);
 
-    let mut entries = Vec::new();
+    let mut names = BTreeSet::new();
+    if meta_dir.exists() {
+        for entry in fs::read_dir(&meta_dir)
+            .map_err(|e| LitError::io(format!("failed to read sandbox metadata dir: {e}")))?
+        {
+            let entry = entry.map_err(|e| LitError::io(format!("failed to read entry: {e}")))?;
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if let Some(name) = fname.strip_suffix(".toml") {
+                if base.join(name).symlink_metadata().is_ok() {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
     if base.exists() {
         for entry in fs::read_dir(&base)
             .map_err(|e| LitError::io(format!("failed to read sandbox dir: {e}")))?
         {
             let entry = entry.map_err(|e| LitError::io(format!("failed to read entry: {e}")))?;
             if entry.path().join(SANDBOX_META).exists() {
-                entries.push(entry.file_name().to_string_lossy().to_string());
+                names.insert(entry.file_name().to_string_lossy().to_string());
             }
         }
     }
-    entries.sort();
+    let entries: Vec<String> = names.into_iter().collect();
 
     let message = if entries.is_empty() {
         "no sandboxes".into()
@@ -1351,15 +1390,7 @@ pub fn execute_list() -> Result<SandboxResponse, LitError> {
 pub fn execute_destroy(name: String) -> Result<SandboxResponse, LitError> {
     let repo_root = crate::core::find_repo_root()?;
     validate_sandbox_name(&name)?;
-    let sb_dir = sandbox_dir(&repo_root, &name);
-
-    if !sb_dir.join(SANDBOX_META).exists() {
-        return Err(LitError::general(format!(
-            "sandbox '{}' not found (expected at {})",
-            name,
-            sb_dir.display()
-        )));
-    }
+    let sb_dir = real_sandbox_dir(&repo_root, &name)?;
 
     fs::remove_dir_all(&sb_dir)
         .map_err(|e| LitError::io(format!("failed to remove sandbox: {e}")))?;
@@ -1419,7 +1450,9 @@ fn real_sandbox_dir(repo_root: &Path, name: &str) -> Result<PathBuf, LitError> {
             }
         }
     }
-    if !root.join(SANDBOX_META).exists() {
+    // Gate existence on authoritative `.lit/sandbox-meta/<name>.toml`, falling back
+    // to legacy `.sandbox.toml` when no authoritative record exists.
+    if !sandbox_auth_meta_path(repo_root, name).exists() && !root.join(SANDBOX_META).exists() {
         return Err(LitError::general(format!(
             "sandbox '{}' not found (expected at {})",
             name,
@@ -1460,7 +1493,7 @@ fn resolve_sandbox_source(repo_root: &Path, recorded_source: &str) -> Result<Pat
 
 fn is_forbidden_vcs_name(name: &std::ffi::OsStr) -> bool {
     let s = name.to_string_lossy();
-    s.eq_ignore_ascii_case(".lit") || s.eq_ignore_ascii_case(".git")
+    crate::core::trees::is_reserved_vcs_component(&s)
 }
 
 fn compute_three_way_diff(
@@ -1540,7 +1573,10 @@ fn collect_sandbox_snapshot(
             .path()
             .strip_prefix(sb_dir)
             .map_err(|e| LitError::io(format!("path strip error: {e}")))?;
-        if rel.as_os_str().is_empty() || rel == Path::new(SANDBOX_META) {
+        if rel.as_os_str().is_empty()
+            || rel == Path::new(SANDBOX_META)
+            || rel.starts_with(".lit-sandbox-tmp")
+        {
             continue;
         }
         if rel
@@ -1623,12 +1659,27 @@ fn collect_tree_snapshot(
 }
 
 fn open_regular_nofollow(path: &Path) -> Result<fs::File, LitError> {
+    let pre = path
+        .symlink_metadata()
+        .map_err(|e| LitError::io(format!("stat {}: {e}", path.display())))?;
+    if pre.file_type().is_symlink() || !pre.is_file() {
+        return Err(LitError::with_code(
+            ErrorCode::InvalidInput,
+            format!("expected regular file at '{}'", path.display()),
+        ));
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts
         .open(path)
@@ -2425,7 +2476,7 @@ fn execute_strict(
         "filesystem-isolation".into(),
         "network-deny".into(),
     ];
-    let mut unenforced = Vec::new();
+    let mut unenforced = vec!["pid-namespace-teardown".into()];
     if options.timeout_secs.is_some() {
         enforced.push("timeout".into());
     }
@@ -2588,7 +2639,10 @@ fn copy_tree(src: &Path, dst: &Path, repo_root: &Path) -> Result<(), LitError> {
             .strip_prefix(src)
             .map_err(|e| LitError::io(format!("path strip error: {e}")))?;
 
-        if rel.as_os_str().is_empty() || rel == Path::new(SANDBOX_META) {
+        if rel.as_os_str().is_empty()
+            || rel == Path::new(SANDBOX_META)
+            || rel.starts_with(".lit-sandbox-tmp")
+        {
             continue;
         }
 

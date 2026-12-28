@@ -32,8 +32,22 @@ pub fn execute(
 
     let local_store = ObjectStore::new(&repo_root);
 
-    // Check if branch exists on remote (lease snapshot for CAS)
-    let remote_has_branch = remote_repo.read_branch_ref(&branch).ok();
+    // Check if branch exists on remote (lease snapshot for CAS).
+    // Distinguish genuine "not found" from transport/auth/corruption errors.
+    let remote_has_branch = match remote_repo.read_branch_ref(&branch) {
+        Ok(hash) => Some(hash),
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            let is_missing = lower.contains("not found")
+                || lower.contains("http 404")
+                || lower.contains("does not exist");
+            if is_missing {
+                None
+            } else {
+                return Err(format!("Failed to query remote branch '{branch}': {err}").into());
+            }
+        }
+    };
 
     // Fast-forward check
     if let Some(ref remote_hash) = remote_has_branch {
@@ -110,7 +124,8 @@ pub fn execute(
     };
     remote_repo.update_ref_cas("heads", &branch, &local_hash, Some(&expected), force)?;
 
-    // Update local remote-tracking ref
+    // Update local remote-tracking ref under repository write lock
+    let _write_lock = super::transaction::lock_writes(&repo_root)?;
     crate::network::transport::update_remote_tracking_ref(
         &repo_root,
         &remote,
@@ -128,11 +143,12 @@ pub fn execute(
         format!("[new branch] -> {branch}")
     };
 
+    let safe_url = crate::network::endpoint::sanitize_url_for_audit(&remote_url);
     Ok(PushResponse {
         remote: remote.clone(),
         branch: branch.clone(),
         objects_transferred: transferred,
         updated: true,
-        message: format!("To {remote_url}\n  {range} {transferred} objects transferred"),
+        message: format!("To {safe_url}\n  {range} {transferred} objects transferred"),
     })
 }

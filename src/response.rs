@@ -228,6 +228,8 @@ pub struct CommitEntry {
 pub struct LogResponse {
     pub branch: Option<String>,
     pub commits: Vec<CommitEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oneline: bool,
 }
 
 impl CommandResponse for LogResponse {
@@ -240,6 +242,11 @@ impl CommandResponse for LogResponse {
         }
         let mut out = String::new();
         for entry in &self.commits {
+            if self.oneline {
+                let summary = entry.message.lines().next().unwrap_or("");
+                out.push_str(&format!("{} {}\n", entry.short_hash, summary));
+                continue;
+            }
             out.push_str(&format!("commit {}\n", entry.hash));
             if entry.is_head {
                 if let Some(branch) = &self.branch {
@@ -278,6 +285,8 @@ pub enum BranchResponse {
     Create { name: String },
     #[serde(rename = "delete")]
     Delete { name: String },
+    #[serde(rename = "rename")]
+    Rename { old_name: String, new_name: String },
 }
 
 impl CommandResponse for BranchResponse {
@@ -299,6 +308,9 @@ impl CommandResponse for BranchResponse {
             }
             BranchResponse::Create { name } => format!("Created branch '{}'\n", name),
             BranchResponse::Delete { name } => format!("Deleted branch '{}'\n", name),
+            BranchResponse::Rename { old_name, new_name } => {
+                format!("Renamed branch '{}' to '{}'\n", old_name, new_name)
+            }
         }
     }
 }

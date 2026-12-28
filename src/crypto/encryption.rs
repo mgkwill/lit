@@ -1,14 +1,9 @@
 #![allow(unused_assignments)]
 use super::key_state::{sync_directory, KeyState};
-/// Encryption Module - FIPS 140-3 Compliant AES-256-GCM
-/// Provides secure at-rest encryption for repository data
+/// At-rest AES-256-GCM encryption module.
 ///
-/// Standards Compliance:
-/// - FIPS 140-3 (ISO/IEC 19790:2012) - Cryptographic Module Validation
-/// - AES-256-GCM (FIPS 197, NIST SP 800-38D) - Authenticated Encryption
-/// - PBKDF2-HMAC-SHA512 (NIST SP 800-132) - Password-Based Key Derivation
-/// - DRBG (NIST SP 800-90A Rev. 1) - Deterministic Random Bit Generation
-/// - Key Management (NIST SP 800-57 Part 1 Rev. 5) - Cryptographic Key Management
+/// NOTE: OpenLit is NOT a FIPS-validated cryptographic module. It uses
+/// standard RustCrypto implementations of AES-256-GCM and PBKDF2-HMAC-SHA512.
 use aes_gcm::{
     aead::{Aead, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
@@ -45,6 +40,107 @@ lazy_static! {
     /// Scoped per-process DEK memoization cache (keyed by canonical key path,
     /// exact key-file SHA-256 + length, and SHA-256 credential digest).
     static ref DEK_CACHE: Mutex<HashMap<DekCacheKey, MemoizedDek>> = Mutex::new(HashMap::new());
+    /// Thread-safe in-process CLI passphrase override (replaces unsafe `std::env::set_var`).
+    static ref CLI_PASSPHRASE: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
+    /// Thread-safe in-process CLI passphrase file override.
+    static ref CLI_PASSPHRASE_FILE: Mutex<Option<String>> = Mutex::new(None);
+}
+
+/// RAII guard that stores CLI `--passphrase` / `--passphrase-file` values in memory
+/// without mutating process environment variables across threads.
+pub struct CliPassphraseGuard {
+    clear_passphrase: bool,
+    clear_passphrase_file: bool,
+}
+
+impl CliPassphraseGuard {
+    pub fn install(passphrase: Option<&str>, passphrase_file: Option<&str>) -> Self {
+        let mut clear_passphrase = false;
+        let mut clear_passphrase_file = false;
+        if let Some(p) = passphrase {
+            if let Ok(mut slot) = CLI_PASSPHRASE.lock() {
+                *slot = Some(Zeroizing::new(p.to_owned()));
+                clear_passphrase = true;
+            }
+        } else if let Some(f) = passphrase_file {
+            if let Ok(mut slot) = CLI_PASSPHRASE_FILE.lock() {
+                *slot = Some(f.to_owned());
+                clear_passphrase_file = true;
+            }
+        }
+        Self {
+            clear_passphrase,
+            clear_passphrase_file,
+        }
+    }
+}
+
+impl Drop for CliPassphraseGuard {
+    fn drop(&mut self) {
+        if self.clear_passphrase {
+            if let Ok(mut slot) = CLI_PASSPHRASE.lock() {
+                *slot = None;
+            }
+        }
+        if self.clear_passphrase_file {
+            if let Ok(mut slot) = CLI_PASSPHRASE_FILE.lock() {
+                *slot = None;
+            }
+        }
+    }
+}
+
+pub(crate) fn get_cli_passphrase() -> Option<Zeroizing<String>> {
+    CLI_PASSPHRASE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|s| Zeroizing::new((**s).clone())))
+}
+
+pub(crate) fn get_cli_passphrase_file() -> Option<String> {
+    CLI_PASSPHRASE_FILE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+}
+
+const MAX_PASSPHRASE_FILE_BYTES: u64 = 4096;
+
+/// Read a passphrase/secret file with bounded size, fatal error propagation,
+/// and a warning if group/world permissions (`0o077`) are set on Unix.
+pub(crate) fn read_passphrase_file(path: &Path, label: &str) -> Result<Zeroizing<String>, String> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| format!("Failed to open {label}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect {label}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            eprintln!(
+                "Warning: {label} '{}' is accessible by group or others (recommended mode 0600)",
+                path.display()
+            );
+        }
+    }
+    if meta.len() > MAX_PASSPHRASE_FILE_BYTES {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({MAX_PASSPHRASE_FILE_BYTES} bytes)"
+        ));
+    }
+    let mut raw = Zeroizing::new(String::new());
+    file.take(MAX_PASSPHRASE_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Failed to read {label}: {e}"))?;
+    if raw.len() as u64 > MAX_PASSPHRASE_FILE_BYTES {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({MAX_PASSPHRASE_FILE_BYTES} bytes)"
+        ));
+    }
+    let len = raw.trim_end_matches(['\r', '\n']).len();
+    raw.truncate(len);
+    Ok(raw)
 }
 
 /// Multi-recipient wrapped-DEK envelope magic header (v3).
@@ -70,6 +166,8 @@ struct MemoizedDek {
     salt: [u8; SALT_SIZE],
     #[zeroize(skip)]
     managed: bool,
+    #[zeroize(skip)]
+    expires_at: std::time::Instant,
 }
 
 /// RAII scope that clears memoized DEKs when dropped (e.g., at command exit).
@@ -139,9 +237,13 @@ fn lookup_memoized_dek(
     let sha = file_sha256(raw_bytes);
     let file_len = raw_bytes.len() as u64;
     let cred = credential_digest(passphrase);
+    let now = std::time::Instant::now();
     let mut cache = DEK_CACHE.lock().ok()?;
-    // Immediately evict stale entries for this path if the key file bytes changed.
-    cache.retain(|k, _| k.path != canonical || (k.file_len == file_len && k.file_sha256 == sha));
+    // Immediately evict expired entries and stale entries for this path if the key file changed.
+    cache.retain(|k, v| {
+        v.expires_at > now
+            && (k.path != canonical || (k.file_len == file_len && k.file_sha256 == sha))
+    });
     let key = DekCacheKey {
         path: canonical,
         file_len,
@@ -160,7 +262,16 @@ fn lookup_memoized_dek(
     })
 }
 
-fn store_memoized_dek(key_file: &Path, raw_bytes: &[u8], passphrase: &str, key: &EncryptionKey) {
+fn store_memoized_dek_with_ttl(
+    key_file: &Path,
+    raw_bytes: &[u8],
+    passphrase: &str,
+    key: &EncryptionKey,
+    ttl: Duration,
+) {
+    if ttl.is_zero() {
+        return;
+    }
     let managed = match key.origin {
         KeyOrigin::Managed | KeyOrigin::Fresh => true,
         KeyOrigin::Legacy(None) => false,
@@ -171,6 +282,7 @@ fn store_memoized_dek(key_file: &Path, raw_bytes: &[u8], passphrase: &str, key: 
     let sha = file_sha256(raw_bytes);
     let file_len = raw_bytes.len() as u64;
     let cred = credential_digest(passphrase);
+    let expires_at = std::time::Instant::now() + ttl;
     if let Ok(mut cache) = DEK_CACHE.lock() {
         cache
             .retain(|k, _| k.path != canonical || (k.file_len == file_len && k.file_sha256 == sha));
@@ -185,6 +297,7 @@ fn store_memoized_dek(key_file: &Path, raw_bytes: &[u8], passphrase: &str, key: 
                 key_bytes: key.key_bytes,
                 salt: key.salt,
                 managed,
+                expires_at,
             },
         );
     }
@@ -423,8 +536,13 @@ const PBKDF2_ITERATIONS: u32 = 600_000;
 /// Meets NIST SP 800-132 requirement for >= 128 bits
 const SALT_SIZE: usize = 16;
 
-/// Encrypted data header version
+/// Encrypted data header versions
 pub(crate) const ENCRYPTION_VERSION: u8 = 1;
+pub(crate) const ENCRYPTION_VERSION_V2: u8 = 2;
+
+pub(crate) fn is_encrypted_version_byte(byte: u8) -> bool {
+    byte == ENCRYPTION_VERSION || byte == ENCRYPTION_VERSION_V2
+}
 const MANAGED_KEY_VERSION: u8 = 2;
 const VERIFIER_SIZE: usize = 32;
 
@@ -556,6 +674,11 @@ impl EncryptionKey {
 
     /// Authenticate a passphrase against the stored key verifier or v3 multi-recipient envelope.
     pub fn load(key_file: &Path, passphrase: &str) -> Result<Self, String> {
+        Self::load_with_ttl(key_file, passphrase, DEFAULT_CACHE_TIMEOUT)
+    }
+
+    /// Authenticate a passphrase and memoize the derived DEK for at most `ttl`.
+    pub fn load_with_ttl(key_file: &Path, passphrase: &str, ttl: Duration) -> Result<Self, String> {
         reject_key_symlink(key_file)?;
         let data =
             fs::read(key_file).map_err(|e| format!("Failed to read encryption key file: {e}"))?;
@@ -612,7 +735,7 @@ impl EncryptionKey {
             let authenticated = matched.is_some();
             attempt.finish(authenticated)?;
             let key = matched.ok_or_else(|| "Invalid passphrase".to_string())?;
-            store_memoized_dek(key_file, &data, passphrase, &key);
+            store_memoized_dek_with_ttl(key_file, &data, passphrase, &key, ttl);
             return Ok(key);
         }
 
@@ -653,7 +776,7 @@ impl EncryptionKey {
             } else {
                 KeyOrigin::Legacy(None)
             };
-            store_memoized_dek(key_file, &data, passphrase, &key);
+            store_memoized_dek_with_ttl(key_file, &data, passphrase, &key, ttl);
         } else {
             // Salt-only keys can only prove authentication by decrypting
             // ciphertext. Consume the attempt until AEAD verifies it.
@@ -923,6 +1046,77 @@ impl EncryptionEngine {
         Ok(output)
     }
 
+    /// Encrypt data with authenticated encryption and domain-separated AAD (v2 format).
+    ///
+    /// Format: `[version=2: 1 byte][nonce: 12 bytes][ciphertext + auth tag]`
+    #[allow(deprecated)]
+    pub fn encrypt_with_aad(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+        self.budget
+            .as_ref()
+            .ok_or("Legacy key has no lifetime usage ledger. Run 'lit rotate-key' before writing.")?
+            .consume()?;
+
+        use aes_gcm::aead::rand_core::RngCore;
+        let mut nonce_bytes = [0u8; NONCE_SIZE];
+        OsRng
+            .try_fill_bytes(&mut nonce_bytes)
+            .map_err(|e| format!("Could not generate encryption nonce: {e}"))?;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|e| format!("Encryption failed: {}", e))?;
+
+        let mut output = Vec::with_capacity(1 + NONCE_SIZE + ciphertext.len());
+        output.push(ENCRYPTION_VERSION_V2);
+        output.extend_from_slice(&nonce_bytes);
+        output.extend_from_slice(&ciphertext);
+        Ok(output)
+    }
+
+    /// Decrypt data with authentication verification (accepts v1 without AAD and v2 with `aad`).
+    #[allow(deprecated)]
+    pub fn decrypt_with_aad(&self, encrypted: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+        if encrypted.len() < 1 + NONCE_SIZE {
+            return Err("Invalid encrypted data: too short".to_string());
+        }
+        let version = encrypted[0];
+        let nonce = Nonce::from_slice(&encrypted[1..1 + NONCE_SIZE]);
+        let ciphertext = &encrypted[1 + NONCE_SIZE..];
+        let plaintext = match version {
+            ENCRYPTION_VERSION_V2 => self
+                .cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad,
+                    },
+                )
+                .map_err(|e| format!("Decryption failed (possible tampering): {}", e))?,
+            ENCRYPTION_VERSION => self
+                .cipher
+                .decrypt(nonce, ciphertext)
+                .map_err(|e| format!("Decryption failed (possible tampering): {}", e))?,
+            other => return Err(format!("Unsupported encryption version: {other}")),
+        };
+        let mut legacy = self
+            .legacy_attempt
+            .lock()
+            .map_err(|_| "Legacy authentication lock poisoned")?;
+        if let Some(attempt) = legacy.as_ref() {
+            attempt.clear_attempts()?;
+            *legacy = None;
+        }
+        Ok(plaintext)
+    }
+
     /// Decrypt data with authentication verification
     #[allow(deprecated)]
     pub fn decrypt(&self, encrypted: &[u8]) -> Result<Vec<u8>, String> {
@@ -1027,26 +1221,39 @@ pub(crate) fn get_passphrase_non_interactive(
     repo_path: &str,
     config: &EncryptionConfig,
 ) -> Option<Zeroizing<String>> {
-    // 1. Check LIT_PASSPHRASE env var
+    // 1. Check in-process CLI --passphrase override
+    if let Some(pass) = get_cli_passphrase() {
+        if !pass.is_empty() {
+            return Some(pass);
+        }
+    }
+
+    // 2. Check LIT_PASSPHRASE env var
     if let Ok(pass) = std::env::var("LIT_PASSPHRASE") {
         if !pass.is_empty() {
             return Some(Zeroizing::new(pass));
         }
     }
 
-    // 2. Check LIT_PASSPHRASE_FILE env var
-    if let Ok(path) = std::env::var("LIT_PASSPHRASE_FILE") {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let mut pass = Zeroizing::new(raw);
-            let len = pass.trim_end_matches(['\r', '\n']).len();
-            pass.truncate(len);
+    // 3. Check in-process CLI --passphrase-file override
+    if let Some(path) = get_cli_passphrase_file() {
+        if let Ok(pass) = read_passphrase_file(Path::new(&path), "passphrase file") {
             if !pass.is_empty() {
                 return Some(pass);
             }
         }
     }
 
-    // 3. Check cache
+    // 4. Check LIT_PASSPHRASE_FILE env var
+    if let Ok(path) = std::env::var("LIT_PASSPHRASE_FILE") {
+        if let Ok(pass) = read_passphrase_file(Path::new(&path), "LIT_PASSPHRASE_FILE") {
+            if !pass.is_empty() {
+                return Some(pass);
+            }
+        }
+    }
+
+    // 5. Check cache
     if config.cache_timeout_secs > 0 {
         if let Some(cached) = get_cached_passphrase(repo_path) {
             return Some(cached);
@@ -1066,7 +1273,25 @@ pub fn prompt_for_passphrase(
     config: &EncryptionConfig,
     prompt_text: &str,
 ) -> Result<Zeroizing<String>, String> {
-    // Try non-interactive sources first
+    // Try non-interactive sources first (propagate fatal file-read errors if configured).
+    if let Some(path) = get_cli_passphrase_file() {
+        let pass = read_passphrase_file(Path::new(&path), "passphrase file")?;
+        if !pass.is_empty() {
+            return Ok(pass);
+        }
+    }
+    if let Ok(path) = std::env::var("LIT_PASSPHRASE_FILE") {
+        if get_cli_passphrase().is_none()
+            && std::env::var("LIT_PASSPHRASE")
+                .ok()
+                .is_none_or(|p| p.is_empty())
+        {
+            let pass = read_passphrase_file(Path::new(&path), "LIT_PASSPHRASE_FILE")?;
+            if !pass.is_empty() {
+                return Ok(pass);
+            }
+        }
+    }
     if let Some(pass) = get_passphrase_non_interactive(repo_path, config) {
         return Ok(pass);
     }
@@ -1118,6 +1343,14 @@ pub(crate) fn validate_passphrase_strength(passphrase: &str) -> Result<(), Strin
 ///
 /// Priority: LIT_PASSPHRASE env > LIT_PASSPHRASE_FILE > interactive prompt (with confirmation).
 pub fn prompt_for_passphrase_confirmation(prompt_text: &str) -> Result<Zeroizing<String>, String> {
+    // Check in-process CLI --passphrase override
+    if let Some(pass) = get_cli_passphrase() {
+        if !pass.is_empty() {
+            validate_passphrase_strength(&pass)?;
+            return Ok(pass);
+        }
+    }
+
     // Check LIT_PASSPHRASE env var (wrap immediately so rejected values are zeroized on drop)
     if let Ok(raw) = std::env::var("LIT_PASSPHRASE") {
         let pass = Zeroizing::new(raw);
@@ -1127,16 +1360,21 @@ pub fn prompt_for_passphrase_confirmation(prompt_text: &str) -> Result<Zeroizing
         }
     }
 
+    // Check in-process CLI --passphrase-file override
+    if let Some(path) = get_cli_passphrase_file() {
+        let pass = read_passphrase_file(Path::new(&path), "passphrase file")?;
+        if !pass.is_empty() {
+            validate_passphrase_strength(&pass)?;
+            return Ok(pass);
+        }
+    }
+
     // Check LIT_PASSPHRASE_FILE env var
     if let Ok(path) = std::env::var("LIT_PASSPHRASE_FILE") {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let mut pass = Zeroizing::new(raw);
-            let len = pass.trim_end_matches(['\r', '\n']).len();
-            pass.truncate(len);
-            if !pass.is_empty() {
-                validate_passphrase_strength(&pass)?;
-                return Ok(pass);
-            }
+        let pass = read_passphrase_file(Path::new(&path), "LIT_PASSPHRASE_FILE")?;
+        if !pass.is_empty() {
+            validate_passphrase_strength(&pass)?;
+            return Ok(pass);
         }
     }
 
@@ -1162,12 +1400,7 @@ pub fn prompt_for_passphrase_confirmation(prompt_text: &str) -> Result<Zeroizing
 
 pub(crate) fn prompt_for_new_passphrase() -> Result<Zeroizing<String>, String> {
     if let Some(path) = std::env::var_os("LIT_NEW_PASSPHRASE_FILE") {
-        let mut passphrase = Zeroizing::new(
-            fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read new passphrase file: {e}"))?,
-        );
-        let length = passphrase.trim_end_matches(['\r', '\n']).len();
-        passphrase.truncate(length);
+        let passphrase = read_passphrase_file(Path::new(&path), "new passphrase file")?;
         validate_passphrase_strength(&passphrase)?;
         return Ok(passphrase);
     }
@@ -1314,7 +1547,8 @@ impl EncryptionManager {
         passphrase: &str,
     ) -> Result<Self, String> {
         let path = shellexpand::tilde(&config.key_file);
-        let key = EncryptionKey::load(Path::new(path.as_ref()), passphrase)?;
+        let ttl = Duration::from_secs(config.cache_timeout_secs);
+        let key = EncryptionKey::load_with_ttl(Path::new(path.as_ref()), passphrase, ttl)?;
         Self::from_key(config, &key)
     }
 
@@ -1339,15 +1573,16 @@ impl EncryptionManager {
         let key_file = Path::new(expanded.as_ref());
 
         // Load or create encryption key
+        let ttl = Duration::from_secs(self.config.cache_timeout_secs);
         let key = if key_file.exists() {
-            EncryptionKey::load(key_file, passphrase)?
+            EncryptionKey::load_with_ttl(key_file, passphrase, ttl)?
         } else {
             let key = EncryptionKey::from_passphrase(passphrase, &EncryptionKey::generate_salt())?;
             if key.write_verifier(key_file, false)? {
                 key
             } else {
                 // Another repository sharing this key path initialized it first.
-                EncryptionKey::load(key_file, passphrase)?
+                EncryptionKey::load_with_ttl(key_file, passphrase, ttl)?
             }
         };
 
@@ -1412,6 +1647,34 @@ impl EncryptionManager {
 
         match &self.engine {
             Some(engine) => engine.decrypt(encrypted),
+            None => Err(
+                "Encryption not initialized. Call initialize() with passphrase first.".to_string(),
+            ),
+        }
+    }
+
+    /// Encrypt data with domain-separated AAD (v2 format) if encryption is enabled.
+    pub fn encrypt_with_aad(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+        if !self.config.enabled {
+            return Ok(plaintext.to_vec());
+        }
+
+        match &self.engine {
+            Some(engine) => engine.encrypt_with_aad(plaintext, aad),
+            None => Err(
+                "Encryption not initialized. Call initialize() with passphrase first.".to_string(),
+            ),
+        }
+    }
+
+    /// Decrypt data with domain-separated AAD (accepting v1 without AAD and v2 with `aad`).
+    pub fn decrypt_with_aad(&self, encrypted: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+        if !self.config.enabled {
+            return Ok(encrypted.to_vec());
+        }
+
+        match &self.engine {
+            Some(engine) => engine.decrypt_with_aad(encrypted, aad),
             None => Err(
                 "Encryption not initialized. Call initialize() with passphrase first.".to_string(),
             ),

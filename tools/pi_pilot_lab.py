@@ -319,7 +319,7 @@ class Lab:
                     value = json.load(error)
                 if error.code not in (429, 503) or value.get("retryable") is not True or time.monotonic() >= deadline:
                     raise PilotError(f"{route} returned HTTP {error.code} ({value.get('error')})") from None
-            except (URLError, TimeoutError, ConnectionError, HTTPException) as error:
+            except (URLError, TimeoutError, ConnectionError, HTTPException, ValueError, OSError) as error:
                 if (isinstance(getattr(error, "reason", error), ssl.SSLCertVerificationError)
                         or time.monotonic() >= deadline):
                     raise
@@ -460,7 +460,7 @@ class Lab:
                 result = self.admin("health", seconds=0)
                 if result["last_error"] is None and time.time() - result.get("last_cycle", 0) < 30:
                     return True
-            except (PilotError, URLError, TimeoutError):
+            except (PilotError, URLError, TimeoutError, ConnectionError, HTTPException):
                 pass
             time.sleep(2)
         raise PilotError("broker health did not recover")

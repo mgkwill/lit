@@ -188,10 +188,7 @@ def exercise_encryption(root, candidate, packed):
         path.write_text(text)
     old = {"LIT_PASSPHRASE_FILE": str(old_file)}
     rotate = dict(old, LIT_NEW_PASSPHRASE_FILE=str(new_file))
-    invoke(candidate, source, "init")
-    (source / ".lit/encryption.toml").write_text(
-        'enabled = true\nkey_file = ".lit/keys/fixture.key"\nfips_mode = true\n'
-    )
+    invoke(candidate, source, "init", "--encrypt", credentials=old)
     original_tip = seed(candidate, source, credentials=old)
     original_history = history(candidate, source, old)
     assert original_history == [original_tip], original_history

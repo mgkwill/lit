@@ -1,7 +1,8 @@
 use crate::core::merge::{find_merge_base, MergeStrategy};
 use crate::core::trees::{build_tree_from_index, collect_tree_entries_with_gitlinks};
 use crate::core::{
-    find_repo_root, get_current_branch, read_head, read_ref, Commit, Object, ObjectHash, TreeEntry,
+    find_repo_root, get_current_branch, read_head_state, read_ref, Commit, HeadState, Object,
+    ObjectHash, TreeEntry,
 };
 use crate::errors::LitError;
 use crate::response::PullResponse;
@@ -24,7 +25,10 @@ pub fn execute(remote: String, branch: String) -> Result<PullResponse, LitError>
     super::remote::validate_ref(&current)?;
     let (fetch, git) = super::fetch::fetch_from(&root, remote.clone(), Some(branch.clone()))?;
 
-    let local = read_head(&root).ok();
+    let local = match read_head_state(&root)? {
+        HeadState::Unborn { .. } => None,
+        HeadState::Attached { target, .. } | HeadState::Detached { target } => Some(target),
+    };
     let incoming = read_ref(&root, &format!("remotes/{remote}/{branch}"))?;
     let store = ObjectStore::new(&root);
     let new = ObjectHash::from_hex(incoming.clone());
@@ -187,12 +191,24 @@ fn merge_with_gitlinks(
                 }
             }
             (Some(oe), None) => {
-                if b != Some(oe.hash.as_str()) {
+                if b.is_some() && b != Some(oe.hash.as_str()) {
+                    return Err(format!(
+                        "Git pull has submodule modify/delete conflict at '{path}'. Fetch and resolve explicitly."
+                    )
+                    .into());
+                }
+                if b.is_none() {
                     final_links.insert(path, oe.clone());
                 }
             }
             (None, Some(te)) => {
-                if b != Some(te.hash.as_str()) {
+                if b.is_some() && b != Some(te.hash.as_str()) {
+                    return Err(format!(
+                        "Git pull has submodule delete/modify conflict at '{path}'. Fetch and resolve explicitly."
+                    )
+                    .into());
+                }
+                if b.is_none() {
                     final_links.insert(path, te.clone());
                 }
             }
@@ -203,12 +219,20 @@ fn merge_with_gitlinks(
     let Object::Tree(reg_tree) = store.read(&merged_regular_tree)? else {
         return Err("Merged tree object missing".into());
     };
-    let mut combined: Vec<(String, String, String)> =
-        collect_tree_entries_with_gitlinks(&reg_tree, store, "")?
-            .into_iter()
-            .filter(|(p, e)| e.mode != "160000" && !final_links.contains_key(p))
-            .map(|(p, e)| (p, e.hash.to_string(), e.mode))
-            .collect();
+    let regular_entries = collect_tree_entries_with_gitlinks(&reg_tree, store, "")?;
+    for (p, e) in &regular_entries {
+        if e.mode != "160000" && final_links.contains_key(p) {
+            return Err(format!(
+                "Git pull has file-vs-submodule conflict at '{p}'. Fetch and resolve explicitly."
+            )
+            .into());
+        }
+    }
+    let mut combined: Vec<(String, String, String)> = regular_entries
+        .into_iter()
+        .filter(|(p, e)| e.mode != "160000" && !final_links.contains_key(p))
+        .map(|(p, e)| (p, e.hash.to_string(), e.mode))
+        .collect();
     for (p, e) in final_links {
         combined.push((p, e.hash.to_string(), "160000".to_string()));
     }
