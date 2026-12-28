@@ -486,8 +486,39 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
     );
     assert!(!body.contains(repo_b.path().to_str().unwrap()));
 
+    let ws_req = json!({
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": {"name": "lit_workspace", "arguments": {"action": "create", "repo": "alpha"}}
+    });
+    let (_, _, body) = http_request(
+        port,
+        "POST",
+        "/mcp/v2",
+        &ws_req.to_string(),
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(
+            parsed["result"]["isError"], true,
+            "lit_workspace create should fail"
+        );
+        assert_eq!(
+            parsed["result"]["structuredContent"]["error"]["code"],
+            "INVALID_INPUT"
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        assert!(
+            parsed["result"].is_null(),
+            "expected JSON-RPC error on unsupported platform: {body}"
+        );
+        assert_eq!(parsed["error"]["code"], -32602);
+    }
+
     for forbidden in [
-        json!({"name": "lit_workspace", "arguments": {"action": "create", "repo": "alpha"}}),
         json!({"name": "lit_sandbox", "arguments": {"action": "run", "repo": "alpha"}}),
         json!({"name": "lit_remote", "arguments": {"action": "add", "name": "evil", "url": "file:///etc/passwd", "repo": "alpha"}}),
         json!({"name": "lit_remote", "arguments": {"action": "add", "name": "rel", "url": "../other-repo", "repo": "alpha"}}),

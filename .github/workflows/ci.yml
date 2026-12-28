@@ -153,7 +153,7 @@ jobs:
           python -B tests/authenticated_git_remote_regression.py target/release/lit
           python -B tests/workspace_regression.py target/release/lit
           python -B tests/docs_smoke.py target/release/lit
-          python -B tests/repository_migration_regression.py
+          python -B tests/repository_migration_regression.py target/release/lit
 
       - name: Run remote transport regression suite
         if: runner.os == 'Linux'
