@@ -49,9 +49,10 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+          rustup default stable
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -168,9 +169,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+          rustup default stable
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -208,9 +210,14 @@ jobs:
         run: |
           bin="target/${{ matrix.target }}/release/lit"
           file "$bin"
-          if ldd "$bin" >/dev/null 2>&1; then
-            echo "Expected a statically linked binary, but ldd succeeded:" >&2
-            ldd "$bin" >&2
+          if readelf -l "$bin" | grep -q 'INTERP'; then
+            echo "Expected a statically linked binary, but PT_INTERP is present:" >&2
+            readelf -l "$bin" >&2
+            exit 1
+          fi
+          if readelf -d "$bin" | grep -q '(NEEDED)'; then
+            echo "Expected a statically linked binary, but DT_NEEDED entries are present:" >&2
+            readelf -d "$bin" >&2
             exit 1
           fi
           python -B tests/docs_smoke.py "$bin"

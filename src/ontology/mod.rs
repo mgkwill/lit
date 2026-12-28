@@ -1669,12 +1669,15 @@ pub fn generate_schemas() -> serde_json::Value {
 /// Returns `None` if the command is not found.
 pub fn generate_command_schema(command_id: &str) -> Option<serde_json::Value> {
     let ont = get_ontology();
+    let defs = generate_schemas()["$defs"].clone();
     ont.commands.iter().find(|c| c.id == command_id).map(|cmd| {
+        let slug = cmd.id.replace(' ', "-");
         serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$id": format!("https://lit-vcs.dev/schema/v1/commands/{}", cmd.id),
+            "$id": format!("https://lit-vcs.dev/schema/v1/commands/{slug}"),
             "title": format!("lit {}", cmd.name),
             "description": cmd.description,
+            "$defs": defs,
             "input": command_input_schema(cmd),
             "returns": cmd.returns,
             "idempotent": cmd.idempotent,

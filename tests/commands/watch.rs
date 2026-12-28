@@ -17,18 +17,35 @@ fn init_test_repo() -> TempDir {
 
 #[test]
 fn test_watch_starts_polling() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
     let temp = init_test_repo();
-    let _cwd = super::test_helpers::CwdGuard::new(temp.path());
+    let repo_path = temp.path().to_path_buf();
 
     // Create a file so the watcher has something to scan
-    fs::write(temp.path().join("watched.txt"), "content").unwrap();
+    fs::write(repo_path.join("watched.txt"), "content").unwrap();
 
-    let handle = std::thread::spawn(|| lit::commands::watch::execute(500, None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        lit::commands::watch::execute_in_with_options(
+            &repo_path,
+            50,
+            None,
+            false,
+            Some(&stop_worker),
+        )
+    });
 
-    std::thread::sleep(std::time::Duration::from_millis(300));
-
+    std::thread::sleep(std::time::Duration::from_millis(120));
     assert!(
         !handle.is_finished(),
-        "Watch should still be running (infinite loop)"
+        "Watch should still be running until stop is signaled"
     );
+    stop.store(true, Ordering::Relaxed);
+    let (resp, _events) = handle.join().expect("watch thread panicked").unwrap();
+    assert_eq!(resp.events_emitted, 0);
 }

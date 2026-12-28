@@ -1,4 +1,4 @@
-use crate::core::{find_repo_root, read_head, read_ref, write_ref, Object, ObjectHash, Tag};
+use crate::core::{find_repo_root, write_ref, Object, ObjectHash, Tag};
 use crate::crypto::signatures::{AllowedSigners, SignatureStatus};
 use crate::response::TagResponse;
 use crate::storage::ObjectStore;
@@ -54,7 +54,13 @@ pub fn execute_with_options(
         ));
     }
 
-    if verify && !delete {
+    if verify && delete {
+        return Err(crate::errors::LitError::with_code(
+            crate::errors::ErrorCode::InvalidInput,
+            "Cannot combine --verify and --delete",
+        ));
+    }
+    if verify {
         return verify_tag(&repo_root, &tag_name, allowed_signers.as_deref());
     }
     let _guard = super::transaction::lock_writes(&repo_root)?;
@@ -86,22 +92,14 @@ fn resolve_target(
     commit: Option<String>,
 ) -> Result<String, crate::errors::LitError> {
     match commit {
-        Some(rev) => read_ref(repo_root, &format!("heads/{}", rev))
-            .or_else(|_| read_ref(repo_root, &format!("tags/{}", rev)))
-            .or_else(|_| {
-                if ObjectHash::is_full_hex(&rev) {
-                    let hash = ObjectHash::from_hex(rev.clone());
-                    let store = ObjectStore::new(repo_root);
-                    match store.read_verified(&hash) {
-                        Ok(Object::Commit(_)) => Ok(rev),
-                        Ok(_) => Err(format!("Object '{}' is not a commit", rev).into()),
-                        Err(e) => Err(format!("Cannot resolve commit '{}': {}", rev, e).into()),
-                    }
-                } else {
-                    Err(format!("Cannot resolve '{}' to a commit", rev).into())
-                }
-            }),
-        None => Ok(read_head(repo_root)?),
+        Some(rev) => Ok(crate::core::revparse::resolve_commit(repo_root, &rev)?.to_string()),
+        None => match crate::core::refs::read_head_state(repo_root)? {
+            crate::core::refs::HeadState::Attached { target, .. }
+            | crate::core::refs::HeadState::Detached { target } => Ok(target),
+            crate::core::refs::HeadState::Unborn { branch } => {
+                Err(format!("Branch '{branch}' does not have any commits yet").into())
+            }
+        },
     }
 }
 

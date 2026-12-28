@@ -13,7 +13,7 @@ use crate::response::McpServeResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 #[cfg(test)]
@@ -429,14 +429,31 @@ pub fn execute_stdio() -> Result<McpServeResponse, LitError> {
 pub fn execute_stdio_with_options(repos: Vec<String>) -> Result<McpServeResponse, LitError> {
     let registry = RepoRegistry::from_specs_optional(&repos)?;
     let stdin = io::stdin();
+    let mut reader = io::BufReader::new(stdin.lock());
     let mut stdout = io::stdout().lock();
     let mut active_mode = ProtocolMode::Legacy2024;
 
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| LitError::io(format!("Read MCP request: {e}")))?;
+    loop {
+        let line = match super::transport_server::read_bounded_line(
+            &mut reader,
+            super::transport_server::MAX_DAEMON_LINE_BYTES,
+        ) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let err = rpc_error(-32600, "Request frame too large");
+                let json = serde_json::to_string(&err).map_err(|e| e.to_string())?;
+                writeln!(stdout, "{json}")
+                    .and_then(|_| stdout.flush())
+                    .map_err(|e| LitError::io(format!("Write MCP response: {e}")))?;
+                break;
+            }
+            Err(e) => return Err(LitError::io(format!("Read MCP request: {e}"))),
+        };
         if line.trim().is_empty() {
             continue;
         }
+        crate::crypto::encryption::clear_dek_cache();
         let (response, new_mode) =
             process_message_with_context(&line, active_mode, &registry, None, &[]);
         if let Some(mode) = new_mode {
@@ -467,6 +484,14 @@ pub fn execute_http_with_options(
     repos: Vec<String>,
     allowed_origins: Vec<String>,
 ) -> Result<McpServeResponse, LitError> {
+    if let Some(ref t) = token {
+        if t.trim().is_empty() {
+            return Err(LitError::with_code(
+                ErrorCode::InvalidInput,
+                "MCP bearer token must not be empty or whitespace",
+            ));
+        }
+    }
     let registry = RepoRegistry::from_specs_optional(&repos)?;
     let origins = normalize_allowed_origins(&allowed_origins)?;
     let bind_addr = format!("127.0.0.1:{}", port);
@@ -594,6 +619,17 @@ fn serve_mcp_loop(
                 );
                 continue;
             }
+        }
+
+        // Host validation (DNS rebinding defense)
+        if !super::serve::validate_host_request(&request, "127.0.0.1") {
+            respond_json(
+                request,
+                403,
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Host header not allowed"}}"#,
+                None,
+            );
+            continue;
         }
 
         // Origin validation (defends against cross-site browser POSTs & DNS rebinding)
@@ -857,6 +893,16 @@ fn handle_http_dispatch(
         return;
     }
 
+    if !matches!(path.as_str(), "/" | "/mcp" | MCP_V2_PATH | "/mcp/v2/") {
+        respond_json(
+            request,
+            404,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Not found"}}"#,
+            None,
+        );
+        return;
+    }
+
     // Strictly bounded body read (handles chunked encoding + never swallows read errors)
     let body = match read_bounded_body(&mut request, MAX_BODY_SIZE) {
         Ok(b) => b,
@@ -885,7 +931,8 @@ fn handle_http_dispatch(
         Ok(req) => req,
         Err(err_resp) => {
             let json = serde_json::to_string(&err_resp).unwrap_or_default();
-            respond_json(request, 200, &json, None);
+            let status = if is_v2_path { 400 } else { 200 };
+            respond_json(request, status, &json, None);
             return;
         }
     };
@@ -933,11 +980,11 @@ fn handle_http_dispatch(
     let (mode, effective_session_id) = if is_initialize {
         if is_v2_path {
             if let Some(ver) = requested_version {
-                if ver != PROTOCOL_V2 {
+                if ver < PROTOCOL_V2 {
                     let err = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": rpc.id,
-                        "error": {"code": -32602, "message": format!("Endpoint {MCP_V2_PATH} requires protocolVersion {PROTOCOL_V2}")}
+                        "error": {"code": -32602, "message": format!("Endpoint {MCP_V2_PATH} requires protocolVersion {PROTOCOL_V2} or newer")}
                     })
                     .to_string();
                     respond_json(request, 400, &err, None);
@@ -1010,12 +1057,16 @@ fn handle_http_dispatch(
             let rejected = match err {
                 mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j) => j,
             };
-            let resp = Response::from_string(
-                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Execution pool saturated"}}"#,
-            )
-            .with_status_code(StatusCode(503))
-            .with_header(json_content_type())
-            .with_header(Header::from_bytes("Retry-After", "1").unwrap());
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": rejected.rpc.id,
+                "error": {"code": -32000, "message": "Execution pool saturated"}
+            })
+            .to_string();
+            let resp = Response::from_string(body)
+                .with_status_code(StatusCode(503))
+                .with_header(json_content_type())
+                .with_header(Header::from_bytes("Retry-After", "1").unwrap());
             let _ = rejected.request.respond(resp);
         }
         return;
@@ -1049,14 +1100,16 @@ fn try_acquire_sse_slot(active: &AtomicUsize, limit: usize) -> bool {
 
 fn run_tool_job(job: ToolJob) {
     if job.shared.shutdown.load(Ordering::SeqCst) || shutdown_signal_received() {
-        respond_json(
-            job.request,
-            503,
-            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Server shutting down"}}"#,
-            job.session_id.as_deref(),
-        );
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": job.rpc.id,
+            "error": {"code": -32000, "message": "Server shutting down"}
+        })
+        .to_string();
+        respond_json(job.request, 503, &body, job.session_id.as_deref());
         return;
     }
+    crate::crypto::encryption::clear_dek_cache();
     let secrets: Vec<&str> = job.shared.token.as_deref().into_iter().collect();
     let response = handle_mcp_method_with_cancel(
         &job.rpc,
@@ -1131,7 +1184,7 @@ fn rpc_error(code: i64, message: &str) -> JsonRpcResponse {
 }
 
 fn sanitize_mcp_error(e: &LitError, registry: &RepoRegistry, secrets: &[&str]) -> String {
-    let mut msg = sanitize_error_message(e.user_message(), None, secrets);
+    let mut msg = sanitize_error_message(&e.user_message(), None, secrets);
     for root in registry.all_roots() {
         msg = sanitize_error_message(&msg, Some(&root), &[]);
     }
@@ -1198,11 +1251,29 @@ fn handle_mcp_method_with_cancel(
         }
 
         "tools/call" => {
-            let tool_name = req
-                .params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let Some(tool_name) = req.params.get("name").and_then(|v| v.as_str()) else {
+                if mode == ProtocolMode::Streamable2025 {
+                    return JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: req.id.clone(),
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32602,
+                            message: "Missing or invalid tool name".into(),
+                            data: None,
+                        }),
+                    };
+                }
+                return JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: req.id.clone(),
+                    result: Some(serde_json::json!({
+                        "content": [{"type": "text", "text": "Unknown tool: "}],
+                        "isError": true
+                    })),
+                    error: None,
+                };
+            };
             let arguments = req
                 .params
                 .get("arguments")
@@ -1237,6 +1308,20 @@ fn handle_mcp_method_with_cancel(
                 }
                 Err(e) => {
                     let safe_msg = sanitize_mcp_error(&e, registry, secrets);
+                    if mode == ProtocolMode::Streamable2025
+                        && safe_msg.starts_with("Unknown tool: ")
+                    {
+                        return JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id: req.id.clone(),
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: -32602,
+                                message: safe_msg,
+                                data: None,
+                            }),
+                        };
+                    }
                     let mut payload = serde_json::json!({
                         "content": [{
                             "type": "text",
@@ -1485,7 +1570,7 @@ fn legacy_tool_defs() -> &'static [(&'static str, &'static str, &'static str)] {
         (
             "lit_clone",
             "clone",
-            "Clone a repository into a new directory",
+            "Disabled over MCP; clone outside MCP and authorize with --repo",
         ),
         (
             "lit_search",
@@ -1502,7 +1587,11 @@ fn legacy_tool_defs() -> &'static [(&'static str, &'static str, &'static str)] {
             "gc",
             "Garbage collection — pack loose objects into pack files",
         ),
-        ("lit_init", "init", "Initialize a new Lit repository"),
+        (
+            "lit_init",
+            "init",
+            "Disabled over MCP; authorize an existing repository with --repo",
+        ),
         (
             "lit_config",
             "config",
@@ -1525,6 +1614,10 @@ fn get_mcp_tools(mode: ProtocolMode) -> Vec<McpTool> {
     let ont = ontology::get_ontology();
     let mut tools: Vec<McpTool> = legacy_tool_defs()
         .iter()
+        .filter(|(tool_name, _, _)| {
+            mode == ProtocolMode::Legacy2024
+                || !matches!(*tool_name, "lit_init" | "lit_clone")
+        })
         .map(|(tool_name, cmd_id, description)| {
             let mut properties = serde_json::Map::new();
             let mut required = Vec::new();
@@ -1619,6 +1712,7 @@ fn extended_v2_tools(ont: &ontology::LitOntology) -> Vec<McpTool> {
         "description": "Authorized logical repository ID"
     });
     vec![
+        #[cfg(not(windows))]
         McpTool {
             name: "lit_workspace".into(),
             description: "Inspect the pinned base and HEAD of an agent workspace (arbitrary filesystem destination creation is disabled over MCP)".into(),
@@ -1772,7 +1866,6 @@ fn reject_local_filesystem_url(url: &str) -> Result<(), LitError> {
 const ALLOWED_CONFIG_SET_KEYS: &[&str] = &[
     "core.default_branch",
     "core.default_output",
-    "agent.auto_sign",
     "merge.default_strategy",
     "merge.auto_resolve",
     "performance.parallel_io",
@@ -2092,7 +2185,14 @@ fn dispatch_tool_in_ctx(
                 cmd_args.push(format!("--author={author}"));
             }
             if let Some(metadata) = args.get("metadata") {
-                cmd_args.push(format!("--metadata={metadata}"));
+                if metadata.is_object() {
+                    cmd_args.push(format!("--metadata={metadata}"));
+                } else if !metadata.is_null() {
+                    return Err(LitError::with_code(
+                        ErrorCode::InvalidInput,
+                        "'metadata' must be a JSON object or null",
+                    ));
+                }
             }
             run(&cmd_args, None)
         }
@@ -2105,21 +2205,17 @@ fn dispatch_tool_in_ctx(
             run(&cmd_args, None)
         }
         "lit_verify" => run(&["verify".into()], None),
-        "lit_init" => {
-            if args.get("path").and_then(|v| v.as_str()).is_some() {
+        "lit_init" => Err(LitError::with_code(
+            ErrorCode::InvalidInput,
+            "lit_init is disabled over MCP; authorize an existing repository with --repo",
+        )),
+        "lit_tag" => {
+            if args.get("sign").and_then(|v| v.as_bool()).unwrap_or(false) {
                 return Err(LitError::with_code(
                     ErrorCode::InvalidInput,
-                    "Arbitrary filesystem paths are disabled for lit_init over MCP",
+                    "Persistent tag signing is disabled over MCP",
                 ));
             }
-            let bare = args.get("bare").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut cmd_args = vec!["init".into()];
-            if bare {
-                cmd_args.push("--bare".into());
-            }
-            run(&cmd_args, None)
-        }
-        "lit_tag" => {
             let mut cmd_args = vec!["tag".into()];
             if args
                 .get("annotate")
@@ -2134,9 +2230,6 @@ fn dispatch_tool_in_ctx(
                 .unwrap_or(false)
             {
                 cmd_args.push("-d".into());
-            }
-            if args.get("sign").and_then(|v| v.as_bool()).unwrap_or(false) {
-                cmd_args.push("--sign".into());
             }
             if args
                 .get("verify")
@@ -2218,14 +2311,10 @@ fn dispatch_tool_in_ctx(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LitError::with_code(ErrorCode::InvalidInput, "Missing 'url'"))?;
             reject_local_filesystem_url(url)?;
-            if args.get("directory").and_then(|v| v.as_str()).is_some() {
-                return Err(LitError::with_code(
-                    ErrorCode::InvalidInput,
-                    "Arbitrary destination directories are disabled for lit_clone over MCP",
-                ));
-            }
-            let cmd_args = vec!["clone".into(), "--".into(), url.into()];
-            run(&cmd_args, None)
+            Err(LitError::with_code(
+                ErrorCode::InvalidInput,
+                "lit_clone is disabled over MCP; clone outside MCP and authorize with --repo",
+            ))
         }
         "lit_stash" => {
             let action = args
@@ -2423,6 +2512,7 @@ fn dispatch_tool_in_ctx(
         }
 
         // Extended MCP 2025-03-26 tools
+        #[cfg(not(windows))]
         "lit_workspace" => {
             let action = args
                 .get("action")

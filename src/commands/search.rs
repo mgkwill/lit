@@ -1,9 +1,11 @@
 use crate::core::ignore::IgnoreMatcher;
-use crate::core::{find_repo_root, read_head, Object, ObjectHash};
+use crate::core::refs::HeadState;
+use crate::core::{find_repo_root, read_head_state, Object, ObjectHash};
 use crate::response::{SearchMatch, SearchResponse};
 use crate::storage::ObjectStore;
 use regex::RegexBuilder;
-use std::fs;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -17,11 +19,17 @@ pub fn execute(
     let store = ObjectStore::new(&repo_root);
 
     if messages {
-        return search_commit_messages(&repo_root, &store, &query, max_results);
+        return search_commit_messages(
+            &repo_root,
+            &store,
+            &query,
+            metadata_filter.as_deref(),
+            max_results,
+        );
     }
 
     if let Some(filter) = metadata_filter {
-        return search_metadata(&repo_root, &store, &filter, max_results);
+        return search_metadata(&repo_root, &store, &query, &filter, max_results);
     }
 
     // Default: search file contents in working tree
@@ -41,6 +49,14 @@ fn search_file_contents(
     max_results: usize,
 ) -> Result<SearchResponse, crate::errors::LitError> {
     let re = compile_query(query)?;
+    if max_results == 0 {
+        return Ok(SearchResponse {
+            query: query.to_string(),
+            match_type: "content".to_string(),
+            matches: Vec::new(),
+            total: 0,
+        });
+    }
     let ignore = IgnoreMatcher::load(repo_root).with_default_content_dirs();
     let mut matches = Vec::new();
 
@@ -78,25 +94,34 @@ fn search_file_contents(
             continue;
         }
 
-        // Skip binary files by checking for null bytes in first 512 bytes
-        let content = match fs::read(path) {
-            Ok(c) => c,
+        // Probe first 512 bytes for NUL bytes without loading huge binary files into RAM.
+        let mut probe = [0u8; 512];
+        let mut file = match File::open(path) {
+            Ok(f) => f,
             Err(_) => continue,
         };
-        if content.iter().take(512).any(|&b| b == 0) {
+        let n = match file.read(&mut probe) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if probe[..n].contains(&0) {
             continue;
         }
-        let text = match String::from_utf8(content) {
-            Ok(t) => t,
+        let file = match File::open(path) {
+            Ok(f) => f,
             Err(_) => continue,
         };
-
-        for (line_num, line) in text.lines().enumerate() {
-            if re.is_match(line) {
+        let reader = BufReader::new(file);
+        for (line_num, line) in reader.lines().enumerate() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            if re.is_match(&line) {
                 matches.push(SearchMatch {
                     file: rel_path.clone(),
                     line_number: line_num + 1,
-                    content: line.to_string(),
+                    content: line,
                     commit: None,
                     match_type: "content".to_string(),
                 });
@@ -119,18 +144,40 @@ fn search_file_contents(
     })
 }
 
+fn parse_metadata_filter(filter: &str) -> Result<(&str, &str), crate::errors::LitError> {
+    filter
+        .split_once('=')
+        .ok_or_else(|| "Metadata filter must be in key=value format".into())
+}
+
+fn commit_matches_metadata(commit: &crate::core::Commit, key: &str, value: &str) -> bool {
+    commit
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get(key))
+        .is_some_and(|meta_value| {
+            let meta_str = match meta_value {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            meta_str.eq_ignore_ascii_case(value)
+        })
+}
+
 fn search_commit_messages(
     repo_root: &Path,
     store: &ObjectStore,
     query: &str,
+    metadata_filter: Option<&str>,
     max_results: usize,
 ) -> Result<SearchResponse, crate::errors::LitError> {
     let re = compile_query(query)?;
+    let filter_kv = metadata_filter.map(parse_metadata_filter).transpose()?;
     let mut matches = Vec::new();
 
-    let head = match read_head(repo_root) {
-        Ok(h) => h,
-        Err(_) => {
+    let head = match read_head_state(repo_root)? {
+        HeadState::Attached { target, .. } | HeadState::Detached { target } => target,
+        HeadState::Unborn { .. } => {
             return Ok(SearchResponse {
                 query: query.to_string(),
                 match_type: "message".to_string(),
@@ -146,9 +193,10 @@ fn search_commit_messages(
             break;
         }
         let hash_obj = ObjectHash::from_hex(hash.clone());
-        match store.read(&hash_obj) {
-            Ok(Object::Commit(commit)) => {
-                if re.is_match(&commit.message) {
+        match store.read(&hash_obj)? {
+            Object::Commit(commit) => {
+                let meta_ok = filter_kv.is_none_or(|(k, v)| commit_matches_metadata(&commit, k, v));
+                if meta_ok && re.is_match(&commit.message) {
                     for (i, line) in commit.message.lines().enumerate() {
                         if re.is_match(line) {
                             matches.push(SearchMatch {
@@ -166,7 +214,14 @@ fn search_commit_messages(
                 }
                 current = commit.parents.first().map(|p| p.to_string());
             }
-            _ => break,
+            other => {
+                return Err(format!(
+                    "Expected commit object for {}, found {}",
+                    hash_obj.short(),
+                    other.type_name()
+                )
+                .into())
+            }
         }
     }
 
@@ -182,19 +237,22 @@ fn search_commit_messages(
 fn search_metadata(
     repo_root: &Path,
     store: &ObjectStore,
+    query: &str,
     filter: &str,
     max_results: usize,
 ) -> Result<SearchResponse, crate::errors::LitError> {
-    // Parse key=value filter
-    let (key, value) = filter
-        .split_once('=')
-        .ok_or("Metadata filter must be in key=value format")?;
+    let (key, value) = parse_metadata_filter(filter)?;
+    let query_re = if query.is_empty() {
+        None
+    } else {
+        Some(compile_query(query)?)
+    };
 
     let mut matches = Vec::new();
 
-    let head = match read_head(repo_root) {
-        Ok(h) => h,
-        Err(_) => {
+    let head = match read_head_state(repo_root)? {
+        HeadState::Attached { target, .. } | HeadState::Detached { target } => target,
+        HeadState::Unborn { .. } => {
             return Ok(SearchResponse {
                 query: filter.to_string(),
                 match_type: "metadata".to_string(),
@@ -210,28 +268,31 @@ fn search_metadata(
             break;
         }
         let hash_obj = ObjectHash::from_hex(hash.clone());
-        match store.read(&hash_obj) {
-            Ok(Object::Commit(commit)) => {
-                if let Some(meta) = &commit.metadata {
-                    if let Some(meta_value) = meta.get(key) {
-                        let meta_str = match meta_value {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        if meta_str.to_lowercase() == value.to_lowercase() {
-                            matches.push(SearchMatch {
-                                file: String::new(),
-                                line_number: 0,
-                                content: format!("{}: {}", commit.message, meta),
-                                commit: Some(hash.clone()),
-                                match_type: "metadata".to_string(),
-                            });
-                        }
+        match store.read(&hash_obj)? {
+            Object::Commit(commit) => {
+                if commit_matches_metadata(&commit, key, value) {
+                    let meta = commit.metadata.as_ref().expect("checked metadata");
+                    let content = format!("{}: {}", commit.message, meta);
+                    if query_re.as_ref().is_none_or(|re| re.is_match(&content)) {
+                        matches.push(SearchMatch {
+                            file: String::new(),
+                            line_number: 0,
+                            content,
+                            commit: Some(hash.clone()),
+                            match_type: "metadata".to_string(),
+                        });
                     }
                 }
                 current = commit.parents.first().map(|p| p.to_string());
             }
-            _ => break,
+            other => {
+                return Err(format!(
+                    "Expected commit object for {}, found {}",
+                    hash_obj.short(),
+                    other.type_name()
+                )
+                .into())
+            }
         }
     }
 

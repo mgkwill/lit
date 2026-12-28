@@ -884,26 +884,51 @@ impl TypedEndpoint {
     }
 }
 
-/// Sanitize an arbitrary URL/path string for audit logging even if full parsing fails.
+/// Sanitize an arbitrary URL/path string for audit logging even if full parsing fails
+/// or the URL is embedded inside quotes, parentheses, or `key=value` wrappers.
 pub fn sanitize_url_for_audit(raw: &str) -> String {
-    if let Ok(endpoint) = TypedEndpoint::parse(raw) {
-        return endpoint.sanitized_display();
-    }
-    // Strip query/fragment and any userinfo before `@`.
-    let no_qf = raw.split(['?', '#']).next().unwrap_or(raw);
-    if let Some((scheme, rest)) = split_scheme(no_qf) {
-        let (auth, path) = split_authority_and_rest(rest);
-        let safe_auth = if let Some((_, host)) = auth.rsplit_once('@') {
-            format!("<redacted>@{host}")
-        } else {
-            auth.to_string()
-        };
-        return format!("{scheme}://{safe_auth}{path}");
-    }
-    if no_qf.contains('@') {
-        if let Some((_, tail)) = no_qf.rsplit_once('@') {
-            return format!("<redacted>@{tail}");
+    if !raw.contains("://") && !raw.contains('@') {
+        if let Ok(endpoint) = TypedEndpoint::parse(raw) {
+            return endpoint.sanitized_display();
         }
+        let no_qf = raw.split(['?', '#']).next().unwrap_or(raw);
+        return no_qf.chars().take(256).collect();
+    }
+    if let Ok(endpoint) = TypedEndpoint::parse(raw) {
+        if !matches!(endpoint, TypedEndpoint::LocalPath { .. }) {
+            return endpoint.sanitized_display();
+        }
+    }
+    // Redact embedded URLs or userinfo even when wrapped in quotes, parens, or key=value.
+    let mut out = raw.to_string();
+    if let Some(scheme_pos) = out.find("://") {
+        let prefix_start = out[..scheme_pos]
+            .rfind([' ', '\t', '"', '\'', '(', '=', ',', '<'])
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let url_end = out[scheme_pos + 3..]
+            .find([' ', '\t', '"', '\'', ')', ',', '>'])
+            .map(|i| scheme_pos + 3 + i)
+            .unwrap_or(out.len());
+        let candidate = &out[prefix_start..url_end];
+        let no_qf = candidate.split(['?', '#']).next().unwrap_or(candidate);
+        let redacted = if let Some((scheme, rest)) = split_scheme(no_qf) {
+            let (auth, path) = split_authority_and_rest(rest);
+            let safe_auth = if let Some((_, host)) = auth.rsplit_once('@') {
+                format!("<redacted>@{host}")
+            } else {
+                auth.to_string()
+            };
+            format!("{scheme}://{safe_auth}{path}")
+        } else {
+            no_qf.to_string()
+        };
+        out.replace_range(prefix_start..url_end, &redacted);
+        return out.chars().take(256).collect();
+    }
+    let no_qf = out.split(['?', '#']).next().unwrap_or(&out);
+    if let Some((_, tail)) = no_qf.rsplit_once('@') {
+        return format!("<redacted>@{tail}").chars().take(256).collect();
     }
     no_qf.chars().take(256).collect()
 }
@@ -1033,7 +1058,34 @@ pub struct PolicyDecision {
     pub sanitized_target: String,
 }
 
-/// Validate a removable media path against the allowlist using component-aware matching.
+/// Resolve symlinks on the longest existing ancestor and append the remaining
+/// lexically normalized tail so symlinked paths cannot bypass allowlists.
+pub(crate) fn canonicalize_best_effort(raw: &str) -> String {
+    let normalized = lexical_normalize_unix_path(raw);
+    let mut existing = normalized.clone();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            return normalized.to_string_lossy().into_owned();
+        };
+        tail.push(name);
+        if !existing.pop() {
+            return normalized.to_string_lossy().into_owned();
+        }
+    }
+    match existing.canonicalize() {
+        Ok(mut canon) => {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            canon.to_string_lossy().into_owned()
+        }
+        Err(_) => normalized.to_string_lossy().into_owned(),
+    }
+}
+
+/// Validate a removable media path against the allowlist using component-aware matching
+/// on both lexical and symlink-resolved (best-effort canonical) paths.
 pub(crate) fn validate_removable_media_path(
     path: &str,
     allowed_media: &[String],
@@ -1041,10 +1093,12 @@ pub(crate) fn validate_removable_media_path(
     if allowed_media.is_empty() {
         return Ok(());
     }
-    if allowed_media
-        .iter()
-        .any(|allowed| path_has_prefix_components(path, allowed))
-    {
+    let canon_path = canonicalize_best_effort(path);
+    if allowed_media.iter().any(|allowed| {
+        let canon_allowed = canonicalize_best_effort(allowed);
+        path_has_prefix_components(path, allowed)
+            && path_has_prefix_components(&canon_path, &canon_allowed)
+    }) {
         return Ok(());
     }
     Err(
@@ -1251,8 +1305,8 @@ pub fn enforce_endpoint_policy(
             TypedEndpoint::LocalPath { .. } => {}
         }
 
-        // Write sanitized airgap access event to the hardened audit log (only if configured).
-        if policy.airgap_audit_log {
+        // Write sanitized airgap access event to the hardened audit log when enabled.
+        if policy.airgap_audit_log || (policy.airgap_enabled && policy.audit_log) {
             let audit = AuditLog::open_configured(policy.audit_log_path.as_deref()).map_err(|e| {
                 let (code, public) = if e.starts_with("Ambiguous audit history") {
                     (

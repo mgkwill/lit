@@ -5,7 +5,12 @@ use serde_json::{Map, Value};
 use std::io::{self, BufRead};
 
 #[derive(Deserialize)]
-#[serde(tag = "command", content = "args", rename_all = "snake_case")]
+#[serde(
+    tag = "command",
+    content = "args",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 enum Operation {
     Add {
         files: Vec<String>,
@@ -65,6 +70,24 @@ enum Operation {
         ref_name: Option<String>,
         count: Option<usize>,
     },
+}
+
+fn allowed_arg_keys(command: &str) -> Option<&'static [&'static str]> {
+    Some(match command {
+        "add" => &["files"],
+        "commit" => &["message", "author"],
+        "status" | "verify" => &[],
+        "branch" => &["name", "delete", "all"],
+        "checkout" => &["target", "create"],
+        "log" => &["count", "oneline"],
+        "snapshot" => &["message", "author", "metadata"],
+        "diff" => &["staged", "stat", "word_diff", "ref1", "ref2"],
+        "show" => &["object"],
+        "search" => &["query", "messages", "metadata", "max_results"],
+        "blame" => &["file"],
+        "reflog" => &["ref_name", "count"],
+        _ => return None,
+    })
 }
 
 pub fn execute(atomic: bool, dry_run: bool) -> Result<BatchResponse, LitError> {
@@ -132,7 +155,7 @@ fn execute_lines(
                         Ok(serde_json::json!({"dry_run": true}))
                     } else {
                         apply(operation, &ctx, locked_ctx)
-                            .map_err(|error| (error.error_code(), error.user_message().to_owned()))
+                            .map_err(|error| (error.error_code(), error.user_message().into_owned()))
                     }
                 });
             match outcome {
@@ -183,19 +206,32 @@ fn parse_operation(input: &str, command: &mut String) -> Result<Operation, Strin
     let mut fields = serde_json::from_str::<Map<String, Value>>(input)
         .map_err(|_| "Expected a JSON object on this line".to_owned())?;
     let (name, args) = match (fields.remove("command"), fields.remove("op")) {
-        (Some(name), None) => (
-            name,
-            fields
+        (Some(name), None) => {
+            let args = fields
                 .remove("args")
-                .unwrap_or_else(|| Value::Object(Map::new())),
-        ),
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            if !fields.is_empty() {
+                return Err(
+                    "Unexpected top-level keys alongside 'command'; nest arguments under 'args'"
+                        .into(),
+                );
+            }
+            (name, args)
+        }
         (None, Some(name)) => (name, Value::Object(fields)),
         _ => return Err("Provide one command field, or use the flat op form".into()),
     };
     let name = name.as_str().ok_or("Command must be a string")?;
     name.clone_into(command);
-    if !args.is_object() {
+    let Some(arg_map) = args.as_object() else {
         return Err("The args field must be a JSON object".into());
+    };
+    if let Some(allowed) = allowed_arg_keys(name) {
+        if let Some(unknown) = arg_map.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(format!(
+                "Unknown argument '{unknown}' for batch command '{name}'"
+            ));
+        }
     }
     let operation = serde_json::from_value::<Operation>(serde_json::json!({
         "command": name,

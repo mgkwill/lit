@@ -1,6 +1,5 @@
 use crate::crypto::encryption::{
     lock_key_writes, require_rotation_complete, EncryptionConfig, EncryptionManager,
-    ENCRYPTION_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -111,6 +110,10 @@ pub(crate) fn decode_ref_bytes(repo: &Path, bytes: &[u8]) -> std::io::Result<Str
         }
         let decoded = manager.decrypt(bytes).map_err(invalid)?;
         String::from_utf8(decoded).map_err(|e| invalid(e.to_string()))
+    } else if EncryptionConfig::load(repo).map_err(invalid)?.enabled {
+        Err(invalid(
+            "Unencrypted ref in encrypted repository. Run 'lit rotate-key' to encrypt it.".into(),
+        ))
     } else {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
@@ -119,7 +122,9 @@ pub(crate) fn decode_ref_bytes(repo: &Path, bytes: &[u8]) -> std::io::Result<Str
 }
 
 pub(crate) fn is_encrypted_ref(bytes: &[u8]) -> bool {
-    bytes.first() == Some(&ENCRYPTION_VERSION)
+    bytes
+        .first()
+        .is_some_and(|&b| crate::crypto::encryption::is_encrypted_version_byte(b))
 }
 
 fn write_encoded_ref_atomic(
@@ -213,7 +218,7 @@ pub enum ExpectedRef {
     Any,
 }
 
-fn atomic_write_file(repo_root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_file(repo_root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -527,7 +532,26 @@ pub fn delete_ref(repo_path: &Path, ref_name: &str) -> Result<(), String> {
         return Err(format!("Reference '{}' is not a regular file", ref_name));
     }
 
-    fs::remove_file(&ref_path).map_err(|e| format!("Failed to delete reference: {}", e))
+    fs::remove_file(&ref_path).map_err(|e| format!("Failed to delete reference: {}", e))?;
+    // Prune empty parent subdirectories strictly below `.lit/refs/{heads,tags,remotes}`.
+    let refs_root = get_lit_dir(repo_path).join("refs");
+    let heads_root = refs_root.join("heads");
+    let tags_root = refs_root.join("tags");
+    let remotes_root = refs_root.join("remotes");
+    let mut cur = ref_path.parent();
+    while let Some(dir) = cur {
+        if dir == refs_root || dir == heads_root || dir == tags_root || dir == remotes_root {
+            break;
+        }
+        if !dir.starts_with(&refs_root) {
+            break;
+        }
+        match fs::remove_dir(dir) {
+            Ok(()) => cur = dir.parent(),
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 /// List all references
@@ -681,6 +705,7 @@ pub fn get_current_branch(repo_path: &Path) -> Result<String, String> {
 
 /// Update HEAD to point to a branch
 pub fn update_head(repo_path: &Path, branch: &str) -> Result<(), String> {
+    validate_ref_name(branch)?;
     let head_path = get_lit_dir(repo_path).join("HEAD");
 
     write_encoded_ref_atomic(

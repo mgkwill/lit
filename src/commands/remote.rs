@@ -93,6 +93,7 @@ pub fn execute(
 
     match command {
         Some(crate::RemoteCommands::Add { name, url }) => {
+            validate_ref(&name)?;
             // Single policy gate BEFORE git_remote validation, discovery, or saving.
             let policy = EffectivePolicy::load(Some(&repo_root))?;
             enforce_url_policy(&url, &policy)?;
@@ -106,7 +107,10 @@ pub fn execute(
                 .remotes
                 .insert(name.clone(), Remote { url: url.clone() });
             config.save(&repo_root)?;
-            Ok(RemoteResponse::Add { name, url })
+            Ok(RemoteResponse::Add {
+                name,
+                url: crate::network::endpoint::sanitize_url_for_audit(&url),
+            })
         }
         Some(crate::RemoteCommands::Remove { name }) => {
             let mut config = RemoteConfig::load(&repo_root)?;
@@ -123,7 +127,7 @@ pub fn execute(
                 .into_iter()
                 .map(|(name, remote)| RemoteEntry {
                     name,
-                    url: remote.url,
+                    url: crate::network::endpoint::sanitize_url_for_audit(&remote.url),
                 })
                 .collect();
             Ok(RemoteResponse::List { remotes })

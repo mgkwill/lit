@@ -7,6 +7,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
 from pathlib import Path
 import re
 import signal
@@ -745,8 +746,9 @@ def reconcile_publication(server, state, claim_id, auth=None):
                 db.execute("UPDATE publications SET phase='published',receipt=? WHERE claim=?",
                            (queue.encoded(receipt),claim_id))
                 db.execute("UPDATE publication_jobs SET phase='done',error=NULL,payload='{}' WHERE claim=?",(claim_id,))
-                db.execute('INSERT INTO events(number,kind,data,created) VALUES (?,?,?,?)',
-                           (number,'publication_reconciled',queue.encoded(receipt),time.time()))
+                db.execute("UPDATE artifact_manifests SET phase='done' WHERE claim=? AND phase='bound'",(claim_id,))
+                db.execute('INSERT INTO events(number,kind,data,created) VALUES (NULL,?,?,?)' if number is None else 'INSERT INTO events(number,kind,data,created) VALUES (?,?,?,?)',
+                           ('publication_reconciled',queue.encoded(receipt),time.time()) if number is None else (number,'publication_reconciled',queue.encoded(receipt),time.time()))
             return receipt
 
 
@@ -958,6 +960,7 @@ def reload_auth(server, config_path):
 
 
 def main():
+    os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config',type=Path,required=True)
     parser.add_argument('--ready-file',type=Path)
@@ -1035,8 +1038,17 @@ def main():
                     raise ValueError('cutover must preserve repository and original policy identity')
                 backup=root/'before-credential-cutover.sqlite'
                 if backup.exists():raise ValueError('cutover backup already exists')
-                with sqlite3.connect(backup) as copy:db.backup(copy)
-                backup.chmod(0o600)
+                fd, staged_name = tempfile.mkstemp(prefix='.cutover-', dir=root)
+                os.close(fd)
+                staged = Path(staged_name)
+                try:
+                    staged.chmod(0o600)
+                    with closing(sqlite3.connect(staged)) as copy:
+                        db.backup(copy)
+                    staged.chmod(0o600)
+                    os.link(staged, backup)
+                finally:
+                    staged.unlink(missing_ok=True)
                 with db:
                     db.execute("UPDATE metadata SET value=? WHERE key='manifest'",(queue.encoded(manifest),))
                     db.execute('INSERT INTO events(number,kind,data,created) VALUES (NULL,?,?,?)',

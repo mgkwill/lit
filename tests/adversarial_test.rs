@@ -121,19 +121,38 @@ mod adversarial_tests {
 
         let error = LitError::io(internal.clone());
         let public = format!("{}", error);
+        assert!(
+            !public.contains(sensitive) && !public.contains("/home/") && !public.contains(".ssh")
+        );
 
-        println!("[+] Internal error: {}", error.internal_message());
-        println!("[*] Public message: {}", public);
-
-        print!("\n[*] Checking for sensitive data leakage → ");
-
-        if public.contains(sensitive) || public.contains("/home/") || public.contains(".ssh") {
-            panic!("⚠️  BREACH: Sensitive path leaked!");
-        }
+        // Verify user_message() and formatter::format_error redact embedded credentials/URLs.
+        let secret_tok = "sk_super_secret_token_9876";
+        let cred_err = LitError::network(format!(
+            "Push to https://alice:s3cr3tpass@example.com/org/repo.git?token={secret_tok} failed (Bearer {secret_tok})"
+        ));
+        let user_msg = cred_err.user_message();
+        assert!(
+            !user_msg.contains("s3cr3tpass"),
+            "password leaked: {user_msg}"
+        );
+        assert!(!user_msg.contains(secret_tok), "token leaked: {user_msg}");
+        let formatted_json = String::from_utf8(lit::formatter::format_error(
+            &cred_err,
+            "push",
+            lit::formatter::Format::Json,
+        ))
+        .unwrap();
+        assert!(
+            !formatted_json.contains("s3cr3tpass"),
+            "json leaked password: {formatted_json}"
+        );
+        assert!(
+            !formatted_json.contains(secret_tok),
+            "json leaked token: {formatted_json}"
+        );
 
         println!("SAFE");
-        println!("\n[✓] DEFENSE: Error messages sanitized");
-        println!("    No sensitive information exposed to attacker");
+        println!("\n[✓] DEFENSE: Display, user_message, and formatter redact credentials");
     }
 
     /// ATTACK 5: Weak passphrase bypass
@@ -182,7 +201,6 @@ mod adversarial_tests {
         println!("  Ciphertext tampering       | ✓ DETECTED (AES-GCM auth)");
         println!("  Information leakage        | ✓ PREVENTED (sanitized errors)");
         println!("  Weak passphrases           | ✓ BLOCKED (validation rules)");
-        println!("\n  Overall Security Posture: HARDENED ✓");
-        println!("  Production Ready: YES\n");
+        println!("\n  Note: Summary reflects only the targeted unit tests above.\n");
     }
 }

@@ -90,6 +90,10 @@ pub(super) fn execute_at(
         }
     };
     let _guard = super::transaction::lock_writes(&repo_root)?;
+    let _key_guard = crate::crypto::encryption::lock_key_writes(&repo_root, false)
+        .map_err(|e| format!("Lock encryption key: {e}"))?;
+    crate::crypto::encryption::require_rotation_complete(&repo_root)?;
+    let enc_enabled = crate::crypto::encryption::EncryptionConfig::load(&repo_root)?.enabled;
     super::merge::require_inactive(&repo_root)?;
     if repo_root.join(".lit/transaction.json").exists() {
         return Err("Finish the active Lit transaction before importing Git history".into());
@@ -104,7 +108,14 @@ pub(super) fn execute_at(
     let mut updates = Vec::new();
     for (name, oid) in &refs {
         let target = objects.get(*oid).ok_or("Missing imported ref target")?;
-        updates.push(stage(&destination, staging.path(), name, target.as_str())?);
+        updates.push(stage(
+            &repo_root,
+            &destination,
+            staging.path(),
+            name,
+            target.as_str(),
+            enc_enabled,
+        )?);
     }
     let head = match symbolic_head {
         Some(_) => head.to_owned(),
@@ -113,7 +124,14 @@ pub(super) fn execute_at(
             .ok_or("Missing imported HEAD target")?
             .to_string(),
     };
-    updates.push(stage(&destination, staging.path(), "HEAD", &head)?);
+    updates.push(stage(
+        &repo_root,
+        &destination,
+        staging.path(),
+        "HEAD",
+        &head,
+        enc_enabled,
+    )?);
     for (temporary, path) in updates {
         fs::rename(temporary, &path).map_err(|e| format!("Update {}: {e}", path.display()))?;
     }
@@ -164,14 +182,17 @@ pub(super) fn read_objects(
             Ok(((oid.to_owned(), object), dependencies))
         },
         |(oid, object), objects| {
+            let lit = object.to_lit(objects)?;
             match fs::read_to_string(git_map.join(&oid)) {
-                Ok(hash) => {
-                    let hash = hash.trim();
-                    if hash.len() == 192 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                        let hash = ObjectHash::from_hex(hash.to_owned());
-                        if let Ok(existing) = store.read_verified(&hash) {
-                            if existing.type_name() == object.kind {
-                                return Ok(hash);
+                Ok(mapped_hex) => {
+                    let mapped_hex = mapped_hex.trim();
+                    if mapped_hex.len() == 192
+                        && mapped_hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        let mapped_hash = ObjectHash::from_hex(mapped_hex.to_owned());
+                        if let Ok(existing) = store.read_verified(&mapped_hash) {
+                            if existing_matches_imported(&existing, &lit, &object.kind) {
+                                return Ok(mapped_hash);
                             }
                         }
                     }
@@ -179,7 +200,6 @@ pub(super) fn read_objects(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("Read Git identity mapping: {error}").into()),
             }
-            let lit = object.to_lit(objects)?;
             let hash = lit.hash();
             if !store.exists(&hash) {
                 store.write(&lit)?;
@@ -191,11 +211,74 @@ pub(super) fn read_objects(
     Ok((objects, written))
 }
 
+/// Verify a `.lit/git-export-map` target structurally matches the imported Git object
+/// so legitimate native round-trips (which lack `git_source`) keep their original Lit ID
+/// while poisoned or mismatched mappings are rejected.
+fn existing_matches_imported(
+    existing: &crate::core::Object,
+    imported: &crate::core::Object,
+    git_kind: &str,
+) -> bool {
+    use crate::core::Object;
+    if existing.type_name() != git_kind || imported.type_name() != git_kind {
+        return false;
+    }
+    match (existing, imported) {
+        (Object::Blob(a), Object::Blob(b)) => a.content == b.content,
+        (Object::Tree(a), Object::Tree(b)) => {
+            if a.entries.len() != b.entries.len() {
+                return false;
+            }
+            let mut ea: Vec<_> = a
+                .entries
+                .iter()
+                .map(|e| (e.name.as_str(), e.mode.as_str(), e.hash.as_str()))
+                .collect();
+            let mut eb: Vec<_> = b
+                .entries
+                .iter()
+                .map(|e| (e.name.as_str(), e.mode.as_str(), e.hash.as_str()))
+                .collect();
+            ea.sort_unstable();
+            eb.sort_unstable();
+            ea == eb
+        }
+        (Object::Commit(a), Object::Commit(b)) => {
+            let norm_id = |s: &str| {
+                let trimmed = s.trim();
+                if let Some((name, email_rest)) = trimmed.split_once(" <") {
+                    if let Some(email) = email_rest.strip_suffix('>') {
+                        return format!("{} <{}>", name.trim(), email);
+                    }
+                }
+                format!("{trimmed} <lit@localhost>")
+            };
+            a.tree == b.tree
+                && a.parents == b.parents
+                && a.timestamp == b.timestamp
+                && a.message.trim_end_matches('\n') == b.message.trim_end_matches('\n')
+                && a.metadata == b.metadata
+                && norm_id(&a.author) == norm_id(&b.author)
+                && norm_id(&a.committer) == norm_id(&b.committer)
+        }
+        (Object::Tag(a), Object::Tag(b)) => {
+            a.target == b.target
+                && a.target_type == b.target_type
+                && a.tag_name == b.tag_name
+                && a.timestamp == b.timestamp
+                && a.message.trim_end_matches('\n') == b.message.trim_end_matches('\n')
+        }
+        _ => false,
+    }
+}
+
 fn stage(
+    repo_root: &Path,
     root: &Path,
     staging: &Path,
     name: &str,
     value: &str,
+    enc_enabled: bool,
 ) -> Result<(PathBuf, PathBuf), LitError> {
     let mut path = root.to_path_buf();
     for part in Path::new(name).components() {
@@ -223,9 +306,22 @@ fn stage(
     let temporary_parent = temporary.parent().ok_or("Ref staging path has no parent")?;
     fs::create_dir_all(temporary_parent)
         .map_err(|e| format!("Stage ref directory for {name}: {e}"))?;
+    let line = format!("{value}\n");
+    let encoded = crate::core::refs::encode_ref_file(repo_root, &path, &line)?;
     let mut file =
         fs::File::create_new(&temporary).map_err(|e| format!("Stage ref {name}: {e}"))?;
-    writeln!(file, "{value}").map_err(|e| format!("Stage ref {name}: {e}"))?;
+    #[cfg(unix)]
+    if enc_enabled {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Set encrypted ref permissions for {name}: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = enc_enabled;
+    file.write_all(&encoded)
+        .map_err(|e| format!("Stage ref {name}: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("Sync staged ref {name}: {e}"))?;
     Ok((temporary, path))
 }
 

@@ -117,7 +117,7 @@ class FreezeProposalTests(unittest.TestCase):
         self.gh_state_path = self.root / 'gh-state.json'
         self.gh_state = {
             'pr': {
-                'head': {'sha': self.head, 'ref': self.branch},
+                'head': {'sha': self.head, 'ref': self.branch, 'repo': {'full_name': self.repo}},
                 'user': {'login': 'broker[bot]'},
                 'base': {'ref': 'main', 'repo': {'full_name': self.repo}},
                 'state': 'open',

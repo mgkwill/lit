@@ -877,6 +877,15 @@ impl AllowedSigners {
         let resolved_candidate = loop {
             if let Ok(canon) = fs::canonicalize(probe) {
                 let tail = abs_path.strip_prefix(probe).unwrap_or(Path::new(""));
+                if tail
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(
+                        "Refusing allowed_signers path containing '..' in a non-existent directory"
+                            .to_string(),
+                    );
+                }
                 break canon.join(tail);
             }
             match probe.parent() {

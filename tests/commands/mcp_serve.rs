@@ -397,7 +397,7 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
         "expected 413 on oversized chunked body: {body}"
     );
 
-    // 7. Extended tool set (37 tools) with annotations
+    // 7. Extended tool set (35 tools on v2; lit_init and lit_clone omitted) with annotations
     let list = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
     let (status, _, body) = http_request(
         port,
@@ -409,7 +409,9 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
     assert_eq!(status, 200);
     let parsed: Value = serde_json::from_str(&body).unwrap();
     let tools = parsed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 35);
+    assert!(!tools.iter().any(|t| t["name"] == "lit_init"));
+    assert!(!tools.iter().any(|t| t["name"] == "lit_clone"));
     for expected in [
         "lit_workspace",
         "lit_sandbox",

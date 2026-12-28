@@ -37,6 +37,30 @@ struct StashList {
     entries: Vec<StashEntry>,
 }
 
+pub(crate) const STASH_AAD: &[u8] = b"lit-enc-v2\0stash";
+
+pub(crate) fn decode_stash_bytes(repo_root: &Path, bytes: &[u8]) -> Result<Vec<u8>, LitError> {
+    crate::crypto::encryption::require_rotation_complete(repo_root)?;
+    let config = crate::crypto::encryption::EncryptionConfig::load(repo_root)?;
+    if bytes
+        .first()
+        .is_some_and(|&b| crate::crypto::encryption::is_encrypted_version_byte(b))
+    {
+        if !config.enabled {
+            return Err("Encrypted stash requires repository encryption".into());
+        }
+        let manager =
+            crate::crypto::encryption::EncryptionManager::for_repository(repo_root, None, false)?;
+        manager
+            .decrypt_with_aad(bytes, STASH_AAD)
+            .map_err(Into::into)
+    } else if config.enabled {
+        Err("Unencrypted stash in encrypted repository. Run 'lit rotate-key' to encrypt it.".into())
+    } else {
+        Ok(bytes.to_vec())
+    }
+}
+
 impl StashList {
     fn load(repo_root: &Path) -> Result<Self, LitError> {
         let path = repo_root.join(".lit").join("stash");
@@ -45,15 +69,36 @@ impl StashList {
                 entries: Vec::new(),
             });
         }
-        let data = fs::read_to_string(&path).map_err(|e| format!("Failed to read stash: {}", e))?;
-        serde_json::from_str(&data).map_err(|e| format!("Failed to parse stash: {}", e).into())
+        let _key_guard = crate::crypto::encryption::lock_key_writes(repo_root, false)
+            .map_err(|e| format!("Lock encryption key: {e}"))?;
+        let raw = fs::read(&path).map_err(|e| format!("Failed to read stash: {}", e))?;
+        let data = decode_stash_bytes(repo_root, &raw)?;
+        serde_json::from_slice(&data).map_err(|e| format!("Failed to parse stash: {}", e).into())
     }
 
     fn save(&self, repo_root: &Path) -> Result<(), LitError> {
+        let _key_guard = crate::crypto::encryption::lock_key_writes(repo_root, false)
+            .map_err(|e| format!("Lock encryption key: {e}"))?;
+        crate::crypto::encryption::require_rotation_complete(repo_root)?;
         let path = repo_root.join(".lit").join("stash");
-        let data = serde_json::to_vec_pretty(self)
+        let plaintext = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("Failed to serialize stash: {}", e))?;
-        super::worktree::replace(&path, &data)
+        let config = crate::crypto::encryption::EncryptionConfig::load(repo_root)?;
+        let data = if config.enabled {
+            let manager = crate::crypto::encryption::EncryptionManager::for_repository(
+                repo_root, None, true,
+            )?;
+            manager.encrypt_with_aad(&plaintext, STASH_AAD)?
+        } else {
+            plaintext
+        };
+        super::worktree::replace(&path, &data)?;
+        #[cfg(unix)]
+        if config.enabled {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 }
 
@@ -62,7 +107,11 @@ pub fn execute(command: Option<crate::StashCommands>) -> Result<StashResponse, L
     let _guard = if matches!(command, Some(crate::StashCommands::List)) {
         None
     } else {
-        Some(super::transaction::lock_writes(&repo_root)?)
+        let g = super::transaction::lock_writes(&repo_root)?;
+        super::merge::require_inactive(&repo_root)?;
+        super::rebase::require_inactive(&repo_root)?;
+        super::transaction::require_inactive(&repo_root, "stashing changes")?;
+        Some(g)
     };
 
     match command {
@@ -289,12 +338,12 @@ fn restore_head_verified(
     let mut removed_parents = Vec::new();
     let result = (|| {
         for (rel_path, target, incoming, backup) in &ops {
-            if let Some(parent) = target.parent() {
-                let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
-                for dir in missing.into_iter().rev() {
-                    fs::create_dir(dir).map_err(|e| e.to_string())?;
-                    created_dirs.push(dir.to_owned());
-                }
+            if incoming.is_some() {
+                super::worktree::ensure_parent_dirs_nofollow(
+                    repo_root,
+                    rel_path,
+                    &mut created_dirs,
+                )?;
             }
             if let Some((bpath, exp_hash, exp_mode)) = backup {
                 fs::rename(target, bpath).map_err(|e| e.to_string())?;
@@ -429,27 +478,25 @@ fn stash_push(repo_root: &Path, message: Option<String>) -> Result<StashResponse
         timestamp: chrono::Utc::now().timestamp(),
     };
 
-    // H6: Load & validate existing `.lit/stash` and serialize the new entry BEFORE touching worktree.
-    let mut stash_list = StashList::load(repo_root)?;
+    // Persist `.lit/stash` BEFORE clearing the working tree so a crash between the two
+    // never leaves uncommitted work orphaned with no stash pointer.
+    let prev_stash_list = StashList::load(repo_root)?;
+    let mut stash_list = prev_stash_list.clone();
     stash_list.entries.push(entry);
-    let _serialized = serde_json::to_vec_pretty(&stash_list)
-        .map_err(|e| format!("Failed to serialize stash: {}", e))?;
+    stash_list.save(repo_root)?;
 
     // Restore working tree and index to HEAD while verifying each displaced file still
     // matches the exact snapshot captured into `worktree_tree` (preventing concurrent-save loss).
-    restore_head_verified(
+    if let Err(err) = restore_head_verified(
         repo_root,
         &store,
         &old_tracked,
         &worktree_map,
         &head_tree_hash,
-    )?;
-
-    stash_list.save(repo_root).map_err(|e| {
-        format!(
-            "{e}; stash objects are preserved in object store (worktree_tree={worktree_tree_hash}, index_tree={index_tree_hash})"
-        )
-    })?;
+    ) {
+        let _ = prev_stash_list.save(repo_root);
+        return Err(err);
+    }
 
     let index = stash_list.entries.len() - 1;
     Ok(StashResponse::Push {
@@ -744,12 +791,12 @@ fn apply_stash_entry(repo_root: &Path, entry: &StashEntry) -> Result<(), LitErro
     let mut removed_parents = Vec::new();
     let result = (|| {
         for (rel_path, target, incoming, backup, cur_expected) in &staged_ops {
-            if let Some(parent) = target.parent() {
-                let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
-                for dir in missing.into_iter().rev() {
-                    fs::create_dir(dir).map_err(|e| e.to_string())?;
-                    created_dirs.push(dir.to_owned());
-                }
+            if incoming.is_some() {
+                super::worktree::ensure_parent_dirs_nofollow(
+                    repo_root,
+                    rel_path,
+                    &mut created_dirs,
+                )?;
             }
             if let Some(bpath) = backup {
                 fs::rename(target, bpath).map_err(|e| e.to_string())?;

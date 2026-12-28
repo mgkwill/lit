@@ -1,18 +1,28 @@
 use crate::core::diff::{myers_diff, DiffOp};
 use crate::core::refs::HeadState;
-use crate::core::{find_repo_root, read_head_state, Object, ObjectHash};
+use crate::core::{read_head_state, Object, ObjectHash};
 use crate::errors::LitError;
 use crate::response::{BlameLineInfo, BlameResponse};
 use crate::storage::ObjectStore;
 
+enum HistoricalFile {
+    Text(String),
+    MissingOrNonText,
+}
+
 pub fn execute(file: String) -> Result<BlameResponse, LitError> {
-    let repo_root = find_repo_root()?;
+    let ctx = crate::context::RepoContext::discover()?;
+    let repo_root = ctx.root;
     let store = ObjectStore::new(&repo_root);
-    let normalized = file
+    let mut normalized = file
         .replace('\\', "/")
         .trim_start_matches("./")
         .trim_matches('/')
         .to_string();
+    let prefix_str = ctx.invocation_prefix.to_string_lossy().replace('\\', "/");
+    if !prefix_str.is_empty() && !file.starts_with('/') {
+        normalized = format!("{}/{}", prefix_str.trim_end_matches('/'), normalized);
+    }
     if normalized.is_empty() {
         return Err("File path cannot be empty".into());
     }
@@ -63,9 +73,16 @@ pub fn execute(file: String) -> Result<BlameResponse, LitError> {
         }
 
         let hash_obj = ObjectHash::from_hex(current_hash.clone());
-        let commit = match store.read(&hash_obj) {
-            Ok(Object::Commit(c)) => c,
-            _ => break,
+        let commit = match store.read(&hash_obj)? {
+            Object::Commit(c) => c,
+            other => {
+                return Err(format!(
+                    "Expected commit object for {}, found {}",
+                    hash_obj.short(),
+                    other.type_name()
+                )
+                .into())
+            }
         };
         let short_hash = current_hash[..16.min(current_hash.len())].to_string();
 
@@ -79,21 +96,21 @@ pub fn execute(file: String) -> Result<BlameResponse, LitError> {
             break;
         };
 
-        let parent_tree = match store.read(&parent_hash) {
-            Ok(Object::Commit(p)) => p.tree,
-            _ => {
-                for orig_idx in current_map.into_iter().flatten() {
-                    blame[orig_idx].commit_hash = short_hash.clone();
-                    blame[orig_idx].author = commit.author.clone();
-                    blame[orig_idx].timestamp = commit.timestamp;
-                }
-                break;
+        let parent_tree = match store.read(&parent_hash)? {
+            Object::Commit(p) => p.tree,
+            other => {
+                return Err(format!(
+                    "Expected parent commit object for {}, found {}",
+                    parent_hash.short(),
+                    other.type_name()
+                )
+                .into())
             }
         };
 
-        let parent_text = match get_file_at_commit(&store, &parent_tree, &normalized) {
-            Ok(Some(text)) => text,
-            Ok(None) | Err(_) => {
+        let parent_text = match get_file_at_commit_or_non_text(&store, &parent_tree, &normalized)? {
+            HistoricalFile::Text(text) => text,
+            HistoricalFile::MissingOrNonText => {
                 // File was introduced (or became UTF-8 text) in this commit.
                 for orig_idx in current_map.into_iter().flatten() {
                     blame[orig_idx].commit_hash = short_hash.clone();
@@ -142,6 +159,24 @@ pub fn execute(file: String) -> Result<BlameResponse, LitError> {
         file: normalized,
         lines: blame,
     })
+}
+
+fn get_file_at_commit_or_non_text(
+    store: &ObjectStore,
+    tree_hash: &ObjectHash,
+    file_path: &str,
+) -> Result<HistoricalFile, LitError> {
+    match get_file_at_commit(store, tree_hash, file_path) {
+        Ok(Some(text)) => Ok(HistoricalFile::Text(text)),
+        Ok(None) => Ok(HistoricalFile::MissingOrNonText),
+        Err(e)
+            if e.internal_message().starts_with("Cannot blame binary")
+                || e.internal_message().starts_with("Cannot blame non-UTF-8") =>
+        {
+            Ok(HistoricalFile::MissingOrNonText)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Recursively resolve a slash-separated path inside `tree_hash` and return its UTF-8 text.

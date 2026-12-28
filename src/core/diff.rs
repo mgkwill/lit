@@ -547,9 +547,13 @@ pub fn diff_blobs(
         _ => FileStatus::Modified,
     };
 
-    // Check if either side is binary
-    let old_text = old_content.and_then(|c| std::str::from_utf8(c).ok());
-    let new_text = new_content.and_then(|c| std::str::from_utf8(c).ok());
+    // Check if either side is binary (rejecting NUL bytes as well as invalid UTF-8)
+    let old_text = old_content
+        .filter(|c| crate::core::merge::is_valid_utf8_text(c))
+        .and_then(|c| std::str::from_utf8(c).ok());
+    let new_text = new_content
+        .filter(|c| crate::core::merge::is_valid_utf8_text(c))
+        .and_then(|c| std::str::from_utf8(c).ok());
 
     let is_binary = (old_content.is_some() && old_text.is_none())
         || (new_content.is_some() && new_text.is_none());
@@ -641,60 +645,106 @@ pub(crate) fn collect_tree_entries(
     Ok(files)
 }
 
-/// Diff two trees by their commit hashes, returning per-file diffs
+/// Diff two trees by their commit hashes, returning per-file diffs (including mode-only and gitlink changes)
 pub fn diff_trees(
     old_tree: &crate::core::Tree,
     new_tree: &crate::core::Tree,
     store: &crate::storage::ObjectStore,
 ) -> Result<Vec<FileDiff>, String> {
-    let old_files = collect_tree_files(old_tree, store, "")?;
-    let new_files = collect_tree_files(new_tree, store, "")?;
+    let old_entries = crate::core::trees::collect_tree_entries_with_gitlinks(old_tree, store, "")?;
+    let new_entries = crate::core::trees::collect_tree_entries_with_gitlinks(new_tree, store, "")?;
 
-    let mut old_map: std::collections::HashMap<String, crate::core::ObjectHash> =
-        old_files.into_iter().collect();
-    let new_map: std::collections::HashMap<String, crate::core::ObjectHash> =
-        new_files.into_iter().collect();
+    let mut old_map: std::collections::HashMap<String, crate::core::TreeEntry> =
+        old_entries.into_iter().collect();
+    let new_map: std::collections::HashMap<String, crate::core::TreeEntry> =
+        new_entries.into_iter().collect();
 
     let mut diffs = Vec::new();
 
-    // Files in new tree
-    for (path, new_hash) in &new_map {
-        if let Some(old_hash) = old_map.remove(path) {
-            // File exists in both — check if modified
-            if old_hash != *new_hash {
-                let old_blob = read_blob(store, &old_hash)?;
-                let new_blob = read_blob(store, new_hash)?;
+    // Entries in new tree
+    for (path, new_entry) in &new_map {
+        if let Some(old_entry) = old_map.remove(path) {
+            if old_entry.mode == "160000" || new_entry.mode == "160000" {
+                if old_entry.hash != new_entry.hash || old_entry.mode != new_entry.mode {
+                    diffs.push(FileDiff {
+                        path: path.clone(),
+                        status: FileStatus::Modified,
+                        hunks: vec![],
+                        old_hash: Some(old_entry.hash.to_string()),
+                        new_hash: Some(new_entry.hash.to_string()),
+                        is_binary: true,
+                        additions: 0,
+                        deletions: 0,
+                    });
+                }
+            } else if old_entry.hash != new_entry.hash {
+                let old_blob = read_blob(store, &old_entry.hash)?;
+                let new_blob = read_blob(store, &new_entry.hash)?;
                 diffs.push(diff_blobs(
                     path,
                     Some(&old_blob),
                     Some(&new_blob),
-                    Some(old_hash.to_string()),
-                    Some(new_hash.to_string()),
+                    Some(old_entry.hash.to_string()),
+                    Some(new_entry.hash.to_string()),
                 ));
+            } else if old_entry.mode != new_entry.mode {
+                diffs.push(FileDiff {
+                    path: path.clone(),
+                    status: FileStatus::Modified,
+                    hunks: vec![],
+                    old_hash: Some(old_entry.hash.to_string()),
+                    new_hash: Some(new_entry.hash.to_string()),
+                    is_binary: false,
+                    additions: 0,
+                    deletions: 0,
+                });
             }
+        } else if new_entry.mode == "160000" {
+            diffs.push(FileDiff {
+                path: path.clone(),
+                status: FileStatus::Added,
+                hunks: vec![],
+                old_hash: None,
+                new_hash: Some(new_entry.hash.to_string()),
+                is_binary: true,
+                additions: 0,
+                deletions: 0,
+            });
         } else {
-            // File only in new tree — added
-            let new_blob = read_blob(store, new_hash)?;
+            let new_blob = read_blob(store, &new_entry.hash)?;
             diffs.push(diff_blobs(
                 path,
                 None,
                 Some(&new_blob),
                 None,
-                Some(new_hash.to_string()),
+                Some(new_entry.hash.to_string()),
             ));
         }
     }
 
-    // Files only in old tree — deleted
-    for (path, old_hash) in &old_map {
-        let old_blob = read_blob(store, old_hash)?;
-        diffs.push(diff_blobs(
-            path,
-            Some(&old_blob),
-            None,
-            Some(old_hash.to_string()),
-            None,
-        ));
+    // Entries only in old tree — deleted
+    for (path, old_entry) in &old_map {
+        if old_entry.mode == "160000" {
+            diffs.push(FileDiff {
+                path: path.clone(),
+                status: FileStatus::Deleted,
+                hunks: vec![],
+                old_hash: Some(old_entry.hash.to_string()),
+                new_hash: None,
+                is_binary: true,
+                additions: 0,
+                deletions: 0,
+            });
+        } else {
+            let old_blob = read_blob(store, &old_entry.hash)?;
+            diffs.push(diff_blobs(
+                path,
+                Some(&old_blob),
+                None,
+                Some(old_entry.hash.to_string()),
+                None,
+            ));
+        }
     }
 
     // Sort by path for deterministic output

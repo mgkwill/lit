@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import os
 import ssl
 import subprocess
 import sys
@@ -19,7 +20,8 @@ def fingerprint(path):
 
 
 def openssl(*args):
-    run=subprocess.run(['openssl',*args],capture_output=True,timeout=15)
+    env = {k: v for k, v in os.environ.items() if k not in ('SSL_CERT_FILE', 'SSL_CERT_DIR')}
+    run=subprocess.run(['openssl',*args],capture_output=True,timeout=15,env=env)
     if run.returncode:
         raise ValueError('certificate verification failed')
     return run.stdout.decode().strip()
@@ -47,7 +49,7 @@ def prepare(config, old_cert, new_cert, phase):
         raise ValueError('new certificate belongs to a different principal')
     if phase=='retire' and existing!=principal:
         raise ValueError('install the overlap config first')
-    openssl('verify','-purpose','sslclient','-CAfile',str(config['client_ca']),str(new_cert))
+    openssl('verify','-purpose','sslclient','-no-CApath','-no-CAstore','-CAfile',str(config['client_ca']),str(new_cert))
     not_after=expiry(new_cert)
     if not_after<=expiry(old_cert):
         raise ValueError('renewed certificate must extend the expiration')

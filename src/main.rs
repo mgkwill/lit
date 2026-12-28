@@ -28,7 +28,7 @@ struct Cli {
     human: bool,
 
     /// Output format: json, human, msgpack
-    #[arg(long, global = true, env = "LIT_OUTPUT")]
+    #[arg(long, global = true, env = "LIT_OUTPUT", value_parser = ["json", "human", "text", "msgpack"])]
     output: Option<String>,
 
     /// Passphrase for encrypted repositories (avoids interactive prompt)
@@ -300,7 +300,7 @@ enum Commands {
         message: Option<String>,
 
         /// Delete a tag
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "verify")]
         delete: bool,
 
         /// Sign tag with post-quantum signature (ML-DSA-87)
@@ -308,7 +308,7 @@ enum Commands {
         sign: bool,
 
         /// Verify tag signature
-        #[arg(long)]
+        #[arg(long, conflicts_with = "delete")]
         verify: bool,
 
         /// List all tags
@@ -374,11 +374,11 @@ enum Commands {
         target: String,
 
         /// Keep changes in staging
-        #[arg(long)]
+        #[arg(long, conflicts_with = "hard")]
         soft: bool,
 
         /// Discard all changes
-        #[arg(long)]
+        #[arg(long, conflicts_with = "soft")]
         hard: bool,
     },
 
@@ -551,7 +551,7 @@ enum Commands {
         host: String,
 
         /// Bearer token for authentication
-        #[arg(long, env = "LIT_API_TOKEN", hide_env_values = true)]
+        #[arg(long)]
         token: Option<String>,
 
         /// Authorized repository mapping (name=/path), repeatable
@@ -584,7 +584,7 @@ enum Commands {
         port: Option<u16>,
 
         /// Bearer token for HTTP authentication
-        #[arg(long, env = "LIT_MCP_TOKEN", hide_env_values = true)]
+        #[arg(long)]
         token: Option<String>,
 
         /// Authorized repository mapping (name=/path), repeatable
@@ -1075,50 +1075,17 @@ fn run() {
 
     let cli = Cli::parse();
 
-    // Enable airgap mode if flag is set
+    // Enable airgap mode if flag is set (banner printed only in Human mode after format resolution).
     if cli.airgapped {
         network::AirgapConfig::enable_airgap_mode();
-        eprintln!("🔒 AIRGAP MODE ENABLED - Network protocols blocked");
     }
 
-    // Set passphrase env var from CLI flags (so encryption functions pick it up)
-    if let Some(passphrase) = &cli.passphrase {
-        // SAFETY: Called in single-threaded main() before any thread spawning
-        unsafe {
-            std::env::set_var("LIT_PASSPHRASE", passphrase);
-        }
-    } else if let Some(file_path) = &cli.passphrase_file {
-        // SAFETY: Called in single-threaded main() before any thread spawning
-        unsafe {
-            std::env::set_var("LIT_PASSPHRASE_FILE", file_path);
-        }
-    }
-
-    // SECURITY: Clear passphrase from environment immediately after encryption
-    // subsystem reads it, to minimize exposure window. Deferred to after command
-    // dispatch so encryption functions can still read it.
-    // We use a scope guard pattern: set a flag to clear on exit.
-    struct PassphraseCleaner {
-        clear_passphrase: bool,
-        clear_passphrase_file: bool,
-    }
-    impl Drop for PassphraseCleaner {
-        fn drop(&mut self) {
-            // SAFETY: Called during main() cleanup, no other threads accessing env
-            unsafe {
-                if self.clear_passphrase {
-                    std::env::remove_var("LIT_PASSPHRASE");
-                }
-                if self.clear_passphrase_file {
-                    std::env::remove_var("LIT_PASSPHRASE_FILE");
-                }
-            }
-        }
-    }
-    let _passphrase_cleaner = PassphraseCleaner {
-        clear_passphrase: cli.passphrase.is_some(),
-        clear_passphrase_file: cli.passphrase_file.is_some(),
-    };
+    // Store CLI passphrase overrides in a thread-safe zeroizing in-process slot
+    // instead of mutating process environment variables across worker threads.
+    let _passphrase_cleaner = crypto::encryption::CliPassphraseGuard::install(
+        cli.passphrase.as_deref(),
+        cli.passphrase_file.as_deref(),
+    );
 
     // Load hierarchical two-class config (preferences + monotonically tightened policy).
     let (loaded_config, loaded_policy) =
@@ -1129,7 +1096,9 @@ fn run() {
                 let output = formatter::format_error(&e, "lit", early_format);
                 use std::io::Write;
                 let _ = std::io::stderr().write_all(&output);
-                let _ = std::io::stderr().write_all(b"\n");
+                if early_format != Format::MsgPack {
+                    let _ = std::io::stderr().write_all(b"\n");
+                }
                 process::exit(1);
             }
         };
@@ -1146,6 +1115,12 @@ fn run() {
             .as_deref()
             .or(Some(loaded_config.core.default_output.as_str())),
     );
+    if cli.airgapped && format == Format::Human {
+        eprintln!("🔒 AIRGAP MODE ENABLED - Network protocols blocked");
+    }
+    if loaded_policy.fips_mode && format == Format::Human {
+        eprintln!("Warning: security.fips_mode is legacy/unenforced; OpenLit is not a FIPS-validated module.");
+    }
 
     let cmd_name = cli_command_name(&cli.command);
 
@@ -1164,14 +1139,18 @@ fn run() {
                         crypto::encryption::clear_dek_cache();
                         process::exit(1);
                     }
-                    println!();
+                    if format != Format::MsgPack {
+                        println!();
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => {
                     let output = formatter::format_error(&e, cmd_name, format);
                     use std::io::Write;
                     let _ = std::io::stderr().write_all(&output);
-                    let _ = std::io::stderr().write_all(b"\n");
+                    if format != Format::MsgPack {
+                        let _ = std::io::stderr().write_all(b"\n");
+                    }
                     crypto::encryption::clear_dek_cache();
                     process::exit(1);
                 }
@@ -1333,6 +1312,7 @@ fn run() {
                     && !delete
                     && !list
                     && name.is_some());
+            let mut exit_code = 0;
             run!(commands::tag::execute_with_options(
                 name,
                 message,
@@ -1346,7 +1326,23 @@ fn run() {
                 key,
                 allowed_signers,
                 true,
-            ))
+            )
+            .inspect(|resp| {
+                if let response::TagResponse::Verify {
+                    valid: false,
+                    signature_status,
+                    ..
+                } = resp
+                {
+                    if signature_status.as_deref() != Some("unsigned") {
+                        exit_code = 1;
+                    }
+                }
+            }));
+            if exit_code != 0 {
+                crypto::encryption::clear_dek_cache();
+                process::exit(exit_code);
+            }
         }
         Commands::Key { command } => match command {
             CliKeyCommands::Generate { name, default } => {
@@ -1511,14 +1507,25 @@ fn run() {
                 max_results
             ))
         }
-        Commands::Watch { debounce, filter } => run!(commands::watch::execute(debounce, filter)),
+        Commands::Watch { debounce, filter } => {
+            run!(commands::watch::execute(debounce, filter), false)
+        }
         Commands::Verify {
             audit,
             allowed_signers,
-        } => run!(commands::verify::execute_with_full_options(
-            audit,
-            allowed_signers.as_deref()
-        )),
+        } => {
+            let mut valid = true;
+            run!(
+                commands::verify::execute_with_full_options(audit, allowed_signers.as_deref())
+                    .inspect(|resp| {
+                        valid = resp.valid;
+                    })
+            );
+            if !valid {
+                crypto::encryption::clear_dek_cache();
+                process::exit(1);
+            }
+        }
         Commands::Audit { command } => match command {
             CliAuditCommands::Verify { log } => {
                 let mut valid = true;
@@ -1586,7 +1593,7 @@ fn run() {
                         )
                     ));
                 }
-                run!(commands::serve::execute_stdio())
+                run!(commands::serve::execute_stdio(), false)
             } else if daemon {
                 if !repos.is_empty() || host != "127.0.0.1" {
                     run!(Err::<crate::response::ServeResponse, _>(
@@ -1596,12 +1603,28 @@ fn run() {
                         )
                     ));
                 }
+                let effective_token = token.or_else(|| {
+                    std::env::var("LIT_API_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                });
                 let port = port.unwrap_or(network::lit_protocol::DEFAULT_PORT);
-                run!(commands::transport_server::execute_daemon(port, token))
+                run!(commands::transport_server::execute_daemon(
+                    port,
+                    effective_token
+                ))
             } else {
+                let effective_token = token.or_else(|| {
+                    std::env::var("LIT_API_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                });
                 let port = port.unwrap_or(3000);
                 run!(commands::serve::execute_with_options(
-                    port, &host, token, repos
+                    port,
+                    &host,
+                    effective_token,
+                    repos
                 ))
             }
         }
@@ -1640,9 +1663,14 @@ fn run() {
                 ));
             }
             if let Some(p) = port {
+                let effective_token = token.or_else(|| {
+                    std::env::var("LIT_MCP_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                });
                 run!(commands::mcp_serve::execute_http_with_options(
                     p,
-                    token,
+                    effective_token,
                     repos,
                     allowed_origins
                 ))

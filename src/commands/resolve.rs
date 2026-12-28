@@ -262,6 +262,9 @@ fn resolve_manual(
     if state.result.is_none() {
         prepare_worktree(root, store, &mut state)?;
     }
+    if let Some(worktree) = &mut state.worktree {
+        worktree.resume(root, store)?;
+    }
     let (resolved, remaining): (Vec<_>, Vec<_>) = state
         .conflicts
         .into_iter()
@@ -274,12 +277,17 @@ fn resolve_manual(
         .into());
     }
 
-    struct ManualEntry {
-        path: String,
-        mode: String,
-        bytes: Vec<u8>,
-        #[cfg(unix)]
-        perms: Option<u32>,
+    enum ManualAction {
+        Write {
+            path: String,
+            mode: String,
+            bytes: Vec<u8>,
+            #[cfg(unix)]
+            perms: Option<u32>,
+        },
+        Delete {
+            path: String,
+        },
     }
 
     if !root.join(".lit").join("index").exists() {
@@ -291,12 +299,33 @@ fn resolve_manual(
     let mut index = Index::load(root)?;
     let mut new_entries = Vec::with_capacity(resolved.len());
 
+    let their_entries = read_tree(store, &state.target)
+        .ok()
+        .and_then(|t| super::merge::entries(store, &t).ok())
+        .unwrap_or_default();
+
     // Validate all requested files before mutating index or merge checkpoint.
     for conflict in &resolved {
         let target = super::worktree::safe_path(root, &conflict.path)?;
-        let meta = target
-            .symlink_metadata()
-            .map_err(|_| format!("Resolved file '{}' does not exist", conflict.path))?;
+        let meta = match target.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Accept deletion only when explicitly named or for a true delete/modify conflict,
+                // never silently for arbitrary missing files under `--all`.
+                let is_delete_modify = original.contains_key(&conflict.path)
+                    != their_entries.contains_key(&conflict.path);
+                if file.is_some() || is_delete_modify {
+                    new_entries.push(ManualAction::Delete {
+                        path: conflict.path.clone(),
+                    });
+                    continue;
+                }
+                return Err(format!("Resolved file '{}' does not exist", conflict.path).into());
+            }
+            Err(_) => {
+                return Err(format!("Resolved file '{}' does not exist", conflict.path).into());
+            }
+        };
         let (mode, bytes) = if meta.file_type().is_symlink() {
             #[cfg(unix)]
             {
@@ -340,7 +369,7 @@ fn resolve_manual(
         } else {
             None
         };
-        new_entries.push(ManualEntry {
+        new_entries.push(ManualAction::Write {
             path: conflict.path.clone(),
             mode,
             bytes,
@@ -354,21 +383,41 @@ fn resolve_manual(
         .as_mut()
         .ok_or("Missing merge worktree checkpoint")?;
 
-    for entry in new_entries {
-        let blob_hash = store.write(&Object::Blob(Blob::new(entry.bytes)))?;
-        let idx_entry = IndexEntry {
-            path: entry.path.clone(),
-            hash: blob_hash.to_string(),
-            mode: entry.mode,
-        };
-        index.entries.insert(entry.path.clone(), idx_entry.clone());
-        worktree.record_manual_resolution(
-            &entry.path,
-            original.get(&entry.path),
-            idx_entry,
-            #[cfg(unix)]
-            entry.perms,
-        );
+    for action in new_entries {
+        match action {
+            ManualAction::Write {
+                path,
+                mode,
+                bytes,
+                #[cfg(unix)]
+                perms,
+            } => {
+                let blob_hash = store.write(&Object::Blob(Blob::new(bytes)))?;
+                let idx_entry = IndexEntry {
+                    path: path.clone(),
+                    hash: blob_hash.to_string(),
+                    mode,
+                };
+                index.entries.insert(path.clone(), idx_entry.clone());
+                worktree.record_manual_resolution(
+                    &path,
+                    original.get(&path),
+                    Some(idx_entry),
+                    #[cfg(unix)]
+                    perms,
+                );
+            }
+            ManualAction::Delete { path } => {
+                index.remove(&path);
+                worktree.record_manual_resolution(
+                    &path,
+                    original.get(&path),
+                    None,
+                    #[cfg(unix)]
+                    None,
+                );
+            }
+        }
     }
 
     let index_path = root.join(".lit/index");

@@ -144,23 +144,11 @@ pub fn execute_with_options(
     })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn publish_lit_dir(
     source: &std::path::Path,
     target: &std::path::Path,
 ) -> Result<(), crate::errors::LitError> {
     super::worktree::publish_new_directory(source, target)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn publish_lit_dir(
-    source: &std::path::Path,
-    target: &std::path::Path,
-) -> Result<(), crate::errors::LitError> {
-    if target.symlink_metadata().is_ok() {
-        return Err("Repository .lit directory already exists".into());
-    }
-    fs::rename(source, target).map_err(|e| format!("Failed to publish .lit directory: {e}").into())
 }
 
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), crate::errors::LitError> {

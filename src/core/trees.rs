@@ -112,7 +112,20 @@ pub fn collect_tree_entries_with_gitlinks(
     prefix: &str,
 ) -> Result<Vec<(String, TreeEntry)>, String> {
     let mut files = Vec::new();
+    let mut seen_names = BTreeSet::new();
     for entry in &tree.entries {
+        if !is_valid_tree_entry_name(&entry.name) {
+            return Err(format!(
+                "Invalid tree entry name {:?} under '{prefix}'",
+                entry.name
+            ));
+        }
+        if !seen_names.insert(entry.name.as_str()) {
+            return Err(format!(
+                "Duplicate tree entry name {:?} under '{prefix}'",
+                entry.name
+            ));
+        }
         let path = if prefix.is_empty() {
             entry.name.clone()
         } else {
@@ -132,12 +145,56 @@ pub fn collect_tree_entries_with_gitlinks(
     Ok(files)
 }
 
+/// Return `true` if a path component aliases reserved `.lit` or `.git` metadata
+/// on Unix, macOS, or Windows (including trailing dots/spaces, NTFS ADS suffixes,
+/// and 8.3 short-name aliases).
+pub(crate) fn is_reserved_vcs_component(component: &str) -> bool {
+    let base = component.split(':').next().unwrap_or(component);
+    let trimmed = base.trim_end_matches(['.', ' ']);
+    if trimmed.eq_ignore_ascii_case(".lit") || trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    if let Some((stem, idx)) = trimmed.rsplit_once('~') {
+        if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
+            let s = stem.trim_end_matches(['.', ' ']);
+            if s.eq_ignore_ascii_case("LIT")
+                || s.eq_ignore_ascii_case("GIT")
+                || s.eq_ignore_ascii_case(".LIT")
+                || s.eq_ignore_ascii_case(".GIT")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validate a single tree entry name on read or verify without rejecting legacy
+/// POSIX filenames that contain backslashes.
+pub(crate) fn is_valid_tree_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\0')
+        && !is_reserved_vcs_component(name)
+}
+
 fn validate_component(component: &str, full_path: &str) -> Result<(), String> {
     if component.is_empty() || component == "." || component == ".." || component.contains('\0') {
         return Err(format!("Invalid tree path component in '{full_path}'"));
     }
-    if component.eq_ignore_ascii_case(".lit") || component.eq_ignore_ascii_case(".git") {
+    if is_reserved_vcs_component(component) {
         return Err(format!("Reserved metadata path rejected: '{full_path}'"));
+    }
+    // Reject Windows drive-letter prefixes (e.g. `C:foo`) and backslash traversal on write.
+    #[cfg(windows)]
+    if component.contains('\\')
+        || (component.len() >= 2
+            && component.as_bytes()[0].is_ascii_alphabetic()
+            && component.as_bytes()[1] == b':')
+    {
+        return Err(format!("Invalid tree path component in '{full_path}'"));
     }
     Ok(())
 }
@@ -224,5 +281,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("conflict"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_reserved_vcs_variants_windows_ads_and_83() {
+        for name in [
+            ".lit",
+            ".LIT",
+            ".lit.",
+            ".lit ",
+            ".git",
+            ".GIT",
+            ".git.",
+            ".git ",
+            ".lit::$DATA",
+            ".git:stream",
+            "LIT~1",
+            "lit~2",
+            "GIT~1",
+            "git~9",
+        ] {
+            assert!(is_reserved_vcs_component(name), "expected reserved: {name}");
+        }
+        for safe in ["literal.txt", "git_notes.md", "my.lit.file", "src"] {
+            assert!(!is_reserved_vcs_component(safe), "expected allowed: {safe}");
+        }
     }
 }

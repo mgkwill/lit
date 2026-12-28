@@ -82,6 +82,9 @@ pub fn create(destination: &Path, base: &str, branch: &str) -> Result<WorkspaceR
     )?;
     populate(&source, checkout, base)?;
 
+    // Reject symlink targets escaping the workspace or referencing `.lit`/`.git`
+    // BEFORE installing any files into the staging checkout.
+    validate_commit_symlinks(checkout, base)?;
     super::worktree::install(checkout, None, base, Some(branch))?;
     update_head(checkout, branch)?;
     write_ref(checkout, WORKSPACE_BASE_REF, base)?;
@@ -164,10 +167,17 @@ fn copy_git_identities(
 fn configure_encryption(source: &Path, checkout: &Path) -> Result<(), LitError> {
     let mut config = EncryptionConfig::load(source).map_err(LitError::encryption)?;
     if config.enabled {
+        let head_path = checkout.join(".lit").join("HEAD");
+        let head_text = fs::read_to_string(&head_path)
+            .map_err(|e| LitError::io(format!("Failed to read workspace HEAD: {e}")))?;
         // Initialize the new key while the repository still has an empty index.
         config.key_file = ".lit/keys/workspace.key".to_owned();
         config.save(checkout).map_err(LitError::encryption)?;
         Index::new().save(checkout).map_err(LitError::encryption)?;
+        let encoded = crate::core::refs::encode_ref_file(checkout, &head_path, &head_text)
+            .map_err(LitError::encryption)?;
+        crate::core::refs::atomic_write_file(checkout, &head_path, &encoded)
+            .map_err(LitError::io)?;
     }
     Ok(())
 }
@@ -183,23 +193,70 @@ fn verify_checkout(root: &Path) -> Result<(), LitError> {
     Ok(())
 }
 
+fn validate_symlink_target(link: &Path, label: &str) -> Result<(), LitError> {
+    if link.components().any(|component| match component {
+        Component::Normal(name) => {
+            crate::core::trees::is_reserved_vcs_component(&name.to_string_lossy())
+        }
+        Component::CurDir => false,
+        _ => true,
+    }) {
+        return Err(LitError::repository(format!(
+            "Workspace symlink must use a relative path without parent or metadata traversal: {label}",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_commit_symlinks(root: &Path, commit_hash: &str) -> Result<(), LitError> {
+    let store = ObjectStore::new(root);
+    let Object::Commit(commit) = store.read(&ObjectHash::from_hex(commit_hash.to_owned()))? else {
+        return Err(LitError::repository(
+            "Workspace base must identify a commit",
+        ));
+    };
+    let Object::Tree(tree) = store.read(&commit.tree)? else {
+        return Err(LitError::repository(
+            "Workspace base commit tree is invalid",
+        ));
+    };
+    let entries = crate::core::trees::collect_tree_entries_with_gitlinks(&tree, &store, "")?;
+    for (path, entry) in entries {
+        if entry.mode == "120000" {
+            let Object::Blob(blob) = store.read(&entry.hash)? else {
+                return Err(LitError::repository(format!(
+                    "Workspace symlink entry {path} is not a blob"
+                )));
+            };
+            #[cfg(unix)]
+            let link_path = {
+                use std::os::unix::ffi::OsStrExt;
+                PathBuf::from(std::ffi::OsStr::from_bytes(&blob.content))
+            };
+            #[cfg(not(unix))]
+            let link_path = {
+                let s = std::str::from_utf8(&blob.content)
+                    .map_err(|_| LitError::repository("Invalid UTF-8 symlink target"))?;
+                PathBuf::from(s)
+            };
+            validate_symlink_target(&link_path, &path)?;
+        }
+    }
+    Ok(())
+}
+
 fn sync_checkout(root: &Path) -> Result<(), LitError> {
     for entry in WalkDir::new(root).contents_first(true) {
         let entry = entry.map_err(|error| LitError::io(error.to_string()))?;
         if entry.file_type().is_symlink() {
             let link = fs::read_link(entry.path())?;
-            if link.components().any(|component| match component {
-                Component::Normal(name) => {
-                    name.eq_ignore_ascii_case(".lit") || name.eq_ignore_ascii_case(".git")
-                }
-                Component::CurDir => false,
-                _ => true,
-            }) {
-                return Err(LitError::repository(format!(
-                    "Workspace symlink must use a relative path without parent or metadata traversal: {}",
-                    entry.path().strip_prefix(root).unwrap_or(entry.path()).display(),
-                )));
-            }
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or(entry.path())
+                .display()
+                .to_string();
+            validate_symlink_target(&link, &rel)?;
         } else {
             File::open(entry.path())?.sync_all()?;
         }
@@ -436,21 +493,25 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
         // except the workspace pin itself so unique commits are not silently lost.
         let refs_dir = target.join(".lit/refs");
         if refs_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            let mut stack = vec![refs_dir];
+            let mut stack = vec![refs_dir.clone()];
             while let Some(dir) = stack.pop() {
                 for entry in fs::read_dir(&dir)? {
                     let entry = entry?;
                     let path = entry.path();
                     let emeta = path.symlink_metadata()?;
-                    if emeta.is_dir() {
+                    if emeta.file_type().is_symlink() {
+                        return Err(LitError::repository(
+                            "Workspace has unexpected symlink under .lit/refs/; re-run with --force to destroy",
+                        ));
+                    } else if emeta.is_dir() {
                         stack.push(path);
                     } else if emeta.is_file() {
                         let rel = path
-                            .strip_prefix(&target)
+                            .strip_prefix(&refs_dir)
                             .unwrap_or(&path)
-                            .to_string_lossy();
-                        if rel == WORKSPACE_BASE_REF || rel == format!(".lit/{WORKSPACE_BASE_REF}")
-                        {
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if rel == WORKSPACE_BASE_REF {
                             continue;
                         }
                         let ref_oid = crate::core::refs::read_ref_file(&target, &path)?
@@ -461,6 +522,10 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
                                 "Workspace has refs pointing away from its pinned base; re-run with --force to destroy",
                             ));
                         }
+                    } else {
+                        return Err(LitError::repository(
+                            "Workspace has unexpected entry under .lit/refs/; re-run with --force to destroy",
+                        ));
                     }
                 }
             }
@@ -475,9 +540,10 @@ pub fn destroy(path: &Path, force: bool) -> Result<WorkspaceDestroyResponse, Lit
         let stash_path = target.join(".lit/stash");
         if let Ok(smeta) = stash_path.symlink_metadata() {
             if smeta.is_file() {
-                let raw = fs::read_to_string(&stash_path)
+                let raw_bytes = fs::read(&stash_path)
                     .map_err(|e| LitError::repository(format!("Cannot inspect stash file: {e}")))?;
-                let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+                let decoded = super::stash::decode_stash_bytes(&target, &raw_bytes)?;
+                let parsed: serde_json::Value = serde_json::from_slice(&decoded).map_err(|_| {
                     LitError::repository(
                         "Workspace has malformed stash state; re-run with --force to destroy",
                     )

@@ -148,7 +148,10 @@ def connect(root, *, readonly=False):
     else:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         root.chmod(0o700)
-        db = sqlite3.connect(root / 'queue.sqlite')
+        db_path = root / 'queue.sqlite'
+        db = sqlite3.connect(db_path)
+        if db_path.exists() and not db_path.is_symlink():
+            db_path.chmod(0o600)
     db.row_factory = sqlite3.Row
     db.execute(f'PRAGMA busy_timeout={BUSY_TIMEOUT_MS}')
     if not readonly:
@@ -368,6 +371,7 @@ def initialize_broker(db):
     if read_journal_mode(db) == 'wal':
         raise ValueError('SQLite WAL mode is not permitted for broker authority state')
     previous_version = read_schema_version(db)
+    had_mutation_revision = read_mutation_revision(db) is not None
     existing_tables = {
         name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
@@ -381,9 +385,13 @@ def initialize_broker(db):
         fresh = tuple(t for t in BROKER_TABLES if t not in existing_tables)
         repaired_old = _install_triggers(db, preexisting, treat_missing_as_repair=(previous_version is not None))
         repaired_new = _install_triggers(db, fresh, treat_missing_as_repair=(previous_version is not None))
-        # Advance mutation_revision when upgrading schema or repairing drifted/missing triggers
+        # Advance mutation_revision when upgrading schema (including pre-versioned DBs
+        # that already tracked mutation_revision) or repairing drifted/missing triggers
         # or recreating dropped tables so the next replica sync persists the repaired state.
-        if repaired_old or repaired_new or (previous_version is not None and previous_version < SCHEMA_VERSION):
+        upgraded = (previous_version is not None and previous_version < SCHEMA_VERSION) or (
+            previous_version is None and had_mutation_revision
+        )
+        if repaired_old or repaired_new or upgraded:
             bump_mutation_revision(db)
         if read_user_version(db) < SCHEMA_VERSION:
             db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')

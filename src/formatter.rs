@@ -54,7 +54,7 @@ pub fn format_response<R: CommandResponse + Serialize>(response: &R, format: For
                 command: response.command_name(),
                 data,
             };
-            rmp_serde::to_vec(&envelope).unwrap_or_default()
+            rmp_serde::to_vec_named(&envelope).unwrap_or_default()
         }
     }
 }
@@ -86,7 +86,7 @@ pub fn format_error(error: &LitError, command: &str, format: Format) -> Vec<u8> 
             }
             out.into_bytes()
         }
-        Format::MsgPack => rmp_serde::to_vec(&err_obj).unwrap_or_default(),
+        Format::MsgPack => rmp_serde::to_vec_named(&err_obj).unwrap_or_default(),
     }
 }
 

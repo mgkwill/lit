@@ -243,11 +243,12 @@ impl LitError {
     /// Structured errors return their explicitly curated `public_message`.
     /// Legacy string variants pass through lightweight secret/credential redaction
     /// while preserving actionable relative diagnostics expected by existing CLI callers.
-    pub fn user_message(&self) -> &str {
-        match self {
-            LitError::Structured { public_message, .. } => public_message,
+    pub fn user_message(&self) -> std::borrow::Cow<'_, str> {
+        let raw = match self {
+            LitError::Structured { public_message, .. } => public_message.as_str(),
             other => other.internal_message(),
-        }
+        };
+        redact_sensitive_text(raw)
     }
 
     /// Actionable suggestions for agents to resolve the error
@@ -383,6 +384,79 @@ fn get_secure_log_path() -> Result<std::path::PathBuf, String> {
     }
 
     Ok(log_file)
+}
+
+/// Redact embedded bearer tokens, URL userinfo/query/fragment, and key=value secrets
+/// from legacy error strings while preserving file paths and diagnostic context.
+fn redact_sensitive_text(raw: &str) -> std::borrow::Cow<'_, str> {
+    let lower = raw.to_ascii_lowercase();
+    let needs_scan = raw.contains("://")
+        || lower.contains("bearer ")
+        || lower.contains("password=")
+        || lower.contains("passphrase=")
+        || lower.contains("token=")
+        || lower.contains("secret=")
+        || lower.contains("authorization:");
+    if !needs_scan {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        // Redact `scheme://user:pass@host/path?query#frag`
+        if let Some(rel) = raw[i..].find("://") {
+            let scheme_pos = i + rel;
+            let token_start = raw[i..scheme_pos]
+                .rfind([' ', '\t', '\n', '"', '\'', '(', '=', ','])
+                .map(|p| i + p + 1)
+                .unwrap_or(i);
+            let url_end = raw[scheme_pos + 3..]
+                .find([' ', '\t', '\n', '"', '\'', ')', ','])
+                .map(|p| scheme_pos + 3 + p)
+                .unwrap_or(raw.len());
+            out.push_str(&raw[i..token_start]);
+            out.push_str(&crate::network::endpoint::sanitize_url_for_audit(
+                &raw[token_start..url_end],
+            ));
+            i = url_end;
+            continue;
+        }
+        out.push_str(&raw[i..]);
+        break;
+    }
+
+    // Redact Bearer tokens and common secret assignments (`password=...`, `token=...`, etc.).
+    let mut redacted = out;
+    for marker in [
+        "Bearer ",
+        "bearer ",
+        "password=",
+        "PASSWORD=",
+        "passphrase=",
+        "PASSPHRASE=",
+        "token=",
+        "TOKEN=",
+        "secret=",
+        "SECRET=",
+    ] {
+        let mut search_from = 0;
+        while let Some(pos) = redacted[search_from..].find(marker) {
+            let val_start = search_from + pos + marker.len();
+            let val_end = redacted[val_start..]
+                .find([' ', '\t', '\n', '\r', '"', '\'', ')', ',', ';', '&'])
+                .map(|p| val_start + p)
+                .unwrap_or(redacted.len());
+            if val_end > val_start && &redacted[val_start..val_end] != "<redacted>" {
+                redacted.replace_range(val_start..val_end, "<redacted>");
+                search_from = val_start + "<redacted>".len();
+            } else {
+                search_from = val_start;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(redacted)
 }
 
 #[cfg(test)]

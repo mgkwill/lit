@@ -100,7 +100,7 @@ pub fn execute_with_options(
     }
 
     if interactive {
-        return rebase_interactive(&repo_root, &base);
+        return rebase_interactive(&repo_root, &base, onto);
     }
 
     rebase_noninteractive(&repo_root, &base, onto)
@@ -195,6 +195,54 @@ fn rebase_noninteractive(
     let commits_to_replay = collect_commits_since(&store, &head_hash, fork_point.as_ref())?;
 
     if commits_to_replay.is_empty() {
+        if onto_hash != head_hash {
+            super::reflog::validate_head_reflog(
+                repo_root,
+                if detached {
+                    None
+                } else {
+                    Some(current_branch.as_str())
+                },
+            )?;
+            let head_tree = match store.read(&head_hash)? {
+                Object::Commit(c) => c.tree,
+                _ => return Err("HEAD is not a commit".into()),
+            };
+            let onto_tree = match store.read(&onto_hash)? {
+                Object::Commit(c) => c.tree,
+                _ => return Err("Target rebase onto is not a commit".into()),
+            };
+            let publication = if detached {
+                RefPublication::Detached {
+                    hash: onto_hash.as_str(),
+                }
+            } else {
+                RefPublication::Branch {
+                    name: &current_branch,
+                    hash: onto_hash.as_str(),
+                }
+            };
+            transition_tree(repo_root, &store, &head_tree, &onto_tree, publication)?;
+            super::reflog::record_head_move(
+                repo_root,
+                if detached {
+                    None
+                } else {
+                    Some(current_branch.as_str())
+                },
+                head_hash.as_str(),
+                onto_hash.as_str(),
+                "rebase",
+                &format!("rebase onto {}", onto_hash.short()),
+            )?;
+            return Ok(RebaseResponse {
+                rebased_commits: 0,
+                onto: onto_hash.short(),
+                branch: current_branch,
+                message: format!("Moved to {}", onto_hash.short()),
+                todo: None,
+            });
+        }
         return Ok(RebaseResponse {
             rebased_commits: 0,
             onto: onto_hash.short(),
@@ -263,10 +311,18 @@ fn rebase_noninteractive(
     result
 }
 
-fn rebase_interactive(repo_root: &Path, base: &str) -> Result<RebaseResponse, LitError> {
+fn rebase_interactive(
+    repo_root: &Path,
+    base: &str,
+    onto: Option<String>,
+) -> Result<RebaseResponse, LitError> {
     let store = ObjectStore::new(repo_root);
 
     let base_hash = resolve_commit(repo_root, base)?;
+    let onto_hash = match &onto {
+        Some(o) => resolve_commit(repo_root, o)?,
+        None => base_hash.clone(),
+    };
     let head_state = read_head_state(repo_root)?;
     let (current_branch, head_hash, detached) = match head_state {
         HeadState::Attached { branch, target } => (branch, ObjectHash::from_hex(target), false),
@@ -284,7 +340,7 @@ fn rebase_interactive(repo_root: &Path, base: &str) -> Result<RebaseResponse, Li
     if is_ancestor(&store, &head_hash, &base_hash)? {
         return Ok(RebaseResponse {
             rebased_commits: 0,
-            onto: base_hash.short(),
+            onto: onto_hash.short(),
             branch: current_branch,
             message: "Nothing to rebase".to_string(),
             todo: None,
@@ -297,7 +353,7 @@ fn rebase_interactive(repo_root: &Path, base: &str) -> Result<RebaseResponse, Li
     if commits.is_empty() {
         return Ok(RebaseResponse {
             rebased_commits: 0,
-            onto: base_hash.short(),
+            onto: onto_hash.short(),
             branch: current_branch,
             message: "Nothing to rebase".to_string(),
             todo: None,
@@ -317,7 +373,7 @@ fn rebase_interactive(repo_root: &Path, base: &str) -> Result<RebaseResponse, Li
 
     let progress = RebaseProgress {
         detached,
-        current_parent: base_hash.to_string(),
+        current_parent: onto_hash.to_string(),
         next_index: 0,
         replayed: 0,
         ..Default::default()
@@ -327,14 +383,14 @@ fn rebase_interactive(repo_root: &Path, base: &str) -> Result<RebaseResponse, Li
         repo_root,
         &current_branch,
         head_hash.as_str(),
-        base_hash.as_str(),
+        onto_hash.as_str(),
         &todo,
         &progress,
     )?;
 
     Ok(RebaseResponse {
         rebased_commits: 0,
-        onto: base_hash.short(),
+        onto: onto_hash.short(),
         branch: current_branch,
         message: format!(
             "Interactive rebase started with {} commit(s). Edit .lit/rebase/todo.json and run `lit rebase --continue`",
@@ -420,28 +476,56 @@ fn rebase_continue(repo_root: &Path) -> Result<RebaseResponse, LitError> {
 
         for path in &progress.conflict_files {
             let full = safe_path(repo_root, path)?;
-            let meta = full
-                .symlink_metadata()
-                .map_err(|_| format!("Conflicting file '{path}' is missing"))?;
-            if !meta.is_file() {
-                return Err(format!(
-                    "Conflicting path '{path}' must be a regular file to continue rebase"
-                )
-                .into());
-            }
-            let bytes = fs::read(&full).map_err(|e| format!("Failed to read '{path}': {e}"))?;
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                if has_conflict_markers(text) {
+            match full.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    index.remove(path);
+                    resolved_entries.remove(path);
+                }
+                Err(e) => return Err(format!("Failed to inspect '{path}': {e}").into()),
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::ffi::OsStrExt;
+                        let target = fs::read_link(&full)
+                            .map_err(|e| format!("Failed to read symlink '{path}': {e}"))?;
+                        let blob_hash = store.write(&Object::Blob(Blob::new(
+                            target.as_os_str().as_bytes().to_vec(),
+                        )))?;
+                        index.add(path.clone(), blob_hash.to_string(), "120000".to_string());
+                        resolved_entries
+                            .insert(path.clone(), (blob_hash.to_string(), "120000".to_string()));
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        return Err(format!(
+                            "Unsupported symlink conflict resolution for '{path}'"
+                        )
+                        .into());
+                    }
+                }
+                Ok(meta) if meta.is_file() => {
+                    let bytes =
+                        fs::read(&full).map_err(|e| format!("Failed to read '{path}': {e}"))?;
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        if has_conflict_markers(text) {
+                            return Err(format!(
+                                "Unresolved conflict markers remain in '{path}'. Resolve conflicts before running 'lit rebase --continue'."
+                            )
+                            .into());
+                        }
+                    }
+                    let blob_hash = store.write(&Object::Blob(Blob::new(bytes)))?;
+                    let mode = super::status::regular_file_mode(&meta).to_string();
+                    index.add(path.clone(), blob_hash.to_string(), mode.clone());
+                    resolved_entries.insert(path.clone(), (blob_hash.to_string(), mode));
+                }
+                Ok(_) => {
                     return Err(format!(
-                        "Unresolved conflict markers remain in '{path}'. Resolve conflicts before running 'lit rebase --continue'."
+                        "Conflicting path '{path}' must be a regular file, symlink, or deleted to continue rebase"
                     )
                     .into());
                 }
             }
-            let blob_hash = store.write(&Object::Blob(Blob::new(bytes)))?;
-            let mode = super::status::regular_file_mode(&meta).to_string();
-            index.add(path.clone(), blob_hash.to_string(), mode.clone());
-            resolved_entries.insert(path.clone(), (blob_hash.to_string(), mode));
         }
         index.save(repo_root)?;
 
@@ -766,6 +850,52 @@ fn rebase_abort(repo_root: &Path) -> Result<RebaseResponse, LitError> {
         .and_then(|p| p.paused_tree.as_deref())
         .map(|h| ObjectHash::from_hex(h.to_string()))
         .unwrap_or_else(|| orig_tree.clone());
+    // Restore paused conflict files back to their paused_tree content so edited
+    // conflict files do not block `lit rebase --abort`, while still protecting all
+    // unrelated dirty/untracked files via `transition_tree`.
+    if let Some(ref progress) = progress_opt {
+        if let Some(ref paused_tree_hex) = progress.paused_tree {
+            if !progress.conflict_files.is_empty() {
+                let Object::Tree(ptree) =
+                    store.read(&ObjectHash::from_hex(paused_tree_hex.clone()))?
+                else {
+                    return Err("Paused rebase tree is invalid".into());
+                };
+                let p_entries: std::collections::BTreeMap<String, crate::core::TreeEntry> =
+                    crate::core::trees::collect_tree_entries_with_gitlinks(&ptree, &store, "")?
+                        .into_iter()
+                        .collect();
+                let mut index = Index::load(repo_root)?;
+                let mut created_dirs = Vec::new();
+                for path in &progress.conflict_files {
+                    let target = safe_path(repo_root, path)?;
+                    if let Some(entry) = p_entries.get(path) {
+                        if entry.object_type == "gitlink" || entry.mode == "160000" {
+                            continue;
+                        }
+                        let Object::Blob(blob) = store.read(&entry.hash)? else {
+                            return Err(format!("Expected blob for conflict file '{path}'").into());
+                        };
+                        super::worktree::ensure_parent_dirs_nofollow(
+                            repo_root,
+                            path,
+                            &mut created_dirs,
+                        )?;
+                        let _ = fs::remove_file(&target);
+                        super::worktree::materialize(&target, &entry.mode, &blob.content)?;
+                        index.add(path.clone(), entry.hash.to_string(), entry.mode.clone());
+                    } else if target
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+                    {
+                        fs::remove_file(&target).map_err(|e| e.to_string())?;
+                        index.remove(path);
+                    }
+                }
+                index.save(repo_root)?;
+            }
+        }
+    }
     if source_tree != orig_tree {
         transition_tree(
             repo_root,
@@ -823,9 +953,18 @@ fn collect_commits_since(
             if !base_ancestors.insert(h.to_string()) {
                 continue;
             }
-            if let Ok(Object::Commit(c)) = store.read(&h) {
-                for p in c.parents {
-                    queue.push_back(p);
+            match store.read(&h)? {
+                Object::Commit(c) => {
+                    for p in c.parents {
+                        queue.push_back(p);
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "Expected commit object for {}, found {}",
+                        h.short(),
+                        other.type_name()
+                    ));
                 }
             }
         }

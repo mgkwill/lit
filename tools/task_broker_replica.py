@@ -264,7 +264,10 @@ class Client:
             timeout = 45 if len(self.urls)==1 or route in ('/provider','/promote') else 3
             try:
                 with self.opener.open(Request(url+route,data,headers),timeout=timeout) as response:
-                    result = response.read(MAX_SNAPSHOT+1) if binary else json.load(response)
+                    raw_reply = response.read(MAX_SNAPSHOT+1)
+                    if len(raw_reply) > MAX_SNAPSHOT:
+                        raise ReplicaUnavailable('authority response too large')
+                    result = raw_reply if binary else json.loads(raw_reply)
             except HTTPError as error:
                 with error:
                     if route == '/provider' and error.headers.get('X-Lit-Provider') == 'github':

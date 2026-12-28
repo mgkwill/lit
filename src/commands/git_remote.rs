@@ -137,9 +137,11 @@ pub(super) fn discover(url: &str) -> Result<Option<GitRemote<'_>>, LitError> {
             url: Cow::Borrowed(url),
             transport: Transport::File,
         };
-        let cwd = std::env::current_dir()?;
+        let Ok(isolated) = tempfile::tempdir() else {
+            return Ok(None);
+        };
         let found = transport_output(
-            git_transport(&cwd, &remote)?.args(["ls-remote", "--", url]),
+            git_transport(isolated.path(), &remote)?.args(["ls-remote", "--", url]),
             "discover",
         )
         .is_ok();
@@ -182,10 +184,12 @@ pub(super) fn discover(url: &str) -> Result<Option<GitRemote<'_>>, LitError> {
         }
         Err(ureq::Error::Status(401, response)) => {
             // Recognize authenticated HTTPS Git remotes (e.g. GitHub/GitLab `.git` URLs).
+            // Apply the exact same strict URL validation as explicit `git+https://` remotes.
             let has_auth_challenge = response.header("WWW-Authenticate").is_some();
             if transport == Transport::Https
                 && has_auth_challenge
                 && url.trim_end_matches('/').ends_with(".git")
+                && explicit(&format!("git+{url}")).is_ok()
             {
                 Ok(Some(GitRemote {
                     url: Cow::Borrowed(url),
@@ -237,7 +241,8 @@ fn ensure_cache_mirror(root: &Path, remote_url: &str) -> Result<PathBuf, LitErro
         "{}.url",
         hex::encode(Sha256::digest(remote_url.as_bytes()))
     ));
-    let _ = fs::write(url_file, format!("{remote_url}\n"));
+    let safe_url = crate::network::endpoint::sanitize_url_for_audit(remote_url);
+    let _ = fs::write(url_file, format!("{safe_url}\n"));
     Ok(mirror)
 }
 
@@ -269,6 +274,14 @@ fn git_transport(root: &Path, remote: &GitRemote<'_>) -> Result<Command, LitErro
         .env_remove("GIT_TRACE_CURL")
         .env_remove("GIT_CURL_VERBOSE");
     crate::config::scrub_secret_env(&mut command);
+    if matches!(
+        remote.transport,
+        Transport::Https | Transport::AuthenticatedHttps
+    ) {
+        if let Some(ca_bundle) = local_path("LIT_CA_BUNDLE")? {
+            command.args(["-c", &format!("http.sslCAInfo={ca_bundle}")]);
+        }
+    }
     match remote.transport {
         Transport::AuthenticatedHttps => {
             command.args(["-c", "credential.useHttpPath=true"]);
@@ -664,7 +677,9 @@ fn load_verified_export_map(root: &Path, mirror: &Path) -> HashMap<String, Strin
         return HashMap::new();
     }
 
-    // H7: Verify every mapped Git object actually hashes to its recorded Lit ID (including deps).
+    // H7: Verify every mapped Git object actually hashes to its recorded Lit ID (including deps)
+    // AND that the local Lit repository still holds that object.
+    let store = crate::storage::ObjectStore::new(root);
     let mut verified_git_to_lit: HashMap<String, crate::core::ObjectHash> = HashMap::new();
     let mut remaining: Vec<String> = loaded.keys().cloned().collect();
     loop {
@@ -680,7 +695,9 @@ fn load_verified_export_map(root: &Path, mirror: &Path) -> HashMap<String, Strin
             if deps.iter().all(|d| verified_git_to_lit.contains_key(d)) {
                 if let Ok(lit_obj) = obj.to_lit(&verified_git_to_lit) {
                     let computed = lit_obj.hash();
-                    if git_to_lit.get(&git_id).map(String::as_str) == Some(computed.as_str()) {
+                    if git_to_lit.get(&git_id).map(String::as_str) == Some(computed.as_str())
+                        && store.read_verified(&computed).is_ok()
+                    {
                         verified_git_to_lit.insert(git_id, computed);
                         progressed = true;
                         continue;
@@ -740,14 +757,21 @@ pub(super) fn push(
     }
 
     // Preserve local identities when a future fetch sees a Git object we exported.
-    let mapping = root.join(".lit/git-export-map");
-    fs::create_dir_all(&mapping).map_err(|e| e.to_string())?;
-    for (lit_id, git_id) in &objects {
-        let path = mapping.join(git_id);
-        if !path.exists() || lit_id == &local_hash {
-            let mut file = tempfile::NamedTempFile::new_in(&mapping).map_err(|e| e.to_string())?;
-            writeln!(file, "{lit_id}").map_err(|e| e.to_string())?;
-            file.persist(path).map_err(|e| e.error.to_string())?;
+    // Skip writing plaintext mapping files inside encrypted repositories.
+    let enc_enabled = crate::crypto::encryption::EncryptionConfig::load(root)
+        .map(|c| c.enabled)
+        .unwrap_or(true);
+    if !enc_enabled {
+        let mapping = root.join(".lit/git-export-map");
+        fs::create_dir_all(&mapping).map_err(|e| e.to_string())?;
+        for (lit_id, git_id) in &objects {
+            let path = mapping.join(git_id);
+            if !path.exists() || lit_id == &local_hash {
+                let mut file =
+                    tempfile::NamedTempFile::new_in(&mapping).map_err(|e| e.to_string())?;
+                writeln!(file, "{lit_id}").map_err(|e| e.to_string())?;
+                file.persist(path).map_err(|e| e.error.to_string())?;
+            }
         }
     }
 

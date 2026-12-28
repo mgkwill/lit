@@ -56,17 +56,24 @@ pub fn resolve_url(url: &str) -> Result<PathBuf, String> {
 /// Resolve a remote URL to a local path.
 pub fn resolve_path(url: &str) -> Result<PathBuf, String> {
     let path = if let Some(stripped) = url.strip_prefix("file://") {
+        let local_stripped = stripped.strip_prefix("localhost").unwrap_or(stripped);
         url::Url::parse(url)
             .ok()
             .filter(|parsed| {
-                stripped.starts_with('/')
-                    && !stripped.starts_with("//")
-                    && parsed.host_str().is_none()
+                local_stripped.starts_with('/')
+                    && !local_stripped.starts_with("//")
+                    && matches!(parsed.host_str(), None | Some("localhost"))
                     && parsed.query().is_none()
                     && parsed.fragment().is_none()
             })
-            .and_then(|parsed| parsed.to_file_path().ok())
-            .unwrap_or_else(|| PathBuf::from(stripped))
+            .and_then(|parsed| {
+                if parsed.host_str() == Some("localhost") {
+                    Some(PathBuf::from(parsed.path()))
+                } else {
+                    parsed.to_file_path().ok()
+                }
+            })
+            .unwrap_or_else(|| PathBuf::from(local_stripped))
     } else {
         PathBuf::from(url)
     };
@@ -358,8 +365,7 @@ pub(crate) fn validate_tree_entry(entry: &crate::core::TreeEntry) -> Result<(), 
     if name.is_empty()
         || name.contains(['/', '\\', '\0'])
         || matches!(name.as_str(), "." | "..")
-        || name.eq_ignore_ascii_case(".git")
-        || name.eq_ignore_ascii_case(".lit")
+        || crate::core::trees::is_reserved_vcs_component(name)
     {
         return Err(format!("Invalid tree entry name: '{name}'"));
     }
@@ -571,6 +577,23 @@ impl RemoteRepo {
             TransportKind::Https => {
                 let base = url.trim_end_matches('/').to_string();
                 let token = std::env::var("LIT_TOKEN").ok().filter(|s| !s.is_empty());
+                if token.is_some() && base.starts_with("http://") {
+                    let host = url::Url::parse(&base)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                        .unwrap_or_default();
+                    let host_clean = host.trim_start_matches('[').trim_end_matches(']');
+                    let is_loopback = matches!(host_clean, "127.0.0.1" | "localhost" | "::1");
+                    let allow_plaintext = std::env::var("LIT_ALLOW_PLAINTEXT_TOKEN")
+                        .ok()
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    if !is_loopback && !allow_plaintext {
+                        return Err(
+                            "Refusing to send LIT_TOKEN over plaintext http:// to non-loopback host (set LIT_ALLOW_PLAINTEXT_TOKEN=1 to override)"
+                                .to_string(),
+                        );
+                    }
+                }
                 Ok(RemoteRepo::Http {
                     base_url: base,
                     token,

@@ -12,6 +12,7 @@ pub fn execute(count: usize, oneline: bool) -> Result<LogResponse, crate::errors
             return Ok(LogResponse {
                 branch: Some(branch),
                 commits: vec![],
+                oneline,
             });
         }
         HeadState::Attached { branch, target } => (Some(branch), target),
@@ -47,12 +48,13 @@ pub fn execute(count: usize, oneline: bool) -> Result<LogResponse, crate::errors
                 current = commit.parents[0].clone();
             }
             Ok(_) => return Err("Expected commit object".into()),
-            Err(_) => break,
+            Err(e) => return Err(format!("Failed to read commit {}: {e}", current.short()).into()),
         }
     }
 
     Ok(LogResponse {
         branch: current_branch,
         commits,
+        oneline,
     })
 }

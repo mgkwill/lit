@@ -1,5 +1,53 @@
 # OpenLit release notes
 
+## Unreleased
+
+### Security & Integrity
+- Fail closed on plaintext refs and reflogs in encrypted repositories; seal
+  `HEAD` on workspace encryption setup and encrypt `.lit/stash` with v2
+  domain-separated AAD (`lit-enc-v2\0stash`).
+- Atomic loose object writes staged in `.lit/tmp/` with symlink rejection,
+  `0o600` encrypted file mode, `sync_all`, and bounded decompression.
+- Hardened Windows/macOS/Linux reserved VCS path rejection (`.lit`/`.git`,
+  trailing dots/spaces, NTFS ADS, 8.3 short names) across tree, ignore,
+  transport, workspace, worktree, sandbox, swarm, and Git interop paths.
+- Expanded Linux Landlock fallback seccomp filter to block cross-process debug
+  and keyring syscalls; reported unenforced PID-namespace teardown honestly.
+- Redacted embedded URL credentials and bearer tokens in `LitError::user_message`,
+  CLI remote/clone/push responses, `.lit/git-cache/*.url`, and audit logs.
+- Rejected empty/whitespace bearer tokens, added `Host` header DNS-rebinding
+  checks on REST and MCP HTTP servers, forced `LIT_AUTO_SIGN=0` on server child
+  subprocesses, disabled `agent.auto_sign` via repo-local config, and cleared
+  DEK memoization between requests.
+- Enforced bounded reads across stdio/HTTP/daemon transports and Python broker
+  clients, per-upload staging locks and quotas, and non-force tag overwrite
+  protection even when explicit CAS leases are supplied.
+- Fixed Python broker quorum cleanup order (revoke before deleting writer
+  marker on uncertain outcomes), etcd `cluster_id` config validation, WAL
+  rejection in checkpoint verification, `cancelled_before_send` backup state,
+  failover HTTP 503 probe handling, freeze-proposal `flock` + `head.repo`
+  checks, patchset per-commit path overlap checks, and OpenSSL isolated CA
+  flags.
+- Replaced `ldd` static-linkage check in `release.yml` with `readelf`, added
+  least-privilege workflow permissions and `persist-credentials: false`, and
+  fixed Dockerfile build isolation and tmpfs UID/GID ownership.
+
+### Correctness & Contracts
+- Exit `1` on `lit verify` failure and `lit tag --verify` invalid/forged/revoked
+  results (keeping exit `0` for unsigned tags).
+- Serialized MsgPack responses as flattened named maps without trailing newline;
+  validated `--output` values.
+- Fixed `lit serve --stdio` framing, `lit bundle verify` missing-prerequisite
+  ordering, `lit pull` submodule modify/delete and file-vs-gitlink conflicts,
+  maximal-LCA `find_merge_base`, boundary insertion conflicts in 3-way merge,
+  and two-phase worktree file↔dir replacement.
+- Scoped MCP v2 `/mcp/v2` semantics (HTTP 400 on malformed JSON, `-32602` on
+  unknown tools, newer `protocolVersion` negotiation, `lit_init`/`lit_clone`
+  hidden on v2) while preserving the frozen legacy `2024-11-05` catalog.
+- Added `$defs` and slugified `$id` to `generate_command_schema`.
+- Updated `ENCRYPTION.md`, `DEPLOYMENT.md`, `KEY_DISTRIBUTION.md`, and
+  `SECURITY_AUDIT.md` to accurately reflect implemented controls and limits.
+
 ## 0.1.1 — 2026-11-22
 
 - Include the updated MIT copyright notice for Marcus G.K. Williams while

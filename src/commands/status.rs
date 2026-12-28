@@ -36,8 +36,11 @@ pub fn execute_in(
         Err(e) => return Err(format!("Failed to read index: {e}").into()),
     };
 
-    let branch = crate::core::get_current_branch(&repo_root).ok();
-    let head = crate::core::read_head(&repo_root).ok();
+    let (branch, head) = match crate::core::refs::read_head_state(&repo_root)? {
+        crate::core::refs::HeadState::Attached { branch, target } => (Some(branch), Some(target)),
+        crate::core::refs::HeadState::Detached { target } => (None, Some(target)),
+        crate::core::refs::HeadState::Unborn { branch } => (Some(branch), None),
+    };
     let committed = head_entries(&repo_root, head.as_deref())?;
     let ignore = IgnoreMatcher::load(&repo_root).with_default_status_dirs();
 
@@ -60,7 +63,9 @@ pub fn execute_in(
             .is_none_or(|old| old.hash.as_str() != entry.hash || old.mode != entry.mode);
         let path_on_disk = repo_root.join(path);
 
-        let (changed, updated_cache) = if entry.mode == "120000" {
+        let (changed, updated_cache) = if entry.mode == "160000" {
+            (false, None)
+        } else if entry.mode == "120000" {
             let changed = super::worktree::working_bytes(&path_on_disk, &entry.mode)
                 .map(|bytes| Object::Blob(Blob::new(bytes)).hash().as_str() != entry.hash)
                 .unwrap_or(true);
@@ -215,9 +220,11 @@ pub(crate) fn head_entries(
     let Object::Tree(tree) = store.read(&commit.tree)? else {
         return Err("HEAD commit does not reference a tree".into());
     };
-    Ok(crate::core::diff::collect_tree_entries(&tree, &store, "")?
-        .into_iter()
-        .collect())
+    Ok(
+        crate::core::trees::collect_tree_entries_with_gitlinks(&tree, &store, "")?
+            .into_iter()
+            .collect(),
+    )
 }
 
 pub(crate) fn regular_file_mode(meta: &fs::Metadata) -> &'static str {

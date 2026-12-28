@@ -1,7 +1,5 @@
 use crate::config::LitConfig;
-use crate::core::diff::{
-    collect_tree_files, diff_blobs, diff_trees, DiffStat, FileDiff, FileStatus,
-};
+use crate::core::diff::{diff_blobs, diff_trees, DiffStat, FileDiff, FileStatus};
 use crate::core::{find_repo_root, Blob, Object, ObjectHash};
 use crate::crypto::encryption::require_rotation_complete;
 use crate::response::DiffResponse;
@@ -115,6 +113,9 @@ fn diff_working(
     > {
         let file_path = repo_root.join(path);
 
+        if entry.mode == "160000" {
+            return Ok((None, None));
+        }
         if entry.mode == "120000" {
             let stat = match file_stat(&file_path) {
                 Ok(stat) => stat,
@@ -313,16 +314,31 @@ fn diff_staged(
     let config = LitConfig::load(Some(repo_root));
     let index = Index::load(repo_root)?;
 
-    // Get HEAD tree files
-    let head_files = get_head_tree_files(repo_root, store).unwrap_or_default();
+    // Get HEAD tree entries; only unborn HEAD maps to an empty tree.
+    let head_files = get_head_tree_entries(repo_root, store)?;
 
     let entries: Vec<(&String, &IndexEntry)> = index.entries.iter().collect();
     let inspect = |&(path, entry): &(&String, &IndexEntry)| -> Result<
         Option<FileDiff>,
         crate::errors::LitError,
     > {
-        if let Some(old_hash) = head_files.get(path) {
-            let old_hash_str = old_hash.to_string();
+        if let Some(old_entry) = head_files.get(path) {
+            let old_hash_str = old_entry.hash.to_string();
+            if entry.mode == "160000" || old_entry.mode == "160000" {
+                if entry.hash != old_hash_str || entry.mode != old_entry.mode {
+                    return Ok(Some(FileDiff {
+                        path: path.clone(),
+                        status: FileStatus::Modified,
+                        hunks: vec![],
+                        old_hash: Some(old_hash_str),
+                        new_hash: Some(entry.hash.clone()),
+                        is_binary: true,
+                        additions: 0,
+                        deletions: 0,
+                    }));
+                }
+                return Ok(None);
+            }
             if entry.hash != old_hash_str {
                 let old_content = read_blob_by_hash_str(store, &old_hash_str)?;
                 let new_content = read_blob_by_hash_str(store, &entry.hash)?;
@@ -333,9 +349,22 @@ fn diff_staged(
                     Some(old_hash_str),
                     Some(entry.hash.clone()),
                 )))
+            } else if entry.mode != old_entry.mode {
+                Ok(Some(mode_only_diff(path, &entry.hash)))
             } else {
                 Ok(None)
             }
+        } else if entry.mode == "160000" {
+            Ok(Some(FileDiff {
+                path: path.clone(),
+                status: FileStatus::Added,
+                hunks: vec![],
+                old_hash: None,
+                new_hash: Some(entry.hash.clone()),
+                is_binary: true,
+                additions: 0,
+                deletions: 0,
+            }))
         } else {
             let new_content = read_blob_by_hash_str(store, &entry.hash)?;
             Ok(Some(diff_blobs(
@@ -362,6 +391,33 @@ fn diff_staged(
     .flatten()
     .collect();
 
+    // Emit staged deletions (present in HEAD tree, absent from index).
+    for (path, old_entry) in &head_files {
+        if !index.entries.contains_key(path) {
+            if old_entry.mode == "160000" {
+                diffs.push(FileDiff {
+                    path: path.clone(),
+                    status: FileStatus::Deleted,
+                    hunks: vec![],
+                    old_hash: Some(old_entry.hash.to_string()),
+                    new_hash: None,
+                    is_binary: true,
+                    additions: 0,
+                    deletions: 0,
+                });
+            } else {
+                let old_content = read_blob_by_hash_str(store, old_entry.hash.as_str())?;
+                diffs.push(diff_blobs(
+                    path,
+                    Some(&old_content),
+                    None,
+                    Some(old_entry.hash.to_string()),
+                    None,
+                ));
+            }
+        }
+    }
+
     diffs.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(diffs)
 }
@@ -373,8 +429,8 @@ fn diff_refs(
     ref1: &str,
     ref2: &str,
 ) -> Result<Vec<FileDiff>, crate::errors::LitError> {
-    let hash1 = resolve_ref(repo_root, ref1)?;
-    let hash2 = resolve_ref(repo_root, ref2)?;
+    let hash1 = crate::core::revparse::resolve_commit(repo_root, ref1)?;
+    let hash2 = crate::core::revparse::resolve_commit(repo_root, ref2)?;
 
     let tree1 = get_commit_tree(store, &hash1)?;
     let tree2 = get_commit_tree(store, &hash2)?;
@@ -382,25 +438,22 @@ fn diff_refs(
     diff_trees(&tree1, &tree2, store).map_err(Into::into)
 }
 
-/// Resolve a ref string to an ObjectHash — supports branch names, HEAD, and raw hashes
-fn resolve_ref(
+/// Get all entries (including modes and gitlinks) from HEAD's tree.
+/// Returns an empty map strictly when HEAD is unborn; propagates read/corruption errors.
+fn get_head_tree_entries(
     repo_root: &std::path::Path,
-    reference: &str,
-) -> Result<ObjectHash, crate::errors::LitError> {
-    if reference == "HEAD" {
-        let head = crate::core::read_head(repo_root)?;
-        return Ok(ObjectHash::from_hex(head));
+    store: &ObjectStore,
+) -> Result<HashMap<String, crate::core::TreeEntry>, crate::errors::LitError> {
+    match crate::core::refs::read_head_state(repo_root)? {
+        crate::core::refs::HeadState::Unborn { .. } => Ok(HashMap::new()),
+        crate::core::refs::HeadState::Attached { target, .. }
+        | crate::core::refs::HeadState::Detached { target } => {
+            let commit_hash = ObjectHash::from_hex(target);
+            let tree = get_commit_tree(store, &commit_hash)?;
+            let entries = crate::core::trees::collect_tree_entries_with_gitlinks(&tree, store, "")?;
+            Ok(entries.into_iter().collect())
+        }
     }
-
-    if let Ok(hash) = crate::core::read_ref(repo_root, &format!("heads/{}", reference)) {
-        return Ok(ObjectHash::from_hex(hash));
-    }
-
-    if let Ok(hash) = crate::core::read_ref(repo_root, &format!("tags/{}", reference)) {
-        return Ok(ObjectHash::from_hex(hash));
-    }
-
-    Ok(ObjectHash::from_hex(reference.to_string()))
 }
 
 /// Get the tree object from a commit
@@ -417,19 +470,6 @@ fn get_commit_tree(
         Object::Tree(t) => Ok(t),
         _ => Err(format!("Expected tree object for {}", commit.tree).into()),
     }
-}
-
-/// Get all files from HEAD's tree
-fn get_head_tree_files(
-    repo_root: &std::path::Path,
-    store: &ObjectStore,
-) -> Result<HashMap<String, ObjectHash>, crate::errors::LitError> {
-    let head_hash = crate::core::read_head(repo_root)?;
-    let commit_hash = ObjectHash::from_hex(head_hash);
-    let tree = get_commit_tree(store, &commit_hash)?;
-    let files = collect_tree_files(&tree, store, "")
-        .map_err(|e: String| -> crate::errors::LitError { e.into() })?;
-    Ok(files.into_iter().collect())
 }
 
 /// Read a blob by its hash string

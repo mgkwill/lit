@@ -787,7 +787,7 @@ fn collect_gc_roots(repo_root: &Path) -> Result<Vec<TypedRoot>, LitError> {
     collect_head_root(repo_root, &lit_dir.join("HEAD"), &mut roots)?;
     collect_index_roots(repo_root, &lit_dir.join("index"), &mut roots)?;
     collect_reflog_roots(repo_root, &lit_dir.join("reflog"), &mut roots)?;
-    collect_stash_roots(&lit_dir.join("stash"), &mut roots)?;
+    collect_stash_roots(repo_root, &lit_dir.join("stash"), &mut roots)?;
     collect_bisect_roots(&lit_dir.join("bisect.json"), &mut roots)?;
     collect_merge_roots(repo_root, &lit_dir.join("merge"), &mut roots)?;
     collect_rebase_roots(&lit_dir.join("rebase"), &mut roots)?;
@@ -1104,7 +1104,11 @@ fn collect_reflog_roots(
     Ok(())
 }
 
-fn collect_stash_roots(stash_path: &Path, roots: &mut Vec<TypedRoot>) -> Result<(), LitError> {
+fn collect_stash_roots(
+    repo_root: &Path,
+    stash_path: &Path,
+    roots: &mut Vec<TypedRoot>,
+) -> Result<(), LitError> {
     #[derive(Deserialize)]
     struct StashEntry {
         head_commit: String,
@@ -1127,9 +1131,11 @@ fn collect_stash_roots(stash_path: &Path, roots: &mut Vec<TypedRoot>) -> Result<
         Err(e) => return Err(format!("Refusing to prune: cannot inspect .lit/stash: {e}").into()),
     }
 
-    let data = fs::read_to_string(stash_path)
+    let raw = fs::read(stash_path)
         .map_err(|e| format!("Refusing to prune: cannot read .lit/stash: {e}"))?;
-    let list: StashList = serde_json::from_str(&data)
+    let data = super::stash::decode_stash_bytes(repo_root, &raw)
+        .map_err(|e| format!("Refusing to prune: cannot decode .lit/stash: {e}"))?;
+    let list: StashList = serde_json::from_slice(&data)
         .map_err(|e| format!("Refusing to prune: malformed .lit/stash: {e}"))?;
     for entry in list.entries {
         roots.push((
@@ -1341,12 +1347,16 @@ fn collect_merge_roots(
                     .into_iter()
                     .flatten()
                 {
-                    if entry.mode == "160000" {
-                        return Err(LitError::repository(format!(
-                            "Refusing to prune: unsupported gitlink mode 160000 in .lit/merge/worktree.json '{path}'"
-                        )));
+                    if entry.mode == "160000"
+                        && entry.hash.len() == 40
+                        && entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        continue;
                     }
-                    if !matches!(entry.mode.as_str(), "100644" | "100755" | "120000") {
+                    if !matches!(
+                        entry.mode.as_str(),
+                        "100644" | "100755" | "120000" | "160000"
+                    ) {
                         return Err(LitError::repository(format!(
                             "Refusing to prune: invalid mode '{}' in .lit/merge/worktree.json '{path}'",
                             entry.mode
@@ -1557,7 +1567,7 @@ fn collect_transaction_roots(
         head: Option<Vec<u8>>,
         #[serde(deserialize_with = "nullable_bytes")]
         index: Option<Vec<u8>>,
-        branch: String,
+        branch: Option<String>,
         #[serde(deserialize_with = "nullable_bytes")]
         branch_ref: Option<Vec<u8>>,
         tracked: BTreeMap<String, Option<WorkingFile>>,
@@ -1593,14 +1603,12 @@ fn collect_transaction_roots(
             "Refusing to prune: .lit/transaction.json is missing a recovery checkpoint",
         )
     })?;
-    if checkpoint.branch.is_empty()
-        || checkpoint.branch.contains("..")
-        || checkpoint.branch.starts_with('/')
-        || checkpoint.branch.contains('\0')
-    {
-        return Err(LitError::repository(
-            "Refusing to prune: invalid branch name in transaction checkpoint",
-        ));
+    if let Some(ref br) = checkpoint.branch {
+        if br.is_empty() || br.contains("..") || br.starts_with('/') || br.contains('\0') {
+            return Err(LitError::repository(
+                "Refusing to prune: invalid branch name in transaction checkpoint",
+            ));
+        }
     }
 
     if let Some(head_bytes) = checkpoint.head {
@@ -1609,7 +1617,7 @@ fn collect_transaction_roots(
         })?;
         let trimmed = text.trim();
         if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-            if branch != checkpoint.branch {
+            if checkpoint.branch.as_deref() != Some(branch) {
                 return Err(LitError::repository(
                     "Refusing to prune: transaction checkpoint HEAD and branch disagree",
                 ));
@@ -1640,8 +1648,14 @@ fn collect_transaction_roots(
             format!("Refusing to prune: malformed index in transaction checkpoint: {e}")
         })?;
         for entry in idx.entries.values() {
+            if entry.mode == "160000"
+                && entry.hash.len() == 40
+                && entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
             // Transaction rollback validates every saved checkpoint index entry as a local blob
-            // (see `src/commands/transaction.rs:421-425` and `src/commands/verify.rs:454-463`).
+            // (see `src/commands/transaction.rs` and `src/commands/verify.rs`).
             roots.push((
                 require_valid_oid(
                     &entry.hash,

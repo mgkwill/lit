@@ -131,6 +131,11 @@ function Download-ReleaseAsset {
     Add-Type -AssemblyName System.Net.Http
     $handler = New-Object System.Net.Http.HttpClientHandler
     $handler.AllowAutoRedirect = $false
+    try {
+        $handler.SslProtocols = [System.Security.Authentication.SslProtocols]::Tls12 -bor [System.Security.Authentication.SslProtocols]::Tls13
+    } catch {
+        $handler.SslProtocols = [System.Security.Authentication.SslProtocols]::Tls12
+    }
     $client = New-Object System.Net.Http.HttpClient($handler)
     $client.Timeout = [System.TimeSpan]::FromSeconds(120)
     try {

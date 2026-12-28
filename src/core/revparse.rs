@@ -187,11 +187,21 @@ fn try_read_ref(repo_root: &Path, ref_name: &str) -> Result<Option<String>, Stri
     {
         return Ok(None);
     }
-    let path = get_lit_dir(repo_root).join("refs").join(ref_name);
+    let path =
+        crate::core::refs::win_long_path(&get_lit_dir(repo_root).join("refs").join(ref_name));
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => read_ref(repo_root, ref_name).map(Some),
         Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => Ok(None),
         Err(e) => Err(format!("Failed to inspect reference '{ref_name}': {e}")),
     }
 }

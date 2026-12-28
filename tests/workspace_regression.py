@@ -240,14 +240,11 @@ def publication(cli, root):
 def encryption(cli, root):
     source, target = root / "source", root / "workspace"
     source.mkdir(parents=True)
-    invoke(cli, source, "init")
     secret = root / "passphrase"
     secret.touch(mode=0o600)
     secret.write_text("Fixture-Workspace-Encryption-7421!\n")
     key_environment = {"LIT_PASSPHRASE_FILE": str(secret)}
-    (source / ".lit/encryption.toml").write_text(
-        'enabled = true\nkey_file = ".lit/keys/source.key"\nfips_mode = true\n'
-    )
+    invoke(cli, source, "init", "--encrypt", credentials=key_environment)
     base = save(cli, source, "payload", "encrypted fixture\n", "encrypted base", key_environment)["hash"]
     assert invoke(cli, source, "gc", credentials=key_environment)["objects_packed"] > 0
     before = contents(source)
@@ -255,8 +252,8 @@ def encryption(cli, root):
     assert not target.exists()
     assert checkout(cli, source, target, base, credentials=key_environment)["base"] == base
     new_key = target / ".lit/keys/workspace.key"
-    assert new_key.read_bytes() != (source / ".lit/keys/source.key").read_bytes()
-    assert not (target / ".lit/keys/source.key").exists()
+    assert new_key.read_bytes() != (source / ".lit/keys/master.key").read_bytes()
+    assert not (target / ".lit/keys/master.key").exists()
     object_path = target / ".lit/objects" / base[:4] / base[4:]
     assert object_path.read_bytes()[0] == 1
     assert (target / ".lit/index").read_bytes()[0] == 1

@@ -1,4 +1,4 @@
-use crate::core::{find_repo_root, read_head, Blob, Object, ObjectHash};
+use crate::core::{find_repo_root, Blob, Object, ObjectHash};
 use crate::errors::LitError;
 use crate::response::TransactionResponse;
 use crate::storage::{Index, ObjectStore};
@@ -42,7 +42,7 @@ struct Checkpoint {
     head: Option<Vec<u8>>,
     #[serde(deserialize_with = "nullable_bytes")]
     index: Option<Vec<u8>>,
-    branch: String,
+    branch: Option<String>,
     #[serde(deserialize_with = "nullable_bytes")]
     branch_ref: Option<Vec<u8>>,
     tracked: BTreeMap<String, Option<WorkingFile>>,
@@ -165,12 +165,24 @@ fn begin_locked(repo_root: &Path, batch: bool) -> Result<TransactionResponse, Li
         return Err("Another transaction is in progress. Finish it with 'lit tx commit' or 'lit tx rollback'.".into());
     }
     let branch = if batch {
-        crate::core::get_current_branch(repo_root)
-            .map_err(|_| "Batch rollback requires a checked-out branch")?
+        Some(
+            crate::core::get_current_branch(repo_root)
+                .map_err(|_| "Batch rollback requires a checked-out branch")?,
+        )
     } else {
-        crate::core::get_current_branch(repo_root).unwrap_or_else(|_| "main".to_owned())
+        match crate::core::refs::read_head_state(repo_root)? {
+            crate::core::refs::HeadState::Attached { branch, .. }
+            | crate::core::refs::HeadState::Unborn { branch } => Some(branch),
+            crate::core::refs::HeadState::Detached { .. } => None,
+        }
     };
-    let ref_path = checked_path(&lit.join("refs/heads"), &branch)?;
+    let branch_ref = match &branch {
+        Some(name) => {
+            let ref_path = checked_path(&lit.join("refs/heads"), name)?;
+            read_optional(&ref_path)?
+        }
+        None => None,
+    };
     let store = ObjectStore::new(repo_root);
     // Batch writes are confined to the index and current branch ref. They
     // never own working files, including files another process edits directly.
@@ -183,7 +195,7 @@ fn begin_locked(repo_root: &Path, batch: bool) -> Result<TransactionResponse, Li
         head: read_optional(&lit.join("HEAD"))?,
         index: read_optional(&lit.join("index"))?,
         branch,
-        branch_ref: read_optional(&ref_path)?,
+        branch_ref,
         tracked,
     };
     if batch {
@@ -204,7 +216,11 @@ fn snapshot_working_files(
     store: &ObjectStore,
 ) -> Result<BTreeMap<String, Option<WorkingFile>>, LitError> {
     let index = Index::load(repo_root)?;
-    let head = read_head(repo_root).ok();
+    let head = match crate::core::refs::read_head_state(repo_root)? {
+        crate::core::refs::HeadState::Attached { target, .. }
+        | crate::core::refs::HeadState::Detached { target } => Some(target),
+        crate::core::refs::HeadState::Unborn { .. } => None,
+    };
     let mut tracked = BTreeMap::new();
     for path in index
         .entries
@@ -278,11 +294,27 @@ fn finish_locked(
             "This legacy transaction has no rollback checkpoint. Use 'lit tx commit' to close it.",
         )?;
 
-        if read_optional(&lit.join("HEAD"))? != checkpoint.head {
+        // Compare decoded HEAD values rather than raw ciphertext bytes (AES-GCM uses fresh nonces).
+        let current_head_decoded = read_optional(&lit.join("HEAD"))?
+            .map(|b| crate::core::refs::decode_ref_bytes(repo_root, &b))
+            .transpose()?;
+        let saved_head_decoded = checkpoint
+            .head
+            .as_deref()
+            .map(|b| crate::core::refs::decode_ref_bytes(repo_root, b))
+            .transpose()?;
+        if current_head_decoded.as_deref().map(str::trim)
+            != saved_head_decoded.as_deref().map(str::trim)
+        {
             return Err("HEAD has changed since transaction begin. Restore the original checkout before rolling back.".into());
         }
         let store = ObjectStore::new(repo_root);
         validate_checkpoint(repo_root, &store, checkpoint)?;
+        let old_head_oid = match crate::core::refs::read_head_state(repo_root) {
+            Ok(crate::core::refs::HeadState::Attached { target, .. })
+            | Ok(crate::core::refs::HeadState::Detached { target }) => Some(target),
+            _ => None,
+        };
         if !state.rolling_back {
             state.rolling_back = true;
             let bytes = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
@@ -299,11 +331,37 @@ fn finish_locked(
                 restore(&path, None)?;
             }
         }
-        let ref_path = checked_path(&lit.join("refs/heads"), &checkpoint.branch)?;
-        restore(&ref_path, checkpoint.branch_ref.as_deref())?;
-        restore(&lit.join("HEAD"), checkpoint.head.as_deref())?;
+        let refs_tmp_dir = lit.join("tmp");
+        if let Some(ref branch) = checkpoint.branch {
+            let ref_path = checked_path(&lit.join("refs/heads"), branch)?;
+            restore_staged(&ref_path, checkpoint.branch_ref.as_deref(), &refs_tmp_dir)?;
+        }
+        restore_staged(&lit.join("HEAD"), checkpoint.head.as_deref(), &refs_tmp_dir)?;
         after_ref_restore();
         restore(&lit.join("index"), checkpoint.index.as_deref())?;
+        // Append an auditable rollback reflog entry when HEAD target moved during the transaction.
+        if let Ok(new_state) = crate::core::refs::read_head_state(repo_root) {
+            let (new_oid, branch_opt) = match &new_state {
+                crate::core::refs::HeadState::Attached { branch, target } => {
+                    (target.as_str(), Some(branch.as_str()))
+                }
+                crate::core::refs::HeadState::Detached { target } => (target.as_str(), None),
+                crate::core::refs::HeadState::Unborn { branch } => {
+                    (super::reflog::ZERO_HASH, Some(branch.as_str()))
+                }
+            };
+            let prev = old_head_oid.as_deref().unwrap_or(super::reflog::ZERO_HASH);
+            if prev != new_oid {
+                let _ = super::reflog::record_head_move(
+                    repo_root,
+                    branch_opt,
+                    prev,
+                    new_oid,
+                    "rollback",
+                    &format!("tx rollback {}", state.tx_id),
+                );
+            }
+        }
     }
     // Keep the journal until all writes succeed so a partial rollback can be retried.
     if state.checkpoint.is_none() {
@@ -399,14 +457,16 @@ fn validate_checkpoint(
     store: &ObjectStore,
     checkpoint: &Checkpoint,
 ) -> Result<(), LitError> {
-    checked_path(&root.join(".lit/refs/heads"), &checkpoint.branch)
-        .map_err(|e| invalid_journal(format!("invalid checkpoint branch: {e}")))?;
+    if let Some(ref branch) = checkpoint.branch {
+        checked_path(&root.join(".lit/refs/heads"), branch)
+            .map_err(|e| invalid_journal(format!("invalid checkpoint branch: {e}")))?;
+    }
     if let Some(bytes) = &checkpoint.head {
         let head = crate::core::refs::decode_ref_bytes(root, bytes)
             .map_err(|_| invalid_journal("cannot decode checkpoint HEAD"))?;
         let head = head.trim();
         if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
-            if branch != checkpoint.branch {
+            if checkpoint.branch.as_deref() != Some(branch) {
                 return Err(invalid_journal("checkpoint HEAD and branch disagree"));
             }
         } else {
@@ -476,7 +536,9 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, LitError> {
 }
 
 fn working_path(repo_root: &Path, path: &str) -> Result<PathBuf, LitError> {
-    if Path::new(path).starts_with(".lit") {
+    if Path::new(path).components().any(|c| {
+        matches!(c, Component::Normal(name) if crate::core::trees::is_reserved_vcs_component(&name.to_string_lossy()))
+    }) {
         return Err(format!("Invalid tracked path in transaction: {path}").into());
     }
     checked_path(repo_root, path)
@@ -513,6 +575,27 @@ fn restore(path: &Path, bytes: Option<&[u8]>) -> Result<(), LitError> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_error(e)),
     }
+}
+
+fn restore_staged(path: &Path, bytes: Option<&[u8]>, tmp_dir: &Path) -> Result<(), LitError> {
+    let Some(bytes) = bytes else {
+        return restore(path, None);
+    };
+    let parent = path.parent().ok_or("Transaction path has no parent")?;
+    fs::create_dir_all(parent).map_err(io_error)?;
+    fs::create_dir_all(tmp_dir).map_err(io_error)?;
+    let mut file = tempfile::NamedTempFile::new_in(tmp_dir).map_err(io_error)?;
+    #[cfg(unix)]
+    if crate::core::refs::is_encrypted_ref(bytes) {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(io_error)?;
+    }
+    file.write_all(bytes).map_err(io_error)?;
+    file.as_file().sync_all().map_err(io_error)?;
+    file.persist(path).map_err(|e| io_error(e.error))?;
+    Ok(())
 }
 
 fn write_file(path: &Path, bytes: &[u8], saved: Option<&WorkingFile>) -> Result<(), LitError> {

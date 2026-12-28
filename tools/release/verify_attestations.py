@@ -69,7 +69,14 @@ def verify(folder, repository, commit, ref, workflow):
         raise ValueError('An exact owner/repository is required')
     if not re.fullmatch(r'[a-f0-9]{40}', commit):
         raise ValueError('An exact approved commit SHA is required')
-    if not re.fullmatch(r'refs/heads/[A-Za-z0-9/_-]+', ref):
+    if (
+        not re.fullmatch(r'refs/heads/[A-Za-z0-9._/-]+', ref)
+        or '..' in ref
+        or ref.endswith('.')
+        or ref.endswith('.lock')
+        or '//' in ref
+        or any(part in ('', '.', '..') or part.endswith('.lock') for part in ref.removeprefix('refs/heads/').split('/'))
+    ):
         raise ValueError('An exact reviewed branch ref is required')
     if not re.fullmatch(r'\.github/workflows/[A-Za-z0-9_-]+\.yml', workflow):
         raise ValueError('An exact workflow path is required')

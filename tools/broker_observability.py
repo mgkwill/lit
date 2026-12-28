@@ -84,15 +84,25 @@ def normalize_replica_route(route):
     return route if route in REPLICA_ROUTES else '/other'
 
 
+_LOG_LOCK = threading.Lock()
+
+
+def _scrub_value(value):
+    if isinstance(value, str):
+        return '[redacted]' if _SECRET_MARKER_RE.search(value) else value
+    if isinstance(value, dict):
+        return _scrub_fields(value)
+    if isinstance(value, (list, tuple)):
+        return [_scrub_value(item) for item in value]
+    return value
+
+
 def _scrub_fields(fields):
     clean = {}
     for key, value in fields.items():
-        if key.casefold() in FORBIDDEN_LOG_KEYS:
+        if str(key).casefold() in FORBIDDEN_LOG_KEYS:
             continue
-        if isinstance(value, str) and _SECRET_MARKER_RE.search(value):
-            clean[key] = '[redacted]'
-        else:
-            clean[key] = value
+        clean[key] = _scrub_value(value)
     return clean
 
 
@@ -100,8 +110,10 @@ def log_event(event, *, stream=None, **fields):
     record = {'ts': utc_timestamp(), 'event': event}
     record.update(_scrub_fields(fields))
     target = sys.stdout if stream is None else stream
-    target.write(json.dumps(record, separators=(',', ':')) + '\n')
-    target.flush()
+    line = json.dumps(record, separators=(',', ':')) + '\n'
+    with _LOG_LOCK:
+        target.write(line)
+        target.flush()
 
 
 def _escape_label(value):

@@ -24,6 +24,7 @@ pub const SECRET_ENV_VARS: &[&str] = &[
     "LIT_RECIPIENT_PASSPHRASE",
     "LIT_RECIPIENT_PASSPHRASE_FILE",
     "LIT_API_TOKEN",
+    "LIT_MCP_TOKEN",
     "LIT_TOKEN",
 ];
 
@@ -45,7 +46,6 @@ pub struct TrustedPolicy {
     pub allow_loopback: bool,
     pub allowed_networks: Vec<String>,
     pub allowed_hosts: Vec<String>,
-    pub trusted_signers_file: Option<String>,
 }
 
 impl Default for TrustedPolicy {
@@ -58,7 +58,6 @@ impl Default for TrustedPolicy {
             allow_loopback: true,
             allowed_networks: Vec::new(),
             allowed_hosts: Vec::new(),
-            trusted_signers_file: None,
         }
     }
 }
@@ -468,12 +467,33 @@ impl LitConfig {
     /// Set a config value by dotted key path.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
         match key {
-            "core.default_branch" => self.core.default_branch = value.to_string(),
-            "core.default_output" => self.core.default_output = value.to_string(),
+            "core.default_branch" => {
+                if value.is_empty()
+                    || crate::core::refs::validate_ref_name(&format!("heads/{value}")).is_err()
+                {
+                    return Err(format!("Invalid default branch name: {value}"));
+                }
+                self.core.default_branch = value.to_string();
+            }
+            "core.default_output" => {
+                if !matches!(value, "json" | "human" | "text" | "msgpack") {
+                    return Err(format!(
+                        "Invalid default output format '{value}' (expected json, human, text, or msgpack)"
+                    ));
+                }
+                self.core.default_output = value.to_string();
+            }
             "agent.auto_sign" => {
                 self.agent.auto_sign = parse_bool(value, key)?;
             }
-            "merge.default_strategy" => self.merge.default_strategy = value.to_string(),
+            "merge.default_strategy" => {
+                if !matches!(value, "recursive" | "ours" | "theirs" | "fast-forward") {
+                    return Err(format!(
+                        "Invalid merge strategy '{value}' (expected recursive, ours, theirs, or fast-forward)"
+                    ));
+                }
+                self.merge.default_strategy = value.to_string();
+            }
             "merge.auto_resolve" => {
                 self.merge.auto_resolve = parse_bool(value, key)?;
             }
@@ -590,10 +610,31 @@ fn save_preserving_unknown(path: &Path, config: &LitConfig) -> Result<(), String
     }
     let content = toml::to_string_pretty(&toml::Value::Table(table))
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path)
+            .map_err(|e| format!("Failed to resolve config symlink: {e}"))?,
+        _ => path.to_path_buf(),
+    };
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Config path has no parent directory".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
+    let existing_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Failed to create temp config: {e}"))?;
+    std::io::Write::write_all(&mut tmp, content.as_bytes())
+        .map_err(|e| format!("Failed to write temp config: {e}"))?;
+    if let Some(perms) = existing_perms {
+        tmp.as_file()
+            .set_permissions(perms)
+            .map_err(|e| format!("Failed to preserve config permissions: {e}"))?;
     }
-    std::fs::write(path, content).map_err(|e| format!("Failed to write config: {e}"))
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed to sync temp config: {e}"))?;
+    tmp.persist(&target)
+        .map_err(|e| format!("Failed to persist config: {}", e.error))?;
+    Ok(())
 }
 
 fn merge_toml_tables(

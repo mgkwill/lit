@@ -5,8 +5,8 @@ use crate::errors::{ErrorCode, LitError};
 use crate::response::{CommandResponse, ServeResponse};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, Read, Write};
-use std::net::{IpAddr, TcpListener};
+use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,14 +110,60 @@ impl RateLimiter {
 }
 
 /// Constant-time bearer token verification (hashes both values to fixed 32 bytes
-/// so comparison time does not depend on token length).
+/// so comparison time does not depend on token length). Rejects empty/whitespace expected tokens.
 pub(crate) fn verify_bearer_token(header_value: &str, expected_token: &str) -> bool {
+    if expected_token.trim().is_empty() {
+        return false;
+    }
     let Some(presented) = header_value.strip_prefix("Bearer ") else {
         return false;
     };
     let a = Sha256::digest(presented.as_bytes());
     let b = Sha256::digest(expected_token.as_bytes());
     subtle::ConstantTimeEq::ct_eq(a.as_slice(), b.as_slice()).into()
+}
+
+/// Validate HTTP `Host` header against the bound host to defend against DNS rebinding.
+pub(crate) fn validate_host_request(request: &tiny_http::Request, bind_host: &str) -> bool {
+    let mut hosts = request
+        .headers()
+        .iter()
+        .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case("host"))
+        .map(|h| h.value.as_str().trim());
+    let Some(raw_host) = hosts.next() else {
+        return true;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    let parsed_host = if let Some(after) = raw_host.strip_prefix('[') {
+        let Some((ipv6, tail)) = after.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        ipv6
+    } else if let Some((h, port)) = raw_host.rsplit_once(':') {
+        if port.parse::<u16>().is_ok() {
+            h
+        } else {
+            return false;
+        }
+    } else {
+        raw_host
+    };
+    let bind_clean = bind_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if is_loopback_host(bind_clean) {
+        return is_loopback_host(parsed_host);
+    }
+    if bind_clean == "0.0.0.0" || bind_clean == "::" {
+        return !parsed_host.is_empty();
+    }
+    parsed_host.eq_ignore_ascii_case(bind_clean)
 }
 
 pub(crate) fn is_authorized_request(
@@ -652,6 +698,14 @@ fn resolve_lit_binary() -> Result<PathBuf, LitError> {
                 }
             }
         }
+        let in_cargo_deps = current
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            == Some("deps");
+        if !in_cargo_deps && current.is_file() {
+            return Ok(current);
+        }
     }
     if let Some(path) = std::env::var_os("CARGO_BIN_EXE_lit") {
         let candidate = PathBuf::from(path);
@@ -888,6 +942,7 @@ pub(crate) fn run_cli_json_in_with_cancel(
             cmd.env(var, val);
         }
     }
+    cmd.env("LIT_AUTO_SIGN", "0");
     if crate::network::airgap::AirgapConfig::is_airgap_mode() || ctx.policy.airgap_enabled {
         cmd.arg("--airgapped");
     }
@@ -1099,10 +1154,11 @@ pub(crate) fn run_cli_data_in(
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn validate_bind_host(host: &str, token: Option<&str>) -> Result<String, LitError> {
@@ -1112,6 +1168,14 @@ fn validate_bind_host(host: &str, token: Option<&str>) -> Result<String, LitErro
             ErrorCode::InvalidInput,
             "Bind host must not be empty",
         ));
+    }
+    if let Some(t) = token {
+        if t.trim().is_empty() {
+            return Err(LitError::with_code(
+                ErrorCode::InvalidInput,
+                "Bearer token must not be empty or whitespace",
+            ));
+        }
     }
     if !is_loopback_host(trimmed) && token.is_none() {
         return Err(LitError::with_code(
@@ -1191,11 +1255,12 @@ fn run_http_server(
     }
     eprintln!("Press Ctrl+C to stop");
 
-    serve_loop(server, token, registry, shutdown)
+    serve_loop(server, host, token, registry, shutdown)
 }
 
 fn serve_loop(
     server: Arc<Server>,
+    bind_host: &str,
     token: Option<String>,
     registry: RepoRegistry,
     shutdown: Arc<AtomicBool>,
@@ -1246,6 +1311,16 @@ fn serve_loop(
                 let _ = request.respond(resp);
                 continue;
             }
+        }
+
+        // Reject unexpected Host headers (DNS rebinding protection).
+        if !validate_host_request(&request, bind_host) {
+            let body = r#"{"status":"error","error":{"code":"AUTH_FAILED","message":"Host header not allowed"}}"#;
+            let resp = Response::from_string(body)
+                .with_status_code(StatusCode(403))
+                .with_header(json_content_type());
+            let _ = request.respond(resp);
+            continue;
         }
 
         // Reject cross-site browser requests when an Origin header is present.
@@ -1368,6 +1443,7 @@ fn handle_http_request(
     };
 
     let secrets: Vec<&str> = token.into_iter().collect();
+    crate::crypto::encryption::clear_dek_cache();
     let result = route_registry_request(
         method,
         &url,
@@ -1387,7 +1463,7 @@ fn handle_http_request(
         Err(e) => {
             eprintln!("API error: {}", e.internal_message());
             let status = error_http_status(&e);
-            let mut safe_msg = sanitize_error_message(e.user_message(), None, &secrets);
+            let mut safe_msg = sanitize_error_message(&e.user_message(), None, &secrets);
             for root in registry.all_roots() {
                 safe_msg = sanitize_error_message(&safe_msg, Some(&root), &[]);
             }
@@ -1425,20 +1501,35 @@ pub fn execute_stdio() -> Result<ServeResponse, LitError> {
     let repo_root = find_repo_root()?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let reader = stdin.lock();
+    let mut reader = std::io::BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break, // EOF or pipe closed
+    loop {
+        let line = match super::transport_server::read_bounded_line(
+            &mut reader,
+            super::transport_server::MAX_DAEMON_LINE_BYTES,
+        ) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let err_body = serde_json::json!({
+                    "status": "error",
+                    "error": {"code": "PAYLOAD_TOO_LARGE", "message": "Request frame too large"}
+                })
+                .to_string();
+                let resp = serde_json::json!({"status": 413, "body": err_body});
+                let _ = writeln!(writer, "{resp}");
+                let _ = writer.flush();
+                break;
+            }
+            Err(_) => break,
         };
-        let line = line.trim().to_string();
+        let line = line.trim();
         if line.is_empty() {
             continue;
         }
 
-        let req: serde_json::Value = match serde_json::from_str(&line) {
+        let req: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
                 let resp =
@@ -1453,145 +1544,49 @@ pub fn execute_stdio() -> Result<ServeResponse, LitError> {
         let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("/");
         let body = req.get("body").and_then(|v| v.as_str()).unwrap_or("");
 
-        let method = match method_str.to_uppercase().as_str() {
+        let method = match method_str.to_ascii_uppercase().as_str() {
             "GET" => Method::Get,
             "POST" => Method::Post,
             "PUT" => Method::Put,
             "DELETE" => Method::Delete,
-            _ => Method::Get,
+            _ => {
+                let err_body = serde_json::json!({
+                    "status": "error",
+                    "error": {"code": "INVALID_INPUT", "message": "Unsupported method"}
+                })
+                .to_string();
+                let resp = serde_json::json!({"status": 405, "body": err_body});
+                let _ = writeln!(writer, "{resp}");
+                let _ = writer.flush();
+                continue;
+            }
         };
 
+        crate::crypto::encryption::clear_dek_cache();
         let (status, response_body) = match route_transport_only(method, path, body, &repo_root) {
             Ok((s, b)) => (s, b),
             Err(e) => {
                 eprintln!("Stdio API error: {}", e.internal_message());
+                let code = e.error_code();
+                let status = error_http_status(&e);
                 let err_body = serde_json::json!({
                     "status": "error",
-                    "error": {"code": e.error_code(), "message": e.user_message()}
+                    "error": {"code": code, "message": e.user_message()}
                 })
                 .to_string();
-                (500, err_body)
+                (status, err_body)
             }
         };
 
         let resp = serde_json::json!({"status": status, "body": response_body});
-        let _ = writeln!(writer, "{}", resp);
-        let _ = writer.flush();
+        if writeln!(writer, "{}", resp).is_err() || writer.flush().is_err() {
+            break;
+        }
     }
 
     Ok(ServeResponse {
         message: "Stdio server stopped".to_string(),
     })
-}
-
-/// Execute the server as a lit:// protocol TCP daemon.
-/// Accepts TCP connections and handles each with the same newline-delimited
-/// JSON protocol as stdio mode. Used by the `lit://` native transport.
-pub fn execute_daemon(port: u16) -> Result<ServeResponse, LitError> {
-    let repo_root = find_repo_root()?;
-    // SECURITY: Bind to localhost only — network exposure requires explicit reverse proxy
-    let bind_addr = format!("127.0.0.1:{}", port);
-    let listener = TcpListener::bind(&bind_addr)
-        .map_err(|e| format!("Failed to bind lit:// daemon on {}: {}", bind_addr, e))?;
-
-    eprintln!("Lit daemon listening on lit://127.0.0.1:{}", port);
-    eprintln!("Repository: {}", repo_root.display());
-    eprintln!("Press Ctrl+C to stop");
-
-    let rate_limiter = Arc::new(Mutex::new(RateLimiter::new()));
-
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Accept error: {}", e);
-                continue;
-            }
-        };
-
-        // Rate limit per peer IP
-        if let Ok(addr) = stream.peer_addr() {
-            if let Ok(mut rl) = rate_limiter.lock() {
-                if !rl.check(addr.ip()) {
-                    continue;
-                }
-            }
-        }
-
-        let repo = repo_root.clone();
-        std::thread::spawn(move || {
-            handle_daemon_connection(stream, &repo);
-        });
-    }
-
-    Ok(ServeResponse {
-        message: "Daemon stopped".to_string(),
-    })
-}
-
-/// Handle a single lit:// daemon TCP connection
-fn handle_daemon_connection(stream: std::net::TcpStream, repo_root: &Path) {
-    let reader_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let reader = std::io::BufReader::new(reader_stream);
-    let mut writer = std::io::BufWriter::new(stream);
-
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-        let line = line.trim().to_string();
-        if line.is_empty() {
-            continue;
-        }
-
-        let req: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let resp =
-                    serde_json::json!({"status": 400, "body": format!("Invalid JSON: {}", e)});
-                let _ = writeln!(writer, "{}", resp);
-                let _ = writer.flush();
-                continue;
-            }
-        };
-
-        let method_str = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
-        let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("/");
-        let body = req.get("body").and_then(|v| v.as_str()).unwrap_or("");
-
-        let method = match method_str.to_uppercase().as_str() {
-            "GET" => Method::Get,
-            "POST" => Method::Post,
-            "PUT" => Method::Put,
-            "DELETE" => Method::Delete,
-            _ => Method::Get,
-        };
-
-        let (status, response_body) = match route_transport_only(method, path, body, repo_root) {
-            Ok((s, b)) => (s, b),
-            Err(e) => {
-                eprintln!("Daemon API error: {}", e.internal_message());
-                let err_body = serde_json::json!({
-                    "status": "error",
-                    "error": {"code": e.error_code(), "message": e.user_message()}
-                })
-                .to_string();
-                (500, err_body)
-            }
-        };
-
-        let resp = serde_json::json!({"status": status, "body": response_body});
-        if writeln!(writer, "{}", resp).is_err() {
-            break;
-        }
-        if writer.flush().is_err() {
-            break;
-        }
-    }
 }
 
 pub(crate) fn json_content_type() -> Header {
@@ -1895,7 +1890,14 @@ fn route_with_context(
                 args.push(format!("--author={author}"));
             }
             if let Some(metadata) = payload.get("metadata") {
-                args.push(format!("--metadata={metadata}"));
+                if metadata.is_object() {
+                    args.push(format!("--metadata={metadata}"));
+                } else if !metadata.is_null() {
+                    return Err(LitError::with_code(
+                        ErrorCode::InvalidInput,
+                        "'metadata' must be a JSON object or null",
+                    ));
+                }
             }
             let out = run_rest(&args)?;
             Ok((200, out))

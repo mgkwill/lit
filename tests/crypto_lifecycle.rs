@@ -310,15 +310,18 @@ fn signing_lifecycle_and_trust_boundaries() {
     assert_eq!(v_trusted["identity"].as_str().unwrap(), "alice");
 
     // H4: Ref-name spoofing: pointing `tags/v-spoofed` to `v1.0`'s signed tag object
-    // MUST be rejected as `invalid` by both `tag --verify` and `verify`.
+    // MUST be rejected as `invalid` by both `tag --verify` and `verify` (with exit status 1).
     let v1_hash = lit::core::refs::read_ref(&repo, "tags/v1.0").unwrap();
     lit::core::refs::write_ref(&repo, "tags/v-spoofed", &v1_hash).unwrap();
     let (ok, v_spoofed, err) = run_lit(&home, &repo, &["tag", "--verify", "v-spoofed"], &[]);
-    assert!(ok, "verify spoofed tag failed: {err}");
+    assert!(!ok, "verify spoofed tag should exit non-zero: {err}");
     assert_eq!(v_spoofed["signature_status"].as_str().unwrap(), "invalid");
     assert!(!v_spoofed["valid"].as_bool().unwrap());
     let (ok, ver_spoof, err) = run_lit(&home, &repo, &["verify"], &[]);
-    assert!(ok, "verify failed: {err}");
+    assert!(
+        !ok,
+        "verify should exit non-zero on invalid signature: {err}"
+    );
     assert!(!ver_spoof["valid"].as_bool().unwrap());
     assert!(ver_spoof["signatures"]["invalid"].as_u64().unwrap() >= 1);
     lit::core::refs::delete_ref(&repo, "tags/v-spoofed").unwrap();
@@ -332,13 +335,13 @@ fn signing_lifecycle_and_trust_boundaries() {
     );
     assert!(ok, "key revoke failed: {err}");
     let (ok, v_revoked, err) = run_lit(&home, &repo, &["tag", "--verify", "v1.0"], &[]);
-    assert!(ok, "verify revoked failed: {err}");
+    assert!(!ok, "verify revoked tag should exit non-zero: {err}");
     assert_eq!(v_revoked["signature_status"].as_str().unwrap(), "revoked");
     assert!(!v_revoked["valid"].as_bool().unwrap());
 
-    // Repository verify MUST flag revoked signer as error.
+    // Repository verify MUST flag revoked signer as error (and exit non-zero).
     let (ok, ver_revoked, err) = run_lit(&home, &repo, &["verify"], &[]);
-    assert!(ok, "verify command failed: {err}");
+    assert!(!ok, "verify should exit non-zero on revoked signer: {err}");
     assert!(!ver_revoked["valid"].as_bool().unwrap());
     assert!(ver_revoked["signatures"]["revoked"].as_u64().unwrap() >= 1);
 
@@ -357,7 +360,7 @@ fn signing_lifecycle_and_trust_boundaries() {
     let bad_hash = store.write(&Object::Tag(bad_tag)).unwrap();
     lit::core::refs::write_ref(&repo, "tags/v-tampered", bad_hash.as_str()).unwrap();
     let (ok, v_invalid, err) = run_lit(&home, &repo, &["tag", "--verify", "v-tampered"], &[]);
-    assert!(ok, "verify tampered tag failed: {err}");
+    assert!(!ok, "verify tampered tag should exit non-zero: {err}");
     assert_eq!(v_invalid["signature_status"].as_str().unwrap(), "invalid");
     assert!(!v_invalid["valid"].as_bool().unwrap());
 }

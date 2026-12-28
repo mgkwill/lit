@@ -62,38 +62,50 @@ fn execute_locked_in_with_mode(
 
     for file_pattern in &files {
         if file_pattern == "." {
-            total_added += add_directory(repo_root, repo_root, &store, &mut index, allow_special)?;
+            let start_dir = if ctx.invocation_prefix.as_os_str().is_empty() {
+                repo_root.to_path_buf()
+            } else {
+                repo_root.join(&ctx.invocation_prefix)
+            };
+            total_added += add_directory(repo_root, &start_dir, &store, &mut index, allow_special)?;
         } else {
             // HIGH-06: Validate parent directory through RepoContext without following final symlink.
             let raw_path = Path::new(file_pattern);
-            let is_direct_symlink = if !raw_path.is_absolute()
-                && raw_path
-                    .components()
-                    .all(|c| matches!(c, Component::Normal(_)))
-            {
-                let parent_rel = raw_path.parent().filter(|p| !p.as_os_str().is_empty());
-                let resolved_parent = match parent_rel {
-                    Some(p) => ctx.resolve_path(&p.to_string_lossy())?,
-                    None => repo_root.to_path_buf(),
-                };
-                let leaf = raw_path
-                    .file_name()
-                    .ok_or_else(|| format!("Invalid path: {file_pattern}"))?;
-                let candidate = resolved_parent.join(leaf);
-                fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink())
+            let normalized_parts: Vec<Component<'_>> = raw_path
+                .components()
+                .filter(|c| !matches!(c, Component::CurDir))
+                .collect();
+            let base_dir = if ctx.invocation_prefix.as_os_str().is_empty() {
+                repo_root.to_path_buf()
             } else {
-                false
+                repo_root.join(&ctx.invocation_prefix)
             };
-            let full_path = if is_direct_symlink {
-                let resolved_parent = match raw_path.parent().filter(|p| !p.as_os_str().is_empty())
-                {
-                    Some(p) => ctx.resolve_path(&p.to_string_lossy())?,
-                    None => repo_root.to_path_buf(),
+            let is_rel_normal = !raw_path.is_absolute()
+                && !normalized_parts.is_empty()
+                && normalized_parts
+                    .iter()
+                    .all(|c| matches!(c, Component::Normal(_)));
+            let direct_symlink_candidate = if is_rel_normal {
+                let mut parent_rel = PathBuf::new();
+                for c in &normalized_parts[..normalized_parts.len() - 1] {
+                    parent_rel.push(c.as_os_str());
+                }
+                let resolved_parent = if parent_rel.as_os_str().is_empty() {
+                    base_dir.clone()
+                } else {
+                    ctx.resolve_path(&parent_rel.to_string_lossy())?
                 };
-                let leaf = raw_path
-                    .file_name()
-                    .ok_or_else(|| format!("Invalid path: {file_pattern}"))?;
+                let leaf = normalized_parts[normalized_parts.len() - 1].as_os_str();
                 let candidate = resolved_parent.join(leaf);
+                if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let full_path = if let Some(candidate) = direct_symlink_candidate {
                 if candidate.starts_with(repo_root.join(".lit"))
                     || candidate.starts_with(repo_root.join(".git"))
                 {
@@ -309,6 +321,34 @@ fn add_directory(
         .map(|(p, _)| p.clone())
         .collect();
     let mut count = 0usize;
+    let dir_rel_prefix = dir_path
+        .strip_prefix(repo_root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let prefix_slash = if dir_rel_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{dir_rel_prefix}/")
+    };
+    let deleted_tracked: Vec<String> = index
+        .entries
+        .iter()
+        .filter(|(rel, e)| {
+            e.mode != "160000"
+                && (prefix_slash.is_empty() || rel.starts_with(&prefix_slash))
+                && matches!(
+                    fs::symlink_metadata(repo_root.join(rel)),
+                    Err(err) if err.kind() == ErrorKind::NotFound
+                )
+        })
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    for rel in deleted_tracked {
+        index.remove(&rel);
+        count += 1;
+    }
+
     for entry in WalkDir::new(dir_path).into_iter().filter_entry(|e| {
         if e.depth() == 0 {
             return true;

@@ -46,7 +46,7 @@ pub fn execute(url: String, directory: Option<String>) -> Result<CloneResponse, 
     fs::rename(root, &target).map_err(|e| format!("Publish clone: {e}"))?;
 
     Ok(CloneResponse {
-        url,
+        url: crate::network::endpoint::sanitize_url_for_audit(&url),
         directory: dir_name.clone(),
         branches_cloned: branches.clone(),
         objects_transferred: transferred,

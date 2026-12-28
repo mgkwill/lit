@@ -243,14 +243,17 @@ impl ObjectWriter<'_> {
                 for parent in &commit.parents {
                     body.push_str(&format!("parent {}\n", lookup(map, parent.as_str())?));
                 }
+                if commit.timestamp < 0 {
+                    return Err("Commit timestamp must be non-negative".into());
+                }
                 body.push_str(&format!(
                     "author {} {} +0000\n",
-                    git_identity(&commit.author),
+                    git_identity(&commit.author)?,
                     commit.timestamp
                 ));
                 body.push_str(&format!(
                     "committer {} {} +0000\n\n",
-                    git_identity(&commit.committer),
+                    git_identity(&commit.committer)?,
                     commit.timestamp
                 ));
                 body.push_str(&commit.message);
@@ -260,12 +263,25 @@ impl ObjectWriter<'_> {
                 self.write("commit", body.as_bytes())
             }
             Object::Tag(tag) => {
+                if !matches!(tag.target_type.as_str(), "commit" | "tree" | "blob" | "tag") {
+                    return Err(format!("Invalid Git tag target_type: {}", tag.target_type).into());
+                }
+                if tag.tag_name.is_empty()
+                    || tag.tag_name.contains(['\r', '\n', '\0'])
+                    || crate::core::refs::validate_ref_name(&format!("tags/{}", tag.tag_name))
+                        .is_err()
+                {
+                    return Err(format!("Invalid Git tag name: {}", tag.tag_name).into());
+                }
+                if tag.timestamp < 0 {
+                    return Err("Tag timestamp must be non-negative".into());
+                }
                 let target = lookup(map, tag.target.as_str())?;
                 let body = format!(
                     "object {target}\ntype {}\ntag {}\ntagger {} {} +0000\n\n{}",
                     tag.target_type,
                     tag.tag_name,
-                    git_identity(&tag.tagger),
+                    git_identity(&tag.tagger)?,
                     tag.timestamp,
                     tag.message
                 );
@@ -359,25 +375,34 @@ fn validate_segment(name: &str) -> Result<(), LitError> {
     if name.is_empty()
         || name.contains(['\0', '\\'])
         || matches!(name, "." | "..")
-        || name.eq_ignore_ascii_case(".git")
-        || name.eq_ignore_ascii_case(".lit")
+        || crate::core::trees::is_reserved_vcs_component(name)
     {
         return Err(format!("Unsupported Git tree path: {name}").into());
     }
     Ok(())
 }
 
-fn git_identity(value: &str) -> String {
-    let identity = value.replace(['\r', '\n', '\0'], " ");
-    if identity.ends_with('>') && identity.contains(" <") {
-        identity
-    } else {
-        let name = identity.replace(['<', '>'], " ");
-        let name = if name.trim().is_empty() {
-            "Lit"
-        } else {
-            name.trim()
-        };
-        format!("{name} <lit@localhost>")
+fn git_identity(value: &str) -> Result<String, LitError> {
+    if value.chars().any(|c| c.is_control()) {
+        return Err("Git identity must not contain control characters".into());
     }
+    let trimmed = value.trim();
+    if let Some((name, email_rest)) = trimmed.split_once(" <") {
+        if let Some(email) = email_rest.strip_suffix('>') {
+            if !name.contains(['<', '>'])
+                && !email.is_empty()
+                && !email.contains(['<', '>', ' ', '\t'])
+                && !name.trim().is_empty()
+            {
+                return Ok(format!("{} <{}>", name.trim(), email));
+            }
+        }
+    }
+    let name = trimmed.replace(['<', '>'], " ");
+    let name = if name.trim().is_empty() {
+        "Lit"
+    } else {
+        name.trim()
+    };
+    Ok(format!("{name} <lit@localhost>"))
 }

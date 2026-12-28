@@ -13,6 +13,9 @@ on:
               jobs.provenance-evidence.outputs.tested_sha == github.sha &&
               github.sha || '' }}
 
+permissions:
+  contents: read
+
 jobs:
   queue-coordinator:
     name: Queue coordinator on ${{ matrix.os }}
@@ -83,10 +86,10 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ matrix.rust }}
-          components: clippy, rustfmt
+        shell: bash
+        run: |
+          rustup toolchain install "${{ matrix.rust }}" --profile minimal --component clippy,rustfmt
+          rustup default "${{ matrix.rust }}"
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -128,6 +131,13 @@ jobs:
       - name: Verify dependency notice integrity
         run: python -B tests/dependency_notice_regression.py
 
+      - name: Verify release signing and provenance regressions
+        run: |
+          python -B tests/release_signing_regression.py
+          python -B tests/minisign_release_regression.py
+          python -B tests/ci_minisign_regression.py
+          python -B tests/release_attribution_regression.py
+
       - name: Install Linux sandbox and remote test dependencies
         if: runner.os == 'Linux'
         run: |
@@ -143,7 +153,11 @@ jobs:
           python -B tests/authenticated_git_remote_regression.py target/release/lit
           python -B tests/workspace_regression.py target/release/lit
           python -B tests/docs_smoke.py target/release/lit
-          python -B tests/repository_migration_regression.py target/release/lit
+          python -B tests/repository_migration_regression.py
+
+      - name: Run remote transport regression suite
+        if: runner.os == 'Linux'
+        run: python3 -B tests/remote_regression.py target/release/lit target/release/lit
 
       - name: Reject clean merges that break the example application
         if: runner.os != 'Windows'

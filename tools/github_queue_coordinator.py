@@ -87,7 +87,11 @@ class GitHub:
                            "Content-Type": "application/json", "User-Agent": "lit-queue-coordinator"})
         try:
             with self.opener.open(request, timeout=30) as response:
-                result = json.load(response)
+                MAX_API_BYTES = 16 * 1024 * 1024
+                raw_reply = response.read(MAX_API_BYTES + 1)
+                if len(raw_reply) > MAX_API_BYTES:
+                    raise ResponseUnavailable("GitHub response exceeded maximum size")
+                result = json.loads(raw_reply)
         except HTTPError as error:
             raise ApiError(error.code) from None
         except (URLError, http.client.HTTPException, TimeoutError, json.JSONDecodeError):
@@ -163,21 +167,21 @@ class GitHub:
         return self.actions_check(repo, head, 'pull_request') is not None
 
     def actions_check(self, repo, head, event):
-        checks = self.api(f"repos/{repo}/commits/{head}/check-runs?check_name={quote(CHECK)}&filter=latest&per_page=100")
-        eligible = [c for c in checks["check_runs"] if c["name"] == CHECK
-                    and c["head_sha"] == head and c["status"] == "completed"
-                    and c["conclusion"] == "success" and c["app"]["id"] == 15368]
+        checks = self.api(f"repos/{repo}/commits/{head}/check-runs?check_name={quote(CHECK)}&per_page=100")
+        eligible = [c for c in checks.get("check_runs", []) if c.get("name") == CHECK
+                    and c.get("head_sha") == head and c.get("status") == "completed"
+                    and c.get("conclusion") == "success" and (c.get("app") or {}).get("id") == 15368]
         if not eligible:
             return None
         runs = self.api(f"repos/{repo}/actions/runs?head_sha={head}&event={event}&per_page=100")
-        relevant = [r for r in runs['workflow_runs'] if r['event'] == event
-                    and r['head_sha'] == head and r['path'] == '.github/workflows/agent-merge-gate.yml']
+        relevant = [r for r in runs.get('workflow_runs', []) if r.get('event') == event
+                    and r.get('head_sha') == head and r.get('path') == '.github/workflows/agent-merge-gate.yml']
         if not relevant:
             return None
         latest = max(relevant, key=lambda r: (r['created_at'], r['id']))
         if latest['status'] != 'completed' or latest['conclusion'] != 'success':
             return None
-        matching = [c for c in eligible if c['check_suite']['id'] == latest['check_suite_id']]
+        matching = [c for c in eligible if (c.get('check_suite') or {}).get('id') == latest['check_suite_id']]
         if not matching:
             return None
         return {'run_id': latest['id'], 'run_attempt': latest.get('run_attempt'),
@@ -370,8 +374,8 @@ def integration_evidence(github, manifest, spec, snapshot, args):
     repo = manifest['repo']
     target_branch = manifest_target_branch(manifest)
     target_ref = f'refs/heads/{target_branch}'
-    pr = snapshot['pullRequest']
-    if not pr or not identity(repo, spec, pr, target_branch) or not pr['merged'] or pr['mergeQueueEntry']:
+    pr = snapshot.get('pullRequest') if isinstance(snapshot, dict) else None
+    if not pr or not identity(repo, spec, pr, target_branch) or not pr.get('merged') or pr.get('mergeQueueEntry'):
         return None, 'merge_identity_unconfirmed'
     event, removal = merge_record(pr, target_branch)
     if not event or not event.get('id'):
@@ -380,7 +384,7 @@ def integration_evidence(github, manifest, spec, snapshot, args):
     # GitHub can report the preceding PR's merge in the closure. The queue
     # removal identifies this proposal's integration candidate.
     merge = (removal.get('beforeCommit') or {}).get('oid', '') if removal else event_commit
-    main = snapshot['ref']['target']['oid']
+    main = ((snapshot.get('ref') or {}).get('target') or {}).get('oid')
     if not all(isinstance(oid, str) and re.fullmatch(r'[0-9a-f]{40}', oid)
                for oid in (main, merge, event_commit)):
         return None, 'merge_event_unconfirmed'
@@ -761,6 +765,8 @@ def main():
                         if forge_adapter.is_loopback_api_url(manifest_url):
                             raise ValueError("loopback fixture API requires explicit --api-url")
                         api_url = manifest_url
+                    elif "api_base_url" in manifest and args.api_url != manifest["api_base_url"] and not forge_adapter.is_loopback_api_url(args.api_url):
+                        raise ValueError("--api-url does not match manifest api_base_url")
                     else:
                         api_url = args.api_url
                     github = GitHub(
@@ -789,7 +795,7 @@ def main():
                         if time.monotonic() >= deadline:
                             raise RuntimeError("watch deadline reached; durable state preserved for restart")
                         time.sleep(args.poll_seconds)
-    except (ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError, KeyError) as error:
+    except (ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError, KeyError, TypeError) as error:
         print(json.dumps({"event": "error", "message": str(error)}), file=sys.stderr)
         return 1
     return 0

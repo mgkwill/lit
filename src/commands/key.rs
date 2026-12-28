@@ -1,13 +1,12 @@
 //! Cryptographic identity, operator signing trust store, and repository
 //! encryption lifecycle management (`lit key ...`).
 
-use crate::core::ignore::IgnoreMatcher;
 use crate::core::refs::{
     find_repo_root, read_head_state, set_head_detached, write_ref_cas_locked, ExpectedRef,
     HeadState,
 };
 use crate::core::trees::build_tree_from_index;
-use crate::core::{Blob, Commit, Object, ObjectHash};
+use crate::core::{Commit, Object, ObjectHash};
 use crate::crypto::encryption::{
     clear_dek_cache, get_passphrase_non_interactive, invalidate_dek_cache_for_key, lock_key_writes,
     prompt_for_new_passphrase, prompt_for_passphrase, prompt_for_passphrase_confirmation,
@@ -21,7 +20,6 @@ use crate::response::{CommitResponse, KeyInfoEntry, KeyResponse, SnapshotRespons
 use crate::storage::{Index, ObjectStore};
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 use zeroize::Zeroizing;
 
 /// Signing options passed from CLI commands (`commit`, `snapshot`, `merge`, `tag`).
@@ -55,16 +53,15 @@ pub fn operator_auto_sign() -> bool {
     false
 }
 
-fn read_secret_env_file(var: &str) -> Option<Zeroizing<String>> {
-    let path = std::env::var(var).ok()?;
-    let raw = fs::read_to_string(&path).ok()?;
-    let mut secret = Zeroizing::new(raw);
-    let len = secret.trim_end_matches(['\r', '\n']).len();
-    secret.truncate(len);
+fn read_secret_env_file(var: &str) -> Result<Option<Zeroizing<String>>, String> {
+    let Ok(path) = std::env::var(var) else {
+        return Ok(None);
+    };
+    let secret = crate::crypto::encryption::read_passphrase_file(Path::new(&path), var)?;
     if secret.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(secret)
+        Ok(Some(secret))
     }
 }
 
@@ -74,18 +71,30 @@ fn read_signing_passphrase(confirm: bool, prompt: &str) -> Result<Zeroizing<Stri
             return Ok(Zeroizing::new(pass));
         }
     }
-    if let Some(pass) = read_secret_env_file("LIT_SIGNING_PASSPHRASE_FILE") {
+    if let Some(pass) = read_secret_env_file("LIT_SIGNING_PASSPHRASE_FILE")? {
         return Ok(pass);
     }
     if confirm {
         return prompt_for_passphrase_confirmation(prompt);
+    }
+    if let Some(pass) = crate::crypto::encryption::get_cli_passphrase() {
+        if !pass.is_empty() {
+            return Ok(pass);
+        }
     }
     if let Ok(pass) = std::env::var("LIT_PASSPHRASE") {
         if !pass.is_empty() {
             return Ok(Zeroizing::new(pass));
         }
     }
-    if let Some(pass) = read_secret_env_file("LIT_PASSPHRASE_FILE") {
+    if let Some(path) = crate::crypto::encryption::get_cli_passphrase_file() {
+        let pass =
+            crate::crypto::encryption::read_passphrase_file(Path::new(&path), "passphrase file")?;
+        if !pass.is_empty() {
+            return Ok(pass);
+        }
+    }
+    if let Some(pass) = read_secret_env_file("LIT_PASSPHRASE_FILE")? {
         return Ok(pass);
     }
     rpassword::prompt_password(prompt)
@@ -99,7 +108,7 @@ fn read_recipient_passphrase() -> Result<Zeroizing<String>, String> {
             return Ok(Zeroizing::new(pass));
         }
     }
-    if let Some(pass) = read_secret_env_file("LIT_RECIPIENT_PASSPHRASE_FILE") {
+    if let Some(pass) = read_secret_env_file("LIT_RECIPIENT_PASSPHRASE_FILE")? {
         return Ok(pass);
     }
     prompt_for_new_passphrase()
@@ -272,48 +281,7 @@ pub fn create_signed_snapshot(
         super::transaction::require_inactive(&repo_root, "snapshotting on a detached HEAD")?;
     }
 
-    let ignore = IgnoreMatcher::load(&repo_root).with_default_content_dirs();
-    let mut files_added = 0usize;
-    for entry in WalkDir::new(&repo_root).into_iter().filter_entry(|e| {
-        if e.depth() == 0 {
-            return true;
-        }
-        let rel = e
-            .path()
-            .strip_prefix(&repo_root)
-            .unwrap_or(e.path())
-            .to_string_lossy()
-            .replace('\\', "/");
-        if e.file_type().is_dir() {
-            !ignore.should_prune_dir(&rel)
-        } else {
-            true
-        }
-    }) {
-        let entry = entry.map_err(|e| format!("Failed to read directory: {e}"))?;
-        if entry.file_type().is_file() {
-            let path = entry.path();
-            if path.starts_with(repo_root.join(".lit")) {
-                continue;
-            }
-            let rel_path = path
-                .strip_prefix(&repo_root)
-                .map_err(|e| format!("Path error: {e}"))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if ignore.is_ignored(&rel_path, false) {
-                continue;
-            }
-            let content =
-                fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            let hash = store.write(&Object::Blob(Blob::new(content)))?;
-            let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-            let mode = super::status::regular_file_mode(&meta);
-            index.add(rel_path, hash.to_string(), mode.to_string());
-            files_added += 1;
-        }
-    }
-    index.save(&repo_root)?;
+    let files_added = super::snapshot::reconcile_working_tree(&repo_root, &store, &mut index)?;
 
     if index.entries.is_empty() && matches!(head_state, HeadState::Unborn { .. }) {
         return Err("Nothing to snapshot (no files in working directory)".into());
@@ -395,6 +363,7 @@ pub fn create_signed_snapshot(
         "snapshot",
         &message,
     )?;
+    index.save(&repo_root)?;
 
     Ok(SnapshotResponse {
         hash: commit_hash.to_string(),

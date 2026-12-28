@@ -41,7 +41,24 @@ pub fn parse_lit_url(url: &str) -> Result<LitUrl, String> {
         .split_once('/')
         .ok_or_else(|| format!("Invalid lit:// URL (missing path): {url}"))?;
 
-    let (host, port) = if let Some((h, p)) = hostport.split_once(':') {
+    let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let (h, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("Invalid IPv6 host in lit:// URL: {hostport}"))?;
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("Invalid IPv6 address in lit:// URL: {h}"));
+        }
+        if tail.is_empty() {
+            (h.to_string(), DEFAULT_PORT)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            let port_num = p
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port in lit:// URL: {p}"))?;
+            (h.to_string(), port_num)
+        } else {
+            return Err(format!("Invalid IPv6 authority in lit:// URL: {hostport}"));
+        }
+    } else if let Some((h, p)) = hostport.split_once(':') {
         let port_num = p
             .parse::<u16>()
             .map_err(|_| format!("Invalid port in lit:// URL: {p}"))?;
@@ -97,7 +114,11 @@ impl LitConnection {
 
     /// Connect to a remote `lit://` daemon with an explicit optional bearer token.
     pub fn open_with_token(parsed: &LitUrl, token: Option<String>) -> Result<Self, String> {
-        let addr = format!("{}:{}", parsed.host, parsed.port);
+        let addr = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
+            format!("[{}]:{}", parsed.host, parsed.port)
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
         let stream = TcpStream::connect(&addr)
             .map_err(|e| format!("Failed to connect to lit://{addr}: {e}"))?;
         Self::from_stream(stream, Some(parsed.path.clone()), token)

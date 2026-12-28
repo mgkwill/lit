@@ -7,10 +7,18 @@ For hosted teams, use the [broker operations guide](tools/deployment/README.md).
 ## Run local services
 
 `lit mcp-serve --stdio` serves an MCP client over standard input and output.
-`lit mcp-serve --port 8385` provides a loopback HTTP endpoint. The REST service
-uses `lit serve --port 3000` and accepts a bearer token through `LIT_API_TOKEN`.
-Keep tokens out of shared logs. These local services do not replace the broker's
-per-worker identities or task ownership checks.
+`lit mcp-serve --port 8385` provides a loopback HTTP endpoint (bearer token via
+`LIT_MCP_TOKEN`). The REST service uses `lit serve --port 3000` and accepts a
+bearer token through `LIT_API_TOKEN`. Both HTTP servers reject empty/whitespace
+tokens, validate the `Host` header against DNS rebinding, and disable ambient
+signing (`LIT_AUTO_SIGN=0`) for isolated child commands. Exported
+`LIT_API_TOKEN`/`LIT_MCP_TOKEN` env vars are ignored in `--stdio` mode (explicit
+`--token` with `--stdio` is rejected). Keep tokens out of shared logs. These
+local services do not replace the broker's per-worker identities or task
+ownership checks.
+
+Swarm leases (`lit swarm`) are **advisory** coordination records (`"enforced":
+false`) and do not enforce write locks on competing CLI processes.
 
 ## Copy a native repository safely
 

@@ -93,7 +93,22 @@ impl ObjectStore {
         let hash = object.hash();
         let path = self.object_path(&hash);
 
-        // Create parent directory
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("Refusing symlink at object path {}", hash.short()));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!(
+                    "Expected regular file at object path {}",
+                    hash.short()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to inspect object path: {e}")),
+        }
+
+        // Create parent shard directory
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create object directory: {}", e))?;
@@ -109,21 +124,63 @@ impl ObjectStore {
             .finish()
             .map_err(|e| format!("Failed to finish compression: {}", e))?;
 
-        let final_data = self.with_cipher(true, |cipher| cipher.encrypt(&compressed))?;
+        let (final_data, encrypted) = self.with_cipher(true, |cipher| {
+            Ok((cipher.encrypt(&compressed)?, cipher.is_enabled()))
+        })?;
 
-        fs::write(&path, final_data).map_err(|e| format!("Failed to write object: {}", e))?;
+        // Stage outside `.lit/objects/<shard>/` so concurrent `list_loose` never observes temp files.
+        let tmp_dir = self.repo.join(".lit").join("tmp");
+        fs::create_dir_all(&tmp_dir)
+            .map_err(|e| format!("Failed to create object staging directory: {e}"))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
+            .map_err(|e| format!("Failed to create temp object: {e}"))?;
+        #[cfg(unix)]
+        if encrypted {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Failed to set object permissions: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        let _ = encrypted;
+        tmp.write_all(&final_data)
+            .map_err(|e| format!("Failed to write temp object: {e}"))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("Failed to sync temp object: {e}"))?;
+        #[cfg(not(windows))]
+        tmp.persist(&path)
+            .map_err(|e| format!("Failed to persist object: {}", e.error))?;
+        #[cfg(windows)]
+        {
+            let mut pending = tmp;
+            let mut attempt = 0u32;
+            loop {
+                match pending.persist(&path) {
+                    Ok(_) => break,
+                    Err(e) if e.error.kind() == ErrorKind::PermissionDenied && attempt < 20 => {
+                        pending = e.file;
+                        attempt += 1;
+                        let delay_ms = (5u64 * attempt as u64).min(50);
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    Err(e) => return Err(format!("Failed to persist object: {}", e.error)),
+                }
+            }
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| format!("Failed to sync object directory: {e}"))?;
+        }
 
         Ok(hash)
     }
 
     /// Loose objects take precedence over packs.
     pub fn read(&self, hash: &ObjectHash) -> Result<Object, String> {
-        match self.loose_bytes(hash)? {
-            LooseRead::Found(bytes) => Object::from_bytes(&bytes),
-            LooseRead::Missing => self.read_packed(hash),
-            #[cfg(windows)]
-            LooseRead::DeletePending(err) => self.read_packed(hash).map_err(|_| err),
-        }
+        self.read_verified(hash)
     }
 
     pub(crate) fn read_verified(&self, hash: &ObjectHash) -> Result<Object, String> {
@@ -302,8 +359,10 @@ impl ObjectStore {
 
     pub(crate) fn list_loose(&self) -> Result<Vec<ObjectHash>, String> {
         let mut objects = Vec::new();
-        for entry in walkdir::WalkDir::new(&self.objects_dir)
-            .min_depth(2)
+        let objects_dir = crate::core::refs::win_long_path(&self.objects_dir);
+        for entry in walkdir::WalkDir::new(&objects_dir)
+            .follow_links(false)
+            .min_depth(1)
             .max_depth(2)
         {
             let entry = match entry {
@@ -316,22 +375,42 @@ impl ObjectStore {
                 }
                 Err(e) => return Err(format!("Failed to list loose objects: {e}")),
             };
-            if entry.file_type().is_file() {
-                let shard = entry
-                    .path()
-                    .parent()
-                    .and_then(Path::file_name)
-                    .ok_or("Loose object is missing a shard name")?;
-                let shard = shard.to_string_lossy();
-                let name = entry.file_name().to_string_lossy();
-                if shard.len() != 4 || name.len() != 188 {
+            let ft = entry.file_type();
+            if ft.is_symlink() {
+                return Err(format!(
+                    "Refusing symlink in object store: {}",
+                    entry.path().display()
+                ));
+            }
+            if entry.depth() == 1 {
+                if !ft.is_dir() {
                     return Err(format!(
-                        "Invalid loose object path {}",
+                        "Unexpected non-directory entry in object store: {}",
                         entry.path().display()
                     ));
                 }
-                objects.push(ObjectHash::from_hex(format!("{shard}{name}")));
+                continue;
             }
+            if !ft.is_file() {
+                return Err(format!(
+                    "Unexpected non-regular entry in object store: {}",
+                    entry.path().display()
+                ));
+            }
+            let shard = entry
+                .path()
+                .parent()
+                .and_then(Path::file_name)
+                .ok_or("Loose object is missing a shard name")?;
+            let shard = shard.to_string_lossy();
+            let name = entry.file_name().to_string_lossy();
+            if shard.len() != 4 || name.len() != 188 {
+                return Err(format!(
+                    "Invalid loose object path {}",
+                    entry.path().display()
+                ));
+            }
+            objects.push(ObjectHash::from_hex(format!("{shard}{name}")));
         }
         objects.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
         Ok(objects)
@@ -355,12 +434,19 @@ impl ObjectStore {
     }
 }
 
+const MAX_LOOSE_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
+
 fn decompress_loose(compressed: &[u8]) -> Result<Vec<u8>, String> {
-    let mut decoder = ZlibDecoder::new(compressed);
+    let mut decoder = ZlibDecoder::new(compressed).take(MAX_LOOSE_OBJECT_BYTES.saturating_add(1));
     let mut data = Vec::new();
     decoder
         .read_to_end(&mut data)
         .map_err(|e| format!("Failed to decompress object: {e}"))?;
+    if data.len() as u64 > MAX_LOOSE_OBJECT_BYTES {
+        return Err(format!(
+            "Decompressed object exceeds maximum size ({MAX_LOOSE_OBJECT_BYTES} bytes)"
+        ));
+    }
     Ok(data)
 }
 

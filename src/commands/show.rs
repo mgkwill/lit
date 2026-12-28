@@ -33,49 +33,49 @@ pub fn execute(object: String) -> Result<ShowResponse, crate::errors::LitError> 
                 },
                 None => empty_tree.clone(),
             };
-            if let Ok(Object::Tree(commit_tree)) = store.read(&commit.tree) {
-                if let Ok(diffs) = diff_trees(&parent_tree, &commit_tree, &store) {
-                    if !diffs.is_empty() {
-                        details.push('\n');
-                        for file in diffs {
-                            match file.status {
-                                FileStatus::Added => {
-                                    details.push_str(&format!(
-                                        "\n--- /dev/null\n+++ b/{}\n",
-                                        file.path
-                                    ));
-                                }
-                                FileStatus::Deleted => {
-                                    details.push_str(&format!(
-                                        "\n--- a/{}\n+++ /dev/null\n",
-                                        file.path
-                                    ));
-                                }
-                                FileStatus::Modified => {
-                                    details.push_str(&format!(
-                                        "\n--- a/{}\n+++ b/{}\n",
-                                        file.path, file.path
-                                    ));
-                                }
-                            }
-                            if file.is_binary {
-                                details.push_str("Binary files differ\n");
-                                continue;
-                            }
-                            for hunk in file.hunks {
-                                details.push_str(&format!(
-                                    "@@ -{},{} +{},{} @@\n",
-                                    hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
-                                ));
-                                for line in hunk.lines {
-                                    let prefix = match line.kind {
-                                        DiffLineKind::Context => ' ',
-                                        DiffLineKind::Add => '+',
-                                        DiffLineKind::Remove => '-',
-                                    };
-                                    details.push_str(&format!("{prefix}{}\n", line.content));
-                                }
-                            }
+            let commit_tree = match store.read(&commit.tree)? {
+                Object::Tree(t) => t,
+                other => {
+                    return Err(format!(
+                        "Expected commit tree object for {}, found {}",
+                        commit.tree.short(),
+                        other.type_name()
+                    )
+                    .into())
+                }
+            };
+            let diffs = diff_trees(&parent_tree, &commit_tree, &store)?;
+            if !diffs.is_empty() {
+                details.push('\n');
+                for file in diffs {
+                    match file.status {
+                        FileStatus::Added => {
+                            details.push_str(&format!("\n--- /dev/null\n+++ b/{}\n", file.path));
+                        }
+                        FileStatus::Deleted => {
+                            details.push_str(&format!("\n--- a/{}\n+++ /dev/null\n", file.path));
+                        }
+                        FileStatus::Modified => {
+                            details
+                                .push_str(&format!("\n--- a/{}\n+++ b/{}\n", file.path, file.path));
+                        }
+                    }
+                    if file.is_binary {
+                        details.push_str("Binary files differ\n");
+                        continue;
+                    }
+                    for hunk in file.hunks {
+                        details.push_str(&format!(
+                            "@@ -{},{} +{},{} @@\n",
+                            hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+                        ));
+                        for line in hunk.lines {
+                            let prefix = match line.kind {
+                                DiffLineKind::Context => ' ',
+                                DiffLineKind::Add => '+',
+                                DiffLineKind::Remove => '-',
+                            };
+                            details.push_str(&format!("{prefix}{}\n", line.content));
                         }
                     }
                 }

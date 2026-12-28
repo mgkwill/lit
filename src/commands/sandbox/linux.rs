@@ -134,6 +134,7 @@ pub(super) fn execute_strict(
             ];
             let mut unenforced = vec![
                 "pid-namespace-isolation".into(),
+                "cross-process-signal-isolation".into(),
                 "ipc-namespace-isolation".into(),
                 "mount-namespace-isolation".into(),
             ];
@@ -664,10 +665,10 @@ fn build_seccomp_filter(deny_path_metadata: bool) -> Vec<[u8; 8]> {
         filter.push(instruction(libc::BPF_RET | libc::BPF_K, 0, 0, ERRNO));
     }
     // Landlock ABI >= 3 does not restrict path-based metadata mutation syscalls
-    // (chmod/chown/utimensat/xattrs/setxattrat/removexattrat) outside the sandbox
-    // root; deny them in the fallback backend so external file metadata cannot be
-    // altered. Descriptor-based metadata syscalls operate only on already-open
-    // FDs, which are closed via close_range/O_NULL stdin and gated by Landlock.
+    // (chmod/chown/utimensat/xattrs/setxattrat/removexattrat) or cross-process
+    // inspection/keyring syscalls outside the sandbox root; deny them in the
+    // fallback backend. When running as root, also deny descriptor-based metadata
+    // mutation calls so read-only system descriptors cannot be altered.
     if deny_path_metadata {
         let mut metadata_nrs = vec![
             libc::SYS_fchmodat,
@@ -680,7 +681,24 @@ fn build_seccomp_filter(deny_path_metadata: bool) -> Vec<[u8; 8]> {
             libc::SYS_lremovexattr,
             SYS_SETXATTRAT,
             SYS_REMOVEXATTRAT,
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_pidfd_open,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_keyctl,
+            libc::SYS_add_key,
+            libc::SYS_request_key,
         ];
+        if unsafe { libc::geteuid() } == 0 {
+            metadata_nrs.extend_from_slice(&[
+                libc::SYS_fchmod,
+                libc::SYS_fchown,
+                libc::SYS_fsetxattr,
+                libc::SYS_fremovexattr,
+            ]);
+        }
         #[cfg(target_arch = "x86_64")]
         metadata_nrs.extend_from_slice(&[
             libc::SYS_chmod,
