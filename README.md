@@ -74,10 +74,14 @@ Give each attempt its own checkout and a fixed starting commit. Let the
 scheduler assign ownership. Send proposed changes through the broker; let
 GitHub test the proposed merge before it updates the shared branch.
 
-The **Actions-only rule** means the required check must come from GitHub
-Actions on the exact merge candidate. A manually posted status cannot replace
-it. The sandbox also requires a pull request and merge queue, with no bypass
-actors. See [the agent workflow](tools/README.md).
+For contributions here, update your PR branch with the latest main. GitHub
+Actions runs full CI and the agent tests on the PR test merge. The required
+`Agent workflow candidate` check verifies that CI tested that commit. A change
+to main requires an updated branch and fresh checks.
+
+The broker sandbox additionally requires a native merge queue with no bypass
+actors. Only a verified merge-group run can supply a broker integration
+receipt. A passing PR check cannot issue one. See [the agent workflow](tools/README.md).
 
 A hundred queued attempts do not need a hundred simultaneous model sessions.
 The controller limits active coding sessions. Our lab profiles use inference

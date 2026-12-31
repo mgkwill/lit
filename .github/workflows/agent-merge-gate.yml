@@ -10,8 +10,6 @@ permissions:
 
 jobs:
   integration:
-    # PRs already run CI directly. Queue candidates need their own complete run.
-    if: github.event_name == 'merge_group'
     uses: ./.github/workflows/ci.yml
 
   agents:
@@ -83,13 +81,14 @@ jobs:
         run: |
           echo "Event $GITHUB_EVENT_NAME at $GITHUB_SHA, agents=$AGENTS_RESULT, CI=$CI_RESULT, tested=$CI_SHA"
           test "$AGENTS_RESULT" = success
+          test "$CI_RESULT" = success
+          test -n "$GITHUB_SHA"
+          test "$CI_SHA" = "$GITHUB_SHA"
           case "$GITHUB_EVENT_NAME" in
-            pull_request) test "$CI_RESULT" = skipped ;;
+            pull_request) ;;
             merge_group)
-              test "$CI_RESULT" = success
               test -n "$MERGE_SHA"
               test "$MERGE_SHA" = "$GITHUB_SHA"
-              test "$CI_SHA" = "$MERGE_SHA"
               ;;
             *) exit 1 ;;
           esac

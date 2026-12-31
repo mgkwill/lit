@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-  pull_request:
+  # PRs and merge groups call this workflow through agent-merge-gate.yml.
   workflow_call:
     outputs:
       tested_sha:

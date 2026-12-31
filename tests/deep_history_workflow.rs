@@ -622,3 +622,56 @@ fn astra_recovery_and_safety_regressions() {
         h.assert_verified("M3 rebase fast-forward");
     }
 }
+
+#[test]
+fn stage_file_directory_replacements_in_both_directions() {
+    for (to_dir, to_file) in [(".", "."), ("a/nested/file", "a")] {
+        let h = Harness::new();
+        h.write("a", "old");
+        h.write("a-other", "untouched");
+        h.ok(&["add", "."]);
+        h.ok(&["commit", "-m", "file"]);
+        fs::remove_file(h.repo.join("a")).unwrap();
+        h.write("a/nested/file", "child");
+        h.ok(&["add", to_dir]);
+        assert_eq!(h.ok(&["diff", "--staged"])["files_changed"], 2);
+        h.ok(&["commit", "-m", "directory"]);
+        fs::remove_dir_all(h.repo.join("a")).unwrap();
+        h.write("a", "replacement");
+        h.ok(&["add", to_file]);
+        assert_eq!(h.ok(&["diff", "--staged"])["files_changed"], 2);
+        h.ok(&["commit", "-m", "file again"]);
+        assert_eq!(h.ok(&["status"])["clean"], true);
+        h.assert_verified("replace paths");
+    }
+}
+
+#[test]
+fn add_updates_tracked_files_inside_ignored_directories() {
+    let h = Harness::new();
+    h.write("out/keep", "old");
+    h.ok(&["add", "."]);
+    h.ok(&["commit", "-m", "initial"]);
+    h.write(".litignore", "out/\n");
+    h.write("out/keep", "new");
+    h.write("out/scratch", "ignore me");
+    h.ok(&["add", "."]);
+    let diff = h.ok(&["diff", "--staged"]);
+    assert_eq!(diff["files_changed"], 1);
+    assert_eq!(diff["files"][0]["path"], "out/keep");
+}
+
+#[test]
+fn checkout_dot_slash_is_scoped_to_invocation_directory() {
+    let mut h = Harness::new();
+    h.write("outer", "original");
+    h.write("inner/file", "original");
+    h.ok(&["add", "."]);
+    h.ok(&["commit", "-m", "initial"]);
+    h.write("outer", "preserve");
+    h.write("inner/file", "dirty");
+    h.repo.push("inner");
+    h.ok(&["checkout", "--", "./"]);
+    assert_eq!(h.read("file"), "original");
+    assert_eq!(h.read("../outer"), "preserve");
+}
