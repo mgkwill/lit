@@ -1019,6 +1019,19 @@ class BrokerTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.call('worker','/health')
 
+    def test_checkpoint_before_first_registration_preserves_assignment(self):
+        self.start()
+        claim = self.assign()
+        self.stop()
+        archive = self.root / 'prior.sqlite'
+        exported = self.checkpoint(self.path, 'export', str(archive))
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        with closing(sqlite3.connect(archive)) as db:
+            saved = db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
+            self.assertEqual(json.loads(saved[0]), self.config['manifest'])
+            self.assertEqual(db.execute("SELECT count(*) FROM proposals").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT claim FROM claims").fetchone()[0], claim['claim'])
+
     def test_checkpoint_restores_claims_and_unknown_intent_without_replay(self):
         self.start()
         self.register(self.assign())

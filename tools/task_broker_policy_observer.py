@@ -13,6 +13,7 @@ import sys
 import time
 from urllib.request import HTTPSHandler, Request, build_opener
 from urllib.parse import urlsplit
+import forge_adapter
 from github_app_credentials import InstallationToken
 from github_queue_coordinator import GitHub, NoRedirect
 from task_broker import private_file
@@ -45,7 +46,6 @@ def gh_get(binary, path, hostname='github.com'):
 
 
 def app_source(path, repo, api_base_url='https://api.github.com', target_branch='main'):
-    import forge_adapter
     api_url=forge_adapter.validate_github_api_url(api_base_url)
     app=json.loads(private_file(path).read_text())
     if (app['repo']!=repo or type(app['app_id']) is not int or app['app_id']<=0
@@ -76,6 +76,9 @@ def observation(config, get):
     while workers.keys()!=required.keys():
         installs=get(f'orgs/{org}/installations?per_page=100&page={page}')['installations']
         for installed in installs:
+            # GitHub can return null slots. Still require every configured identity.
+            if installed is None:
+                continue
             owner=installed['app_slug']+'[bot]'
             if owner not in required:
                 continue

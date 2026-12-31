@@ -14,6 +14,34 @@ source. Its tag points to the privacy-redacted projection; see
 [the history mapping](../audits/privacy/README.md). Do not relabel historical
 signatures as evidence for a different source revision.
 
+## Upgrading from 0.1.0 or 0.1.1
+
+Stop writers and keep a verified backup of the whole repository and its
+keys. Use macOS or Linux. Work on an independent copy with no shared
+hardlinks. Ensure any configured key file points inside the copy before
+rotation. Do not overwrite the old key.
+
+For an encrypted repository with legacy plaintext refs, direct inspection
+can refuse the old format. In the duplicate, set `LIT_PASSPHRASE_FILE`
+and `LIT_NEW_PASSPHRASE_FILE` to distinct private files outside the
+repository. Run `lit rotate-key` using the 0.2.0 binary. Then use the new
+passphrase file for `LIT_PASSPHRASE_FILE` and unset the rotation variable.
+Skip rotation for unencrypted repositories.
+
+From the parent directory run the following with unused destinations.
+
+```sh
+lit migrate-repo inspect duplicate
+lit migrate-repo copy duplicate migrated
+(cd migrated && lit verify && lit status && lit log)
+```
+
+Check contents, history and branch tips before switching. Keep the
+duplicate unchanged. To roll back, stop writers and run
+`lit migrate-repo rollback duplicate migrated archive`. This preserves
+later work in the archive. Resume on the untouched original with its old
+binary and keys. Reconcile any newer work separately.
+
 ## Release checks
 
 1. Build the same reviewed source revision for Linux x86-64 and arm64, macOS

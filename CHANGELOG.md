@@ -1,6 +1,20 @@
 # OpenLit release notes
 
-## Unreleased
+## 0.2.0 — release candidate
+
+### Agent workflows and compatibility
+
+- Require full CI on the proposed merge and verify its SHA before acceptance.
+- Bind broker checkpoints to repository policy before the first registration.
+  Policy observation tolerates invisible installation slots while requiring
+  a matching identity for every configured worker.
+- Add workspace proposals, broker recovery tooling, MCP v2, batched transport,
+  bundles, repository maintenance and expanded history commands.
+- Handle file and directory replacements during staging, tracked paths under
+  ignore rules and subdirectory checkout. Invalid verification reports now
+  trigger batch failure policies and preserve diagnostics.
+- Read the [migration notes](docs/RELEASING.md) before upgrading an encrypted
+  0.1.x repository. Retain the original and rotate a separate duplicate.
 
 ### Security & Integrity
 - Fail closed on plaintext refs and reflogs in encrypted repositories; seal

@@ -1,0 +1,210 @@
+{
+  "ranges": [
+    [
+      "db4b9530952e0b2a1ee8a1090dfb5e2463d5b717",
+      "748922bd723e1447cae1403c7bd113450eb8940e"
+    ],
+    [
+      "983aad3a4612513cf96f844edfcf14f4f68f2c86",
+      "8335981a67aceef7f99e0c8cec80337bbddaf1da"
+    ]
+  ],
+  "redaction": "All bodies, paths, tokens, identifiers other than session and Git IDs, and operational details withheld. SHA-256 per original line including newline.",
+  "sessions": [
+    {
+      "session_id": "01a1ed36-7f65-7033-9af9-2b9075365bc7",
+      "classification": "provenance-audit",
+      "original_record_boundary": [
+        376,
+        1340
+      ],
+      "first_utc": "2026-11-22T04:17:10.078000+00:00",
+      "last_utc": "2026-11-22T07:14:49.664000+00:00",
+      "original_prefix_sha256": "7a642527c6f1dcb1769c213f1ffdc5fa5b289d68fd5a0d5d4022823e6318ed6c",
+      "original_sha256": "c599b4cbaf716d28de892c47e3c3b390de2450032479e53c89614d9779024e11",
+      "export_sha256": "772e25f9591f3650d5ec2ce4ca0c72900dd0c4377577d5d1ccb31d9f40d03633",
+      "links": [
+        {
+          "commit": "298930a1e82ac2a362a382ea5119ecbc14033fb1",
+          "original_commit": "321897934dc5889b7af8498176ccd3d1c629934e",
+          "record": 625
+        },
+        {
+          "commit": "f3f017beec4ef0f85e1c843429291e47821e5d00",
+          "original_commit": "f3f017beec4ef0f85e1c843429291e47821e5d00",
+          "record": 1149
+        },
+        {
+          "commit": "34844ece7df241ac128b0fa34a6916bff811d421",
+          "original_commit": "34844ece7df241ac128b0fa34a6916bff811d421",
+          "record": 1231
+        }
+      ]
+    },
+    {
+      "session_id": "01a1e52b-d71a-7fd0-9edc-6d82560ebd8f",
+      "classification": "implementation",
+      "original_record_boundary": [
+        35706,
+        36543
+      ],
+      "first_utc": "2026-11-22T04:04:23.549000+00:00",
+      "last_utc": "2026-11-22T17:24:56.619000+00:00",
+      "original_prefix_sha256": "54e63d71b122801a957cb19385d8393c95a3ced7003abfc9a23899dfd32e32c7",
+      "original_sha256": "fb08515ae6ea33c28b73e40944a8e76d9760c930b85bd6e01dcb5e8c8cb0981a",
+      "export_sha256": "56cd9fcdb117d85e37460806634400ff7cead9fef63f2c0ea34d693ffd8a710e",
+      "links": [
+        {
+          "commit": "53cfbe512257b894778255258ee19e5839de507b",
+          "original_commit": "53cfbe512257b894778255258ee19e5839de507b",
+          "record": 35966
+        },
+        {
+          "commit": "777acec2002a69b2429c91a58f9f8371f12724bd",
+          "original_commit": "777acec2002a69b2429c91a58f9f8371f12724bd",
+          "record": 36029
+        },
+        {
+          "commit": "d37505aa96588533140f61ceb461aeb0dcf96eea",
+          "original_commit": "d37505aa96588533140f61ceb461aeb0dcf96eea",
+          "record": 36390
+        },
+        {
+          "commit": "54aecb8a6ea107e20f954dbe6c30a1fdd2bc6071",
+          "original_commit": "54aecb8a6ea107e20f954dbe6c30a1fdd2bc6071",
+          "record": 36527
+        }
+      ]
+    },
+    {
+      "session_id": "01a26cf8-f349-7fa1-914c-c14e82fee251",
+      "classification": "implementation",
+      "original_record_boundary": [
+        1,
+        722
+      ],
+      "first_utc": "2026-12-13T01:17:02.363000+00:00",
+      "last_utc": "2026-12-13T03:28:22.526000+00:00",
+      "original_prefix_sha256": "c333f9f706fc3050b0d9a43849599dcb8953707612572561c4f922104f0aaf10",
+      "original_sha256": "c333f9f706fc3050b0d9a43849599dcb8953707612572561c4f922104f0aaf10",
+      "export_sha256": "e2f0077aad6491d872551ec10cf4461b8567ff2d466ba6131a34329c5483ea18",
+      "links": [
+        {
+          "commit": "41c8f10eb16959a7ace7ccebc96fd63703f83873",
+          "original_commit": "41c8f10eb16959a7ace7ccebc96fd63703f83873",
+          "record": 263
+        },
+        {
+          "commit": "9c91bb23c4f46fad7693ea1fb8b119015fdff0ec",
+          "original_commit": "9c91bb23c4f46fad7693ea1fb8b119015fdff0ec",
+          "record": 521
+        },
+        {
+          "commit": "748922bd723e1447cae1403c7bd113450eb8940e",
+          "original_commit": "748922bd723e1447cae1403c7bd113450eb8940e",
+          "record": 710
+        }
+      ]
+    },
+    {
+      "session_id": "8f16996c-dcfb-4412-b0b7-786a43e4d5e3",
+      "classification": "implementation",
+      "original_record_boundary": [
+        1187,
+        1426
+      ],
+      "first_utc": "2026-12-27T19:42:18+00:00",
+      "last_utc": "2026-12-28T04:48:58+00:00",
+      "original_prefix_sha256": "b700018c7466d09fcab8e5e19795e7db42aca8d1545f78795f16ece293dbcd13",
+      "original_sha256": "3f12a81afeeb9d24ec2f18c3a6c2255f209e7a8ae5c0d001137e686928c7529b",
+      "export_sha256": "aa545a66e43b7fd47bd7aa76a1c879dfc7b2387a8e6a35c765cce63fd777df78",
+      "links": [
+        {
+          "commit": "42d2dd4c316132f3a4fdc500a25e5972f7ca0793",
+          "original_commit": "42d2dd4c316132f3a4fdc500a25e5972f7ca0793",
+          "record": 1256
+        },
+        {
+          "commit": "b9b90b2fcd22e4cf2b6533b77786de5b8df448d4",
+          "original_commit": "b9b90b2fcd22e4cf2b6533b77786de5b8df448d4",
+          "record": 1333
+        },
+        {
+          "commit": "01f5ee30c35aaac0b835b164fbafdd5ce8dcbabd",
+          "original_commit": "01f5ee30c35aaac0b835b164fbafdd5ce8dcbabd",
+          "record": 1397
+        },
+        {
+          "commit": "a9fda3e8edf87f34e2077956dd9d2e33c4ed1e1c",
+          "original_commit": "a9fda3e8edf87f34e2077956dd9d2e33c4ed1e1c",
+          "record": 1422
+        }
+      ]
+    },
+    {
+      "session_id": "5c9bab9d-23b9-4a52-b071-ce1be0b7f606",
+      "classification": "implementation",
+      "original_record_boundary": [
+        1,
+        1320
+      ],
+      "first_utc": "2026-12-28T07:34:30+00:00",
+      "last_utc": "2026-12-28T17:49:49+00:00",
+      "original_prefix_sha256": "26d898b8b1a4650ae9c7c625d4432a6b947aa664a8b40a9d57a50b5cf77de18d",
+      "original_sha256": "26d898b8b1a4650ae9c7c625d4432a6b947aa664a8b40a9d57a50b5cf77de18d",
+      "export_sha256": "8c39a10c42ffb80abbec8f61b1a947a337f0aaea0a500babb2a332c21e56a970",
+      "links": [
+        {
+          "commit": "148ac00b10578f550f76f9aaa8ef7b1bce89a2ba",
+          "original_commit": "148ac00b10578f550f76f9aaa8ef7b1bce89a2ba",
+          "record": 1057
+        },
+        {
+          "commit": "2cdcf4d728fd834312e2b03b5d79dde92de5d0e8",
+          "original_commit": "2cdcf4d728fd834312e2b03b5d79dde92de5d0e8",
+          "record": 1146
+        },
+        {
+          "commit": "668306c3d4fc17ae7131e70b6db7d95703d8822b",
+          "original_commit": "668306c3d4fc17ae7131e70b6db7d95703d8822b",
+          "record": 1217
+        },
+        {
+          "commit": "b69ac2f76295eec0ff075f23ceca907e2ab0a32b",
+          "original_commit": "b69ac2f76295eec0ff075f23ceca907e2ab0a32b",
+          "record": 1316
+        }
+      ]
+    },
+    {
+      "session_id": "01a2cb1d-ea1d-7a71-a5e4-6d0635c1a7dd",
+      "classification": "implementation",
+      "original_record_boundary": [
+        1,
+        844
+      ],
+      "first_utc": "2026-12-31T08:01:05.169000+00:00",
+      "last_utc": "2026-12-31T09:07:23.473000+00:00",
+      "original_prefix_sha256": "4d80ecbb634e176cc3a015ad402118f083780a70bb651382b49cea5eff61f724",
+      "original_sha256": "4d80ecbb634e176cc3a015ad402118f083780a70bb651382b49cea5eff61f724",
+      "export_sha256": "a3c127ff8cb1ef16d95ddc09a3b03eaffe542010b3b927eda3c385e91c2f2310",
+      "links": [
+        {
+          "commit": "ab147b54afcefa2797f131261c9b6d7532bde227",
+          "original_commit": "ab147b54afcefa2797f131261c9b6d7532bde227",
+          "record": 424
+        },
+        {
+          "commit": "b8d12f437eb49f05f1165d758c092bb915fa983b",
+          "original_commit": "b8d12f437eb49f05f1165d758c092bb915fa983b",
+          "record": 596
+        },
+        {
+          "commit": "8335981a67aceef7f99e0c8cec80337bbddaf1da",
+          "original_commit": "8335981a67aceef7f99e0c8cec80337bbddaf1da",
+          "record": 784
+        }
+      ]
+    }
+  ]
+}
