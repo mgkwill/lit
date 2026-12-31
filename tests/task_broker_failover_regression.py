@@ -207,6 +207,34 @@ class FailoverTests(unittest.TestCase):
         self.assertTrue(client.can_use_standby(ConnectionResetError(),True))
         self.assertFalse(client.can_use_standby(URLError(failover.ssl.SSLCertVerificationError()),True))
 
+    def test_observer_cli_validates_api_origin_before_loading_tls(self):
+        self.journal.write_text('{}')
+        argv = ['observer', '--once', '--manifest', str(self.journal),
+                '--url', 'https://broker.example', '--cert', 'unused',
+                '--key', 'unused', '--ca', 'unused', '--api-url', 'https://api.github.com']
+        with patch.object(sys, 'argv', argv), patch.object(
+                observer.ssl, 'create_default_context', side_effect=RuntimeError('TLS setup')):
+            with self.assertRaisesRegex(RuntimeError, 'TLS setup'):
+                observer.main()
+
+    def test_invisible_installation_does_not_hide_or_replace_required_identity(self):
+        worker = {'app_id': 15, 'installation_id': 7}
+        config = dict(repo='org/repo', main_ruleset=1, freeze_ruleset=2,
+                      publication_ruleset=3, worker_installations={'agent[bot]': worker})
+        entries = [None, dict(id=7, app_id=15, app_slug='agent', suspended_at='now')]
+        def get(path):
+            if 'installations?' in path:
+                return {'installations': entries}
+            return {'id': int(path.split('/')[-1]), 'bypass_actors': []}
+        self.assertEqual(observer.observation(config, get)['workers']['agent[bot]'],
+                         worker | {'suspended_at': 'now'})
+        entries[1]['app_id'] = 99
+        with self.assertRaisesRegex(RuntimeError, 'identity differs'):
+            observer.observation(config, get)
+        entries.pop()
+        with self.assertRaisesRegex(RuntimeError, 'missing'):
+            observer.observation(config, get)
+
     def test_observer_posts_to_reachable_standby_when_primary_is_down(self):
         urls=['https://primary','https://standby']
         payload=b'{"observed_at":1}'

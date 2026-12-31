@@ -914,7 +914,9 @@ def coordinate_turn(server,root,args,token_source,api_url,next_tick):
     try:
         if not server.stopping.is_set() and time.monotonic() >= next_tick:
             with queue.writer(root) as db:
-                saved = db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
+                # A fresh broker already has a binding but no queue work yet.
+                saved = db.execute("SELECT value FROM metadata WHERE key='manifest' "
+                                   "AND EXISTS (SELECT 1 FROM proposals)").fetchone()
                 if saved and not server.stopping.is_set():
                     manifest = json.loads(saved[0])
                     github = PolicyGitHub(server, api_url, token_source())
@@ -1058,9 +1060,14 @@ def main():
         # under the exclusive authority lock instead of per-request DDL.
         with queue.writer(root) as db:
             broker_db.initialize_broker(db)
-            admission.classify_inflight(db)
             saved=db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
             if saved and json.loads(saved[0])!=manifest:raise ValueError('explicit admission-state cutover required')
+            # Claims and publications can precede registration. Checkpoints must
+            # carry the same policy binding at every stage of that lifecycle.
+            if not saved:
+                with db:
+                    queue.register_specs(db, manifest, [], {})
+            admission.classify_inflight(db)
         if replica:
             replica.sync(force=True)
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

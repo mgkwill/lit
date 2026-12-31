@@ -11,6 +11,9 @@ for Linux, macOS, and Windows. Its archives include the updated copyright and
 project attribution. Verify downloads with [Minisign](docs/RELEASE_CREDENTIALS.md)
 before extracting or running them.
 
+The development version is 0.2.0. Read the [upgrade notes](docs/RELEASING.md)
+before migrating existing repositories.
+
 ## Start here
 
 Download and verify an archive using the [installation guide](docs/INSTALL.md),

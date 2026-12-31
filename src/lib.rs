@@ -5,7 +5,7 @@
 //!
 //! OpenLit provides JSON command responses, JSONL batches with rollback,
 //! Git import and export, and an MCP server. This OpenLit version is
-//! 0.1.1. It is based on the MIT-licensed Lit snapshot, with independent
+//! 0.2.0. It is based on the MIT-licensed Lit snapshot, with independent
 //! recovery work. See the repository guides for tested limits.
 //!
 //! ## Usage
