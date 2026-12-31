@@ -107,9 +107,7 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ matrix.target }}" == x86_64-apple-darwin ]]; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install minisign
-            "$(brew --prefix)/bin/minisign" -v | grep -Fx 'minisign 0.12'
-            echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+            bash tools/release/build_minisign_macos.sh
           else
             python -B tools/release/fetch_minisign.py "$RUNNER_TEMP/minisign" >> "$GITHUB_PATH"
           fi

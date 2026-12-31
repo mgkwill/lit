@@ -29,7 +29,7 @@ def main():
     if system not in ASSETS or arch not in {"x86_64", "aarch64"}:
         parser.error("Unsupported Minisign platform")
     if system == "Darwin" and arch == "x86_64":
-        parser.error("Upstream Minisign 0.12 macOS archive is arm64-only; install native Minisign with Homebrew on Intel")
+        parser.error("Upstream Minisign 0.12 macOS archive is arm64-only; use tools/release/build_minisign_macos.sh on Intel CI")
     asset, expected = ASSETS[system]
     url = "https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-" + asset
     with urllib.request.urlopen(url, timeout=60) as response:

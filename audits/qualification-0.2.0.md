@@ -38,10 +38,12 @@ publication remain separate deployment checks.
 
 ## Compatibility
 
-The macOS arm64 publisher signatures verified for both previous downloads.
+The macOS arm64 and Linux x86-64 publisher signatures verified for both
+previous releases. Testing also covered the disposable-key CI archives for
+both platforms at e049568.
 The original release source for 0.1.0 predates the privacy projection.
 Each binary created loose and packed histories, both plain and encrypted.
-All eight combinations passed copy, history, candidate write, rollback and
+All eight combinations on each platform passed copy, history, candidate write, rollback and
 original-history checks. The old binaries could also read the plain copies
 before a new write. Encrypted repositories required rotation of a duplicate
 to seal legacy plaintext references. No downgrade guarantee applies to
