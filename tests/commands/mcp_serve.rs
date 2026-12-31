@@ -129,7 +129,8 @@ fn http_request(
 fn http_post_chunked(
     port: u16,
     path: &str,
-    total_bytes: usize,
+    body: &[u8],
+    finish: bool,
     headers: &[(&str, &str)],
 ) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -143,25 +144,22 @@ fn http_post_chunked(
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    let _ = stream.write_all(req.as_bytes());
-    let chunk = vec![b'a'; 65536];
-    let mut remaining = total_bytes;
-    while remaining > 0 {
-        let n = remaining.min(chunk.len());
-        let header = format!("{n:x}\r\n");
-        if stream.write_all(header.as_bytes()).is_err()
-            || stream.write_all(&chunk[..n]).is_err()
-            || stream.write_all(b"\r\n").is_err()
-        {
-            break;
-        }
-        remaining -= n;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(req.as_bytes()).unwrap();
+    for chunk in body.chunks(65536) {
+        write!(stream, "{:x}\r\n", chunk.len()).unwrap();
+        stream.write_all(chunk).unwrap();
+        stream.write_all(b"\r\n").unwrap();
     }
-    let _ = stream.write_all(b"0\r\n\r\n");
-    let _ = stream.flush();
+    if finish {
+        stream.write_all(b"0\r\n\r\n").unwrap();
+    }
+    stream.flush().unwrap();
 
     let mut raw = String::new();
-    let _ = stream.read_to_string(&mut raw);
+    stream.read_to_string(&mut raw).unwrap();
     let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
     let status = head
         .lines()
@@ -385,17 +383,25 @@ fn test_mcp_2025_streamable_security_annotations_413_and_session_lifecycle() {
     );
     assert_eq!(status, 202);
 
-    // 6. Oversized chunked body returns 413 Payload Too Large
-    let (status, body) = http_post_chunked(
-        port,
-        "/mcp/v2",
-        1_200_000,
-        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid)],
-    );
+    // 6. A valid ping padded to exactly 1 MiB must still be accepted.
+    let headers = [
+        ("Authorization", auth_header.as_str()),
+        ("Mcp-Session-Id", sid.as_str()),
+    ];
+    let mut padded = ping.as_bytes().to_vec();
+    padded.resize(1_048_576, b' ');
+    let (status, body) = http_post_chunked(port, "/mcp/v2", &padded, true, &headers);
+    assert_eq!(status, 200, "expected success at the body limit: {body}");
+
+    // Pause the upload at the first excess byte. The server must reject it
+    // before the zero chunk. Further writes can race a closing socket on Windows.
+    padded.push(b' ');
+    let (status, body) = http_post_chunked(port, "/mcp/v2", &padded, false, &headers);
     assert_eq!(
         status, 413,
         "expected 413 on oversized chunked body: {body}"
     );
+    assert!(body.contains("Request body too large"), "{body}");
 
     // 7. Extended tool set (35 tools on Linux/macOS v2, 34 without lit_workspace elsewhere; lit_init and lit_clone omitted) with annotations
     let list = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
