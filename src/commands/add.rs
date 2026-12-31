@@ -2,6 +2,7 @@ use crate::core::ignore::IgnoreMatcher;
 use crate::core::{Blob, Object};
 use crate::response::AddResponse;
 use crate::storage::{Index, ObjectStore};
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -58,6 +59,7 @@ fn execute_locked_in_with_mode(
     let store = ObjectStore::new(repo_root);
     let mut index = Index::load(repo_root)?;
 
+    let original: HashSet<_> = index.entries.keys().cloned().collect();
     let mut total_added = 0usize;
 
     for file_pattern in &files {
@@ -157,6 +159,27 @@ fn execute_locked_in_with_mode(
         }
     }
 
+    // A file and its descendants cannot coexist in a tree. Reconcile only
+    // replacements actually staged, leaving unrelated index entries alone.
+    let mut obsolete = HashSet::new();
+    for path in index.entries.keys() {
+        for (i, _) in path.match_indices('/') {
+            let parent = &path[..i];
+            if let Some(entry) = index.entries.get(parent) {
+                if entry.mode == "160000" || index.entries[path].mode == "160000" {
+                    return Err(format!("Path conflicts with a registered gitlink: {path}").into());
+                }
+                match (original.contains(parent), original.contains(path)) {
+                    (true, false) => obsolete.insert(parent.to_owned()),
+                    (false, true) => obsolete.insert(path.clone()),
+                    _ => return Err(format!("Conflicting index paths: {parent} and {path}").into()),
+                };
+            }
+        }
+    }
+    for path in obsolete {
+        index.remove(&path);
+    }
     index.save(repo_root)?;
 
     Ok(AddResponse {
@@ -349,6 +372,12 @@ fn add_directory(
         count += 1;
     }
 
+    // Ignore rules select untracked files. Still visit tracked descendants.
+    let tracked_dirs: HashSet<String> = index
+        .entries
+        .keys()
+        .flat_map(|path| path.match_indices('/').map(|(i, _)| path[..i].to_owned()))
+        .collect();
     for entry in WalkDir::new(dir_path).into_iter().filter_entry(|e| {
         if e.depth() == 0 {
             return true;
@@ -367,7 +396,7 @@ fn add_directory(
             if gitlink_paths.contains(&rel) {
                 return false;
             }
-            !ignore.should_prune_dir(&rel)
+            tracked_dirs.contains(&rel) || !ignore.should_prune_dir(&rel)
         } else {
             true
         }
@@ -381,7 +410,9 @@ fn add_directory(
                 .unwrap_or(entry.path())
                 .to_string_lossy()
                 .replace('\\', "/");
-            if ignore.is_ignored(&rel, false) || gitlink_paths.contains(&rel) {
+            if gitlink_paths.contains(&rel)
+                || (!index.entries.contains_key(&rel) && ignore.is_ignored(&rel, false))
+            {
                 continue;
             }
             add_symlink(repo_root, entry.path(), store, index)?;
@@ -393,7 +424,7 @@ fn add_directory(
                 .unwrap_or(entry.path())
                 .to_string_lossy()
                 .replace('\\', "/");
-            if ignore.is_ignored(&rel, false) {
+            if !index.entries.contains_key(&rel) && ignore.is_ignored(&rel, false) {
                 continue;
             }
             add_file(repo_root, entry.path(), store, index, allow_special)?;

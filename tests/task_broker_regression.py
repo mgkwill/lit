@@ -204,9 +204,11 @@ class BrokerTests(unittest.TestCase):
         spec=self.spec|{k:claim[k] for k in ('task','generation','claim','base')}
         return self.call(name,'/register',{'proposal':spec,'capability':claim.get('capability','')},expected)
 
-    def until(self, predicate):
+    def until(self, predicate, *, renew_policy=False):
         deadline=time.monotonic()+8
         while time.monotonic()<deadline:
+            if renew_policy:
+                self.policy()
             value=self.call('admin','/status')
             if predicate(value):return value
             time.sleep(.05)
@@ -322,13 +324,15 @@ class BrokerTests(unittest.TestCase):
         self.policy('worker',expected=403)
         self.policy('admin',expected=403)
         self.policy(at=time.time()-60,expected=409)
-        self.policy();self.until(lambda s:s['proposals'][0]['phase']=='queued')
+        self.until(lambda s:s['proposals'][0]['phase']=='queued', renew_policy=True)
         time.sleep(.6)
         self.assign(1,owner='second[bot]')
         time.sleep(.2)
         self.assertTrue(self.forge.queued)
         self.assertNotIn('capability',self.call('other','/claims')['claims'][0])
-        self.policy();self.until(lambda s:s['claims'][-1]['phase']=='active')
+        # Retirement spans multiple broker turns. Resume a live observer,
+        # rather than assuming one observation covers the entire handoff.
+        self.until(lambda s:s['claims'][-1]['phase']=='active', renew_policy=True)
 
     def test_live_policy_difference_cannot_use_cached_bypass_information(self):
         self.config['require_policy_observer']=True

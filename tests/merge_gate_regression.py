@@ -27,7 +27,9 @@ class MergeGateTests(unittest.TestCase):
         self.assertIn("checks_requested", self.gate["on"]["merge_group"]["types"])
         integration = self.gate["jobs"]["integration"]
         self.assertEqual(integration["uses"], "./.github/workflows/ci.yml")
-        self.assertEqual(integration["if"], "github.event_name == 'merge_group'")
+        self.assertNotIn("if", integration)
+        self.assertIn("pull_request", self.gate["on"])
+        self.assertNotIn("pull_request", workflow("ci.yml")["on"])
         self.assertEqual(self.candidate["name"], "Agent workflow candidate")
         self.assertCountEqual(self.candidate["needs"], ["agents", "integration"])
         self.assertEqual(self.candidate["if"], "always()")
@@ -84,10 +86,14 @@ class MergeGateTests(unittest.TestCase):
                 with self.subTest(field=field, value=value):
                     self.check_verdict(False, **{field: value})
 
-    def test_only_pull_request_preflight_allows_skipped_ci(self):
-        preflight = dict(GITHUB_EVENT_NAME="pull_request", MERGE_SHA="", CI_SHA="", CI_RESULT="skipped")
-        self.check_verdict(True, **preflight)
-        self.check_verdict(False, AGENTS_RESULT="failure", **preflight)
+    def test_pull_request_requires_full_ci_on_the_test_merge(self):
+        pr = dict(GITHUB_EVENT_NAME="pull_request", MERGE_SHA="")
+        self.check_verdict(True, **pr)
+        for field in ("AGENTS_RESULT", "CI_RESULT"):
+            for result in ("failure", "skipped", "cancelled", ""):
+                self.check_verdict(False, **pr, **{field: result})
+        self.check_verdict(False, **pr, CI_SHA="b" * 40)
+        self.check_verdict(False, **pr, CI_SHA="", GITHUB_SHA="")
         self.check_verdict(False, GITHUB_EVENT_NAME="push")
 
 

@@ -276,7 +276,7 @@ fn restore_paths(
             .trim_end_matches('/')
             .to_string();
         let prefix_str = ctx.invocation_prefix.to_string_lossy().replace('\\', "/");
-        if normalized == "." {
+        if normalized == "." || raw_path == "./" {
             normalized = prefix_str;
         } else if !prefix_str.is_empty() && !normalized.starts_with('/') {
             normalized = format!("{}/{}", prefix_str.trim_end_matches('/'), normalized);
