@@ -1,4 +1,4 @@
-"""Prepare an overlap or retirement config for one broker client certificate."""
+"""Replace one broker client fingerprint in a new configuration."""
 import argparse
 import hashlib
 import json
@@ -35,7 +35,7 @@ def expiry(path):
     return ssl.cert_time_to_seconds(value)
 
 
-def prepare(config, old_cert, new_cert, phase):
+def prepare(config, old_cert, new_cert):
     old=fingerprint(old_cert)
     new=fingerprint(new_cert)
     if new==old:
@@ -44,20 +44,14 @@ def prepare(config, old_cert, new_cert, phase):
     principal=principals.get(old)
     if not isinstance(principal,dict) or principal.get('role') not in ('worker','scheduler','policy_observer'):
         raise ValueError('old certificate has no configured principal')
-    existing=principals.get(new)
-    if existing is not None and existing!=principal:
-        raise ValueError('new certificate belongs to a different principal')
-    if phase=='retire' and existing!=principal:
-        raise ValueError('install the overlap config first')
+    if new in principals:
+        raise ValueError('new certificate already configured')
     openssl('verify','-purpose','sslclient','-no-CApath','-no-CAstore','-CAfile',str(config['client_ca']),str(new_cert))
     not_after=expiry(new_cert)
     if not_after<=expiry(old_cert):
         raise ValueError('renewed certificate must extend the expiration')
-    if phase=='overlap':
-        principals[new]=principal
-    else:
-        del principals[old]
-    return {'phase':phase,'old_sha256':old,'new_sha256':new,'role':principal['role'],
+    principals[new]=principals.pop(old)
+    return {'old_sha256':old,'new_sha256':new,'role':principal['role'],
             'new_expires_at':not_after}
 
 
@@ -67,11 +61,10 @@ def main():
     parser.add_argument('--old-cert',type=Path,required=True)
     parser.add_argument('--new-cert',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
-    parser.add_argument('phase',choices=('overlap','retire'))
     args=parser.parse_args()
     try:
         config=json.loads(private_file(args.config).read_text())
-        receipt=prepare(config,args.old_cert,args.new_cert,args.phase)
+        receipt=prepare(config,args.old_cert,args.new_cert)
         with staging_file(args.output.parent) as staged:
             staged.write_text(json.dumps(config,indent=2)+'\n')
             install_new(staged,args.output)
