@@ -1279,6 +1279,26 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(any(entry.get('request_id') == 'corr-test-123' for entry in http_logs))
         self.assertTrue(all('ts' in entry and 'event' in entry for entry in parsed))
 
+    def test_doctor_checks_replica_certificate_and_trust_expiry(self):
+        cli = CLI.with_name('broker_cli.py')
+        def doctor(replica):
+            self.path.write_text(json.dumps(dict(self.config, replica=replica)))
+            self.path.chmod(0o600)
+            result = subprocess.run(
+                [sys.executable, '-B', str(cli), 'doctor', '--config', str(self.path)],
+                capture_output=True, text=True, timeout=15)
+            report = json.loads(result.stdout)
+            self.assertEqual(result.returncode, int(not report['ok']))
+            return {item['check']: item['status'] for item in report['checks']}
+
+        replica = {'cert': str(self.pki/'worker.crt'), 'ca': str(self.pki/'ca.crt')}
+        checks = doctor(replica)
+        for field in ('replica_cert_expiry', 'replica_ca_expiry'):
+            self.assertEqual(checks.get(field), 'warn')  # Two-day fixture lifetime.
+        self.assertEqual(doctor({})['replica_cert_exists'], 'fail')
+        self.assertEqual(doctor(None)['replica_config'], 'fail')
+        self.assertEqual(doctor(dict(replica,cert=str(self.token)))['replica_cert_expiry'], 'fail')
+
     def test_broker_cli_init_pki_and_doctor(self):
         cli = CLI.with_name('broker_cli.py')
         pki_dir = self.root / 'generated-pki'

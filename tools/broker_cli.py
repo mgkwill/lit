@@ -445,9 +445,15 @@ def cmd_doctor(args):
         except (OSError, ValueError) as error:
             fail(f'{key_field}_permissions', str(error))
 
-    for cert_field in ('server_cert', 'client_ca'):
-        cert_path = config.get(cert_field)
-        if not cert_path:
+    certs = {field: config.get(field) for field in ('server_cert', 'client_ca')}
+    if 'replica' in config:
+        replica_config = config['replica']
+        if isinstance(replica_config, dict):
+            certs.update(replica_cert=replica_config.get('cert'), replica_ca=replica_config.get('ca'))
+        else:
+            fail('replica_config', 'expected a replica configuration object')
+    for cert_field, cert_path in certs.items():
+        if not isinstance(cert_path, str) or not cert_path:
             fail(f'{cert_field}_exists', 'missing from config')
             continue
         p = Path(cert_path)

@@ -46,9 +46,9 @@ def exercise(root, old, new, packed, encrypted):
     assert call(new, root, "migrate-repo", "inspect", source)["verification"]["valid"]
     assert call(new, root, "migrate-repo", "copy", source, copy)["verification"]["valid"]
     assert before == tree(original) and snapshot == tree(source)
-    for binary in ((new,) if encrypted else (new, old)):
-        verify(binary, copy, creds)
-        assert history(binary, copy, creds) == [second, first]
+    # The cutover is one-way. Only the current binary operates on the destination.
+    verify(new, copy, creds)
+    assert history(new, copy, creds) == [second, first]
     assert (copy / "untracked").read_bytes() == b"\x00test\xff"
     (copy / "message").write_text("third revision\n")
     call(new, copy, "add", "message")

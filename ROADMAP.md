@@ -9,7 +9,8 @@ See the [qualification record](audits/qualification-0.2.0.md) and
 [historical evidence through PR #5](audits/evidence/README-2026-12-31.md).
 
 - Verify the exact release source and five native archive receipts.
-- Requalify the hosted broker with current credentials and native merge receipts.
+- [Live automated failover passed](audits/broker-failover-2026-12-31.md).
+  Obtain a fresh hosted merge-group receipt separately.
 - Review publisher signatures and obtain separate publication approval.
 
 ## 0.1.1 publication

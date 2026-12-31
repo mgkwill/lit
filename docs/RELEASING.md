@@ -14,7 +14,12 @@ source. Its tag points to the privacy-redacted projection; see
 [the history mapping](../audits/privacy/README.md). Do not relabel historical
 signatures as evidence for a different source revision.
 
-## Upgrading from 0.1.0 or 0.1.1
+## One-way cutover from 0.1.0 or 0.1.1
+
+Start new deployments on the current format. For retained data, use an
+offline copy and switch all writers together. Only the current binary
+may operate on the destination. Mixed-version operation and downgrade
+are unsupported.
 
 Stop writers and keep a verified backup of the whole repository and its
 keys. Use macOS or Linux. Work on an independent copy with no shared
