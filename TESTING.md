@@ -53,13 +53,18 @@ merge-group workflow prevents an integration receipt.
 
 ### Required merge check
 
-On pull requests, CI runs separately from the 10-worker agent preflight.
-For a merge group, [the agent gate](.github/workflows/agent-merge-gate.yml)
-calls [the full CI workflow](.github/workflows/ci.yml) in parallel with the
-10-, 50- and 100-worker scenarios. Each CI job checks its checkout against
-the event SHA. The required `Agent workflow candidate` check waits for both
-workflows and requires the tested SHA to match the merge-group head. A failed,
-cancelled or skipped dependency, or missing SHA, blocks the candidate.
+[The agent gate](.github/workflows/agent-merge-gate.yml) runs
+[full CI](.github/workflows/ci.yml) alongside agent tests on the same commit.
+PRs test the proposed merge with 10 workers. Native merge groups test the
+group head with 10, 50 and 100 workers. Each CI job verifies its checkout.
+The required `Agent workflow candidate` check waits for both suites and compares
+the reported commit with the event SHA. Missing or mismatched SHAs and failed,
+cancelled or skipped dependencies block the candidate.
+
+For this repository, require up-to-date pull requests and the GitHub Actions
+checks named `Agent workflow candidate` and `integration / …` for all six CI
+jobs. The unprefixed push checks run on the branch tip and cannot substitute
+for the PR checks.
 
 To exercise the gate locally, run these commands in a Python virtual environment.
 The regression runs the final check's Bash script with simulated job results.

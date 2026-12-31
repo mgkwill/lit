@@ -1483,3 +1483,34 @@ fn config_set_blocks_repo_auto_sign_and_validates_values() {
         .status
         .success());
 }
+
+#[test]
+fn batch_verify_reports_invalid_repository_and_triggers_rollback() {
+    let f = Fixture::new();
+    f.seed();
+    let request = "{\"op\":\"verify\"}\n{\"op\":\"status\"}\n";
+    assert_eq!(f.run(&["batch"], request)["succeeded"], 2);
+    let index = f.repo.join(".lit/index");
+    let saved = fs::read(&index).unwrap();
+    fs::write(f.repo.join(".lit/refs/heads/missing"), "a".repeat(64)).unwrap();
+    assert_eq!(f.run_verify_invalid()["valid"], false);
+    assert_eq!(f.run(&["batch"], request)["failed"], 1);
+    let output = f.output(&["batch", "--fail-on-error"], request);
+    assert_eq!(output.status.code(), Some(1));
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["failed"], 1);
+    assert_eq!(response["results"][0]["result"]["valid"], false);
+    assert_eq!(response["results"][1]["status"], "ok");
+
+    fs::write(f.repo.join("a"), "edit").unwrap();
+    let input = format!("{{\"op\":\"add\",\"files\":[\"a\"]}}\n{request}");
+    let output = f.output(&["batch", "--rollback-on-error"], &input);
+    assert_eq!(output.status.code(), Some(1));
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["transaction"], "rolled_back");
+    assert_eq!(response["results"][0]["status"], "rolled_back");
+    assert_eq!(response["results"][1]["status"], "error");
+    assert_eq!(response["results"][1]["error_code"], "REPO_CORRUPT");
+    assert_eq!(response["results"][2]["status"], "skipped");
+    assert_eq!(fs::read(index).unwrap(), saved);
+}

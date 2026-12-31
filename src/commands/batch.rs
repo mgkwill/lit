@@ -159,6 +159,15 @@ fn execute_lines(
                     }
                 });
             match outcome {
+                // Verification returns a report even on failure. Keep the report
+                // while applying the same failure semantics as standalone verify.
+                Ok(value) if !dry_run && result.command == "verify" && value["valid"] != true => {
+                    failed += 1;
+                    result.status = "error".into();
+                    result.error_code = Some(crate::errors::ErrorCode::RepoCorrupt.as_str().into());
+                    result.error = Some("Repository verification failed".into());
+                    result.result = Some(value);
+                }
                 Ok(value) => {
                     succeeded += 1;
                     result.result = Some(value);
