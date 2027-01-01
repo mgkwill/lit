@@ -2,7 +2,10 @@
 
 ## 0.2.0 — release candidate
 
-### Agent workflows and compatibility
+### Agent workflows and cutover
+
+- Replace broker certificate fingerprints in one step. Remove the two-phase
+  renewal interface. Check replica client and CA expiry with `lit-broker doctor`.
 
 - Require full CI on the proposed merge and verify its SHA before acceptance.
 - Bind broker checkpoints to repository policy before the first registration.

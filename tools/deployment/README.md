@@ -198,13 +198,17 @@ preserve its private backup. Normal startup refuses mismatched bindings.
 
 ## Certificates and manual handoff
 
-For a client renewal, `task_broker_renew_client.py` prepares an overlap config
-from `--config`, `--old-cert`, `--new-cert`, and `--output`. It verifies the new
-certificate against the CA and requires a later expiry. Install the overlap
-config, verify the new identity live, then use its `retire` phase to remove the
-old fingerprint. Verify the old identity is denied. Keep the previous private
-configuration for rollback. Already issued read tokens last until expiry or
-revocation; reassignment separately revokes publication authority.
+Run `task_broker_renew_client.py` with `--config`, `--old-cert`, `--new-cert`
+and an unused `--output` path. The tool verifies the replacement against the
+client CA, requires a later expiry and replaces the old fingerprint in one
+step. Stage the new configuration on both brokers. Stop both listeners
+before switching clients and installing the configurations. Restart only
+the quorum holder and verify the new identity and rejection of the old one.
+Track expiry for every gateway, watcher, observer, backup and worker certificate.
+Run `lit-broker doctor --config CONFIG` on each broker to inspect its server,
+client CA, replica client and replica CA expiry. Check other services separately.
+Renew before the earliest expiry. Already issued read tokens last until
+expiry or revocation. Reassignment separately revokes publication authority.
 
 For a manual single-broker handoff, stop the active service and verify its process
 has exited. Its lifetime `broker-service.lock` excludes another writer or checkpoint
