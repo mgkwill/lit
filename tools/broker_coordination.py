@@ -1,0 +1,92 @@
+"""Replicate maintenance intent outside the quorum services that renewal stops."""
+from contextlib import ExitStack
+from copy import deepcopy
+import hashlib
+import json
+import subprocess
+import threading
+
+
+def fingerprint(record):
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def binding(cfg):
+    shared = {k: v for k, v in cfg.items() if k != 'controller'}
+    return fingerprint(shared)
+
+
+class Busy(Exception):
+    pass
+
+
+class Session:
+    """Commands can only travel on the connection that owns the node lock."""
+
+    def __init__(self, argv, stack):
+        self.proc = stack.enter_context(subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+        stack.callback(self.proc.kill)
+        self.lock = threading.Lock()
+
+    def call(self, *command, payload=None):
+        with self.lock:
+            if self.proc.poll() is not None:
+                raise ConnectionError('lost maintenance lock')
+            self.proc.stdin.write(json.dumps(dict(command=command, payload=payload)).encode()+b'\n')
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+            if not line:
+                raise ConnectionError('lost maintenance lock')
+            reply = json.loads(line)
+            if 'error' in reply:
+                raise RuntimeError('node rejected operation: '+reply['error'])
+            return reply['result']
+
+
+class Journal:
+    def __init__(self, fleet):
+        self.fleet = fleet
+        self.stack = ExitStack()
+
+    def __enter__(self):
+        try:
+            records = []
+            for host in self.fleet.members:
+                session = Session(self.fleet.ssh(host), self.stack)
+                record = session.call('lock')
+                if record is None:
+                    raise Busy
+                self.fleet.sessions[host] = session
+                records.append(record)
+            self.reconcile(records)
+            return self
+        except BaseException:
+            self.stack.close()
+            raise
+
+    def __exit__(self, *exc):
+        self.stack.close()
+
+    def reconcile(self, records):
+        # No side effect until all three writes succeed. An interrupted write
+        # can leave one newer intent. Complete its replication before acting.
+        current = max(records, key=lambda r: r['seq'])
+        if current['binding'] != binding(self.fleet.cfg):
+            raise RuntimeError('different maintenance enrollment')
+        for record in records:
+            if record != current and (record['binding'] != current['binding']
+                                      or record['seq']+1 != current['seq']
+                                      or current.get('parent') != fingerprint(record)):
+                raise RuntimeError('divergent maintenance journals')
+        for session, record in zip(self.fleet.sessions.values(), records, strict=True):
+            if record != current:
+                session.call('persist', payload=current)
+        self.state = current
+
+    def save(self, **changes):
+        updated = dict(self.state, **deepcopy(changes), seq=self.state['seq']+1,
+                       parent=fingerprint(self.state))
+        for session in self.fleet.sessions.values():
+            session.call('persist', payload=updated)
+        self.state = updated

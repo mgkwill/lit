@@ -1,4 +1,6 @@
-"""Offline regression tests for the operator-only maintenance job."""
+"""Offline regression tests for the paired maintenance job."""
+import contextlib
+import functools
 import datetime as dt
 import json
 from pathlib import Path
@@ -16,6 +18,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID as EKU
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 import broker_issuance as pki
 import broker_install
+import broker_coordination as coordination
 import broker_fleet
 import broker_maintenance as ops
 
@@ -160,14 +163,16 @@ class NodeProtocol(unittest.TestCase):
     def test_dedicated_transport_and_both_observers(self):
         fleet = broker_fleet.Fleet.__new__(broker_fleet.Fleet)
         fleet.primary, fleet.standby, fleet.ssh_config = 'a','b','/etc/ssh-test'
-        with patch.object(broker_fleet.subprocess,'run') as run:
-            fleet.observers('start')
-            self.assertEqual({call.args[0][-2] for call in run.call_args_list}, {'a','b'})
-            for call in run.call_args_list:
-                self.assertEqual(call.args[0][-1], 'broker-maintenance')
-                self.assertIn('-oStrictHostKeyChecking=yes',call.args[0])
-                self.assertEqual(json.loads(call.kwargs['input'])['command'],
-                                 ['systemctl','start','lit-broker-policy-alt'])
+        fleet.members = ['a','b','c']
+        fleet.sessions = {h:Mock() for h in fleet.members}
+        for session in fleet.sessions.values():
+            session.call.return_value = {}
+        fleet.observers('start')
+        for host in 'ab':
+            self.assertIn('-oStrictHostKeyChecking=yes',fleet.ssh(host))
+            fleet.sessions[host].call.assert_called_once_with(
+                'systemctl','start','lit-broker-policy-alt',payload=None)
+        fleet.sessions['c'].call.assert_not_called()
 
     def test_linux_maintenance_rejects_desktop_configuration(self):
         config = dict(backup=str(self.path), ssh_config='/etc/maintenance/ssh_config',
@@ -180,16 +185,106 @@ class NodeProtocol(unittest.TestCase):
             broker_fleet.Fleet(config)
 
 
+class Coordination(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {'controller':'x','controllers':['x','y']}
+        self.sessions = {h:Mock() for h in 'abc'}
+        self.j = coordination.Journal(Mock(cfg=self.cfg, sessions=self.sessions))
+        self.old = dict(seq=3, binding=coordination.binding(self.cfg), pending=None)
+        self.new = dict(self.old, seq=4, parent=coordination.fingerprint(self.old),
+                        pending={'phase':'install','updates':{'leaf':'exact'}})
+
+    def test_one_surviving_write_resumes_exact_generation(self):
+        self.j.reconcile([self.new,self.old,self.old])
+        self.sessions['a'].call.assert_not_called()
+        for host in 'bc':
+            self.sessions[host].call.assert_called_once_with('persist', payload=self.new)
+        self.assertEqual(self.j.state, self.new)
+
+    def test_conflict_gap_or_different_enrollment_blocks_before_repair(self):
+        for record in [dict(self.old, pending={}), dict(self.old,seq=1), dict(self.old,binding='other')]:
+            with self.assertRaises(RuntimeError):
+                self.j.reconcile([self.old,record,self.old])
+        for session in self.sessions.values():
+            session.call.assert_not_called()
+
+    def test_one_step_apart_with_unrelated_parent_is_not_repaired(self):
+        with self.assertRaises(RuntimeError):
+            self.j.reconcile([self.new,self.old,dict(self.old,stable={'at':30})])
+        for session in self.sessions.values():
+            session.call.assert_not_called()
+
+    def test_saved_intent_is_an_immutable_snapshot(self):
+        self.j.reconcile([self.old]*3)
+        job = {'phase':'return'}
+        self.j.save(pending=job)
+        job['phase']='activate'
+        self.assertEqual(self.j.state['pending']['phase'],'return')
+
+    def test_lost_lock_cannot_publish_or_reconnect(self):
+        self.j.reconcile([self.old]*3)
+        self.sessions['b'].call.side_effect = ConnectionError
+        with self.assertRaises(ConnectionError):
+            self.j.save(pending={'phase':'return'})
+        self.assertEqual(self.j.state, self.old)
+        self.sessions['c'].call.assert_not_called()
+
+    def test_controller_identity_excluded_but_order_and_policy_bound(self):
+        self.assertEqual(coordination.binding(dict(self.cfg,controller='y')),self.old['binding'])
+        self.assertNotEqual(coordination.binding(dict(self.cfg,days=45)),self.old['binding'])
+
+    def test_returning_controller_restores_only_own_files(self):
+        f = broker_fleet.Fleet.__new__(broker_fleet.Fleet)
+        f.controller, f.controllers = 'y', {'x','y'}
+        f.cfg = {'inventory':{'a':{'host':'x'}, 'b':{'host':'y'}}}
+        f.local_files = Mock()
+        state = dict(hashes={k:pki.digest(k.encode()) for k in 'ab'}, expires=123,
+                     public={'a':'a','b':'b'},pending=None)
+        f.restore(state)
+        f.local_files.assert_called_once_with({'b':f.cfg['inventory']['b']},state['public'])
+        state['pending'] = self.new['pending']
+        f.restore(state)
+        self.assertEqual(f.local_files.call_args.args[1], self.new['pending']['updates'])
+        state['public']['a']='changed'
+        with self.assertRaises(RuntimeError):
+            f.restore(state)
+
+    @unittest.skipIf(sys.platform == 'win32', 'Linux node protocol')
+    def test_live_process_lock_contention_eof_and_replay(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            path = Path(tmp)/'state'
+            path.write_text(json.dumps(self.old))
+            script = ("import broker_install as b,sys; b.JOURNAL=b.Path(sys.argv[1]);"
+                      "b.serve({'units':['lit-broker-consensus']},sys.stdin,sys.stdout)")
+            cmd = [sys.executable,'-B','-c',script,str(path)]
+            def session():
+                with patch.object(coordination.subprocess,'Popen',
+                                  functools.partial(subprocess.Popen,cwd=Path(broker_install.__file__).parent)):
+                    return coordination.Session(cmd,stack)
+            leader = session()
+            self.assertEqual(leader.call('lock'),self.old)
+            self.assertIsNone(session().call('lock'))
+            leader.call('persist',payload=self.new)
+            leader.proc.kill()
+            leader.proc.wait(timeout=5)
+            self.assertEqual(session().call('lock'),self.new)
+            with self.assertRaises(OSError):
+                leader.call('persist',payload=self.old)
+
+
 class Controller(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.f = Mock(primary='A', standby='B', cfg={'expires': 10**11, 'renew_before': 14})
+        self.f = Mock(primary='A', standby='B', public={}, cfg={'expires': 10**11, 'renew_before': 14})
         self.head = dict(epoch=5, holder='standby', revision=9, sha256='a'*64, binding={'repo':'test'})
         self.after = dict(self.head, epoch=6, holder='primary')
         self.f.head.return_value = self.head
         self.f.healthy.return_value = True
-        self.op = ops.Maintenance(Path(tmp.name)/'config.json', self.f)
+        self.j = coordination.Journal(Mock(sessions={}))
+        self.j.state = dict(seq=0, pending=None, stable=None)
+        self.op = ops.Maintenance(self.j, self.f)
 
     def sample(self, now):
         with patch.object(ops.time, 'time', return_value=now):
@@ -206,7 +301,42 @@ class Controller(unittest.TestCase):
         self.f.service.assert_any_call('A','restart','lit-task-broker')
         self.f.service.assert_any_call('B','stop','lit-task-broker')
         self.f.arm.assert_called_once_with(6)
-        self.assertFalse(self.op.pending.exists())
+        self.assertFalse(self.j.state['pending'])
+
+    def test_peer_finishes_activation_after_controller_death(self):
+        self.sample(50)
+
+        def promote(payload):
+            self.f.head.return_value = self.after
+            return self.after
+
+        self.f.promote.side_effect = promote
+        self.f.service.side_effect = SystemExit
+        with self.assertRaises(SystemExit):
+            self.sample(100)
+        self.assertEqual(self.j.state['pending']['phase'], 'activate')
+        peer = coordination.Journal(Mock(sessions={}))
+        peer.state = json.loads(json.dumps(self.j.state))
+        self.f.service.side_effect = None
+        ops.Maintenance(peer, self.f).tick('tick')
+        self.assertIsNone(peer.state['pending'])
+        self.f.promote.assert_called_once()
+        self.f.arm.assert_called_once_with(6)
+        self.f.backup.assert_called_with(self.after)
+
+    def test_failure_sealing_return_resumes_without_another_promotion(self):
+        self.sample(50)
+        def promote(payload):
+            self.f.head.return_value = self.after
+            return self.after
+        self.f.promote.side_effect = promote
+        self.f.backup.side_effect = [None, OSError('vault'), None]
+        with self.assertRaises(OSError):
+            self.sample(100)
+        self.assertEqual(self.j.state['pending']['phase'], 'verify')
+        self.sample(160)
+        self.f.promote.assert_called_once()
+        self.f.backup.assert_called_with(self.after)
 
     def test_changed_or_busy_checkpoint_resets_baseline(self):
         self.sample(50)
@@ -256,10 +386,10 @@ class Controller(unittest.TestCase):
     def test_checkpoint_advancement_before_drain_does_not_block_future_ticks(self):
         job = dict(kind='issue', id='pending',head=self.after, phase='drain', expires=100,
                    updates={'a':'new'})
-        ops.sync_json(self.op.pending,job)
+        self.j.save(pending=job)
         self.f.head.return_value = dict(self.after,revision=10,sha256='b'*64)
         self.sample(50)
-        self.assertFalse(self.op.pending.exists())
+        self.assertFalse(self.j.state['pending'])
         self.f.service.assert_not_called()
 
     def test_interrupted_install_reuses_generation(self):
@@ -309,21 +439,21 @@ class Controller(unittest.TestCase):
         self.f.head.side_effect = OSError('gateway unreachable')
         with self.assertRaises(OSError):
             self.sample(110)
-        self.assertFalse(self.op.baseline.exists())
+        self.assertFalse(self.j.state['stable'])
 
     def test_stale_pre_promotion_intent_restarts_observations(self):
         job = dict(kind='failback', id='initial', head=self.head, before=self.head,
                    phase='return', request=ops.next_request(self.head))
-        ops.sync_json(self.op.pending, job)
+        self.j.save(pending=job)
         self.f.head.return_value = dict(self.head, revision=10, sha256='b'*64)
         self.sample(100)
-        self.assertFalse(self.op.pending.exists())
+        self.assertFalse(self.j.state['pending'])
         self.f.promote.assert_not_called()
 
     def test_early_poll_keeps_original_stability_window(self):
         self.sample(50)
         self.sample(65)
-        self.assertEqual(json.loads(self.op.baseline.read_bytes())['at'], 50)
+        self.assertEqual(self.j.state['stable']['at'], 50)
         self.f.promote.assert_not_called()
 
     def test_not_due_does_not_interrupt_brokers(self):

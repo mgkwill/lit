@@ -130,6 +130,51 @@ def dispatch(policy, request):
     raise ValueError('operation not permitted')
 
 
+JOURNAL = Path('/etc/lit-maintenance/state.json')
+
+
+def serve(policy, source, output):
+    import fcntl
+    import signal
+
+    voter = 'lit-broker-consensus' in policy['units']
+    lock = None
+    state = None
+    while True:
+        # A partition must release the lock even if TCP stays half open.
+        signal.alarm(150)
+        line = source.readline()
+        signal.alarm(0)
+        if not line:
+            return
+        request = json.loads(line)
+        args = request['command']
+        if voter and lock is None:
+            if args != ['lock']:
+                raise ValueError('expected locked session')
+            lock = JOURNAL.with_suffix('.lock').open('a')
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(json.dumps({'result': None}), file=output, flush=True)
+                return
+            state = result = json.loads(JOURNAL.read_bytes())
+        elif voter and args == ['persist']:
+            new = request['payload']
+            if new['seq'] != state['seq']+1 or new['binding'] != state['binding']:
+                raise ValueError('invalid maintenance sequence')
+            replace(JOURNAL, json.dumps(new).encode())
+            state = new
+            result = {}
+        else:
+            try:
+                result = dispatch(policy, request)
+            except (ValueError, OSError, subprocess.SubprocessError, RuntimeError) as error:
+                print(json.dumps({'error': type(error).__name__}), file=output, flush=True)
+                continue
+        print(json.dumps({'result': result}), file=output, flush=True)
+
+
 if __name__ == '__main__':
     os.umask(0o077)
-    print(json.dumps(dispatch(json.loads(POLICY.read_bytes()), json.load(sys.stdin))))
+    serve(json.loads(POLICY.read_bytes()), sys.stdin, sys.stdout)
