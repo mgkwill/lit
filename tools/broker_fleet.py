@@ -155,32 +155,40 @@ class Fleet:
         self.reserve = state.get('reserve', {})
 
     def check_isolation(self):
-        if self.third in self.sessions:
-            return
-        # A broken SSH path alone is not evidence of a lost voter. Never
-        # knowingly leave a serving gateway on the previous trust generation.
         manager = self.job['manager']
-        for urls in ([manager['url'], *manager['alternates']], self.job['quorum']['urls']):
-            target, = [urlsplit(url) for url in urls if urlsplit(url).hostname == self.third]
-            try:
-                with socket.create_connection((target.hostname, target.port or 443), timeout=2):
-                    raise RuntimeError('unlocked voter endpoint still reachable')
-            except OSError:
-                pass
+        for host in set(self.members) - self.sessions.keys():
+            endpoints = []
+            for urls in ([manager['url'], *manager['alternates']], self.job['quorum']['urls']):
+                target, = [urlsplit(url) for url in urls if urlsplit(url).hostname == host]
+                endpoints.append(target)
+            for role in ('primary', 'standby'):
+                if host == getattr(self, role):
+                    endpoints.append(urlsplit(self.cfg['probe'][role]))
+            for target in endpoints:
+                try:
+                    with socket.create_connection((target.hostname, target.port or 443), timeout=2):
+                        raise RuntimeError('unlocked voter endpoint still reachable')
+                except OSError:
+                    pass
 
-    def third_rows(self):
-        return {k: v for k, v in self.cfg['inventory'].items() if v['host'] == self.third}
+    def member_rows(self, hosts):
+        return {k: v for k, v in self.cfg['inventory'].items() if v['host'] in hosts}
 
-    def rejoin(self, prior, current):
-        rows = self.third_rows()
+    def rejoin(self, host, prior, current):
+        rows = self.member_rows([host])
         if all(prior['hashes'][k] == current['hashes'][k] for k in rows):
             return
-        desired = current['reserve']
+        desired = {k: current['reserve'][k] for k in rows}
         require(all(digest(desired[k].encode()) == current['hashes'][k] for k in rows),
                 'bad voter cache')
-        self.service(self.third, 'stop', 'lit-task-replica')
-        self.service(self.third, 'stop', 'lit-broker-consensus')
-        actual = json.loads(self.remote(self.third, 'inventory', payload=rows))
+        broker = host in (self.primary, self.standby)
+        if host == self.standby:
+            self.service(host, 'stop', 'lit-broker-watch')
+        if broker:
+            self.service(host, 'stop', 'lit-task-broker', 'lit-broker-policy-alt')
+        self.service(host, 'stop', 'lit-task-replica')
+        self.service(host, 'stop', 'lit-broker-consensus')
+        actual = json.loads(self.remote(host, 'inventory', payload=rows))
         batch = {}
         for k, row in rows.items():
             old = digest(actual[k].encode())
@@ -188,17 +196,19 @@ class Fleet:
             require(old in (prior['hashes'][k], current['hashes'][k])
                     or actual[k] == pending.get('updates', {}).get(k), 'unexpected returning file')
             batch[k] = dict(row, new=desired[k], sha256=old)
-        self.remote(self.third, 'inventory', payload=batch)
-        require(json.loads(self.remote(self.third, 'inventory', payload=rows)) == desired,
+        self.remote(host, 'inventory', payload=batch)
+        require(json.loads(self.remote(host, 'inventory', payload=rows)) == desired,
                 'returning voter readback differs')
-        self.service(self.third, 'start', 'lit-broker-consensus')
-        self.service(self.third, 'start', 'lit-task-replica')
+        self.service(host, 'start', 'lit-broker-consensus')
+        self.service(host, 'start', 'lit-task-replica')
+        if broker:
+            self.service(host, 'start', 'lit-broker-policy-alt')
 
     def files(self, inventory, updates=None):
         batches = {}
-        deferred = self.third not in self.sessions
+        deferred = set(self.members) - self.sessions.keys()
         for name, item in inventory.items():
-            if item['host'] in self.controllers or (deferred and item['host'] == self.third):
+            if item['host'] in self.controllers or item['host'] in deferred:
                 continue
             row = dict(item)
             if updates is not None:
@@ -212,10 +222,10 @@ class Fleet:
         if updates is not None:
             self.local_files({k: v for k, v in inventory.items() if v['host'] == self.controller}, updates)
             self.public = {k: updates[k] for k, v in inventory.items() if v['host'] in self.controllers}
-            self.reserve = {k: updates[k] for k in self.third_rows()}
-        if deferred:
-            require(self.reserve.keys() == self.third_rows().keys(), 'missing voter cache')
-            data.update({k: v.encode() for k, v in self.reserve.items()})
+            self.reserve = {k: updates[k] for k in self.member_rows(self.members)}
+        for k, row in self.member_rows(deferred).items():
+            require(k in self.reserve, 'missing voter cache')
+            data[k] = self.reserve[k].encode()
         return data | {k: v.encode() for k, v in self.public.items()}
 
     def service(self, host, operation, *units):
@@ -270,11 +280,16 @@ class Fleet:
         return bool(result and result.get('last_error') is None and result.get('last_cycle')
                     and -5 <= time.time()-result['last_cycle'] < 30)
 
+    def brokers(self):
+        return [h for h in (self.primary, self.standby) if h in self.sessions]
+
     def preflight(self):
-        self.service(self.primary, 'is-active', 'lit-broker-policy-alt')
-        self.service(self.standby, 'is-active', 'lit-broker-policy-alt')
-        report = json.loads(self.remote(self.primary, 'doctor'))
-        require(report['ok'], 'primary doctor failed')
+        self.observers('is-active')
+        for host in self.brokers():
+            report = json.loads(self.remote(host, 'doctor'))
+            require(report['ok'], 'broker doctor failed')
+        if self.standby not in self.sessions:
+            return None
         watch = json.loads(self.remote(self.standby, 'watch'))
         for actor in ('primary', 'standby'):
             require(watch[actor]['url'] == self.cfg['probe'][actor], 'watch endpoint changed')
@@ -308,5 +323,5 @@ class Fleet:
         wait_for(armed, 30)
 
     def observers(self, operation):
-        parallel([self.primary, self.standby],
+        parallel(self.brokers(),
                  lambda host: self.service(host, operation, 'lit-broker-policy-alt'))

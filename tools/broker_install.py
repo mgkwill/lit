@@ -163,7 +163,7 @@ def serve(policy, source, output):
             new = request['payload']
             previous = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
             if args == ['catchup']:
-                valid = ('lit-task-broker' not in policy['units'] and new['seq'] > state['seq']
+                valid = (new['seq'] > state['seq']+1
                          and new['missed'].get(str(state['seq'])) == previous)
             else:
                 valid = new['seq'] == state['seq']+1 and new['parent'] == previous

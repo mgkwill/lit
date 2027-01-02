@@ -199,7 +199,7 @@ class VoterLoss(unittest.TestCase):
 
     def test_ssh_loss_alone_cannot_authorize_deferred_installation(self):
         f = broker_fleet.Fleet.__new__(broker_fleet.Fleet)
-        f.third, f.sessions = 'c', {}
+        f.primary, f.standby, f.members, f.sessions = 'a', 'b', ['a','b','c'], {'a':1,'b':1}
         f.job = dict(manager=dict(url='https://c',alternates=[]),quorum=dict(urls=['https://c']))
         with patch.object(broker_fleet.socket,'create_connection') as connect:
             with self.assertRaisesRegex(RuntimeError,'still reachable'):
@@ -282,26 +282,26 @@ class VoterLoss(unittest.TestCase):
             j.reconcile([j.state,j.state,dict(original,other=True)])
         fleet.rejoin.assert_not_called()
         j.reconcile([j.state,j.state,original])
-        fleet.rejoin.assert_called_once_with(original,j.state)
+        fleet.rejoin.assert_called_once_with('c',original,j.state)
         fleet.sessions['c'].call.assert_called_once_with('catchup',payload=j.state)
         with self.assertRaises(RuntimeError):
             j.reconcile([j.state])
-        with self.assertRaises(RuntimeError):
-            j.reconcile([j.state,original,j.state])
+        j.reconcile([j.state,original,j.state])
+        fleet.rejoin.assert_called_with('b',original,j.state)
 
     def test_returning_node_drift_blocks_activation(self):
         f=broker_fleet.Fleet.__new__(broker_fleet.Fleet)
-        f.third='c'
+        f.primary, f.standby = 'a','b'
         f.cfg={'inventory':{'key':{'host':'c'}}}
         f.service=Mock()
         f.remote=Mock(return_value=json.dumps({'key':'drift'}))
         old = dict(hashes={'key':pki.digest(b'old')},pending=None)
         new = dict(hashes={'key':pki.digest(b'new')},reserve={'key':'new'})
         with self.assertRaisesRegex(RuntimeError,'unexpected returning file'):
-            f.rejoin(old,new)
+            f.rejoin('c',old,new)
         self.assertEqual([x.args[1] for x in f.service.call_args_list],['stop','stop'])
         f.remote.side_effect = [json.dumps({'key':'old'}),b'{}',json.dumps({'key':'new'})]
-        f.rejoin(old,new)
+        f.rejoin('c',old,new)
         f.service.assert_called_with('c','start','lit-task-replica')
 
 
@@ -398,6 +398,8 @@ class Controller(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.f = Mock(primary='A', standby='B', public={}, cfg={'expires': 10**11, 'renew_before': 14})
+        self.f.sessions = {'A':Mock(),'B':Mock()}
+        self.f.brokers.side_effect = lambda: list(self.f.sessions)
         self.head = dict(epoch=5, holder='standby', revision=9, sha256='a'*64, binding={'repo':'test'})
         self.after = dict(self.head, epoch=6, holder='primary')
         self.f.head.return_value = self.head
@@ -503,6 +505,14 @@ class Controller(unittest.TestCase):
             self.sample(200)
         self.assertEqual(self.f.promote.call_count,2)
 
+    def test_takeover_retires_unstarted_plan_even_when_primary_is_lost(self):
+        del self.f.sessions['A']
+        self.j.save(pending=dict(kind='issue',id='old',head=dict(self.after,epoch=4),
+                                 phase='drain',updates={}))
+        self.sample(50)
+        self.assertIsNone(self.j.state['pending'])
+        self.f.service.assert_not_called()
+
     def test_checkpoint_advancement_before_drain_does_not_block_future_ticks(self):
         job = dict(kind='issue', id='pending',head=self.after, phase='drain', expires=100,
                    updates={'a':'new'})
@@ -510,6 +520,55 @@ class Controller(unittest.TestCase):
         self.f.head.return_value = dict(self.after,revision=10,sha256='b'*64)
         self.sample(50)
         self.assertFalse(self.j.state['pending'])
+        self.f.service.assert_not_called()
+
+    def prepare_renewal(self, head):
+        self.f.cfg.update(inventory={'leaf':{}}, expires=1)
+        self.f.head.return_value = head
+        self.f.reserve = {}
+        self.f.files.side_effect = [None, {'leaf':b'new'}]
+        self.op.plan = Mock(return_value=dict(kind='issue',id='test',head=head,
+            phase='drain',expires=10**11,updates={'leaf':'new'}))
+
+    def test_due_renewal_on_standby_does_not_contact_missing_primary(self):
+        del self.f.sessions['A']
+        self.prepare_renewal(self.head)
+        self.sample(60)
+        self.f.takeover.assert_called_once_with(5)
+        self.f.promote.assert_not_called()
+        self.f.service.assert_any_call('B','start','lit-task-broker')
+        self.assertTrue(all(call.args[0]=='B' for call in self.f.service.call_args_list))
+        self.f.arm.assert_not_called()
+        self.assertIsNone(self.j.state['pending'])
+        self.sample(120)
+        self.assertIsNone(self.j.state['stable'])
+
+    def test_watch_is_deferred_until_standby_returns(self):
+        del self.f.sessions['B']
+        self.prepare_renewal(self.after)
+        self.sample(60)
+        self.assertTrue(self.j.state['watch_due'])
+        self.assertTrue(all(call.args[0]=='A' for call in self.f.service.call_args_list))
+        self.f.arm.assert_not_called()
+        self.f.sessions['B'] = Mock()
+        self.sample(120)
+        self.f.arm.assert_called_once_with(6)
+        self.assertFalse(self.j.state['watch_due'])
+
+    def test_no_drain_without_control_of_holder(self):
+        del self.f.sessions['B']
+        self.prepare_renewal(self.head)
+        with self.assertRaisesRegex(RuntimeError,'holder control'):
+            self.sample(60)
+        self.f.service.assert_not_called()
+
+    def test_standby_renewal_refuses_unverified_takeover(self):
+        del self.f.sessions['A']
+        self.prepare_renewal(self.head)
+        self.f.takeover.side_effect = RuntimeError('journal mismatch')
+        with self.assertRaisesRegex(RuntimeError,'mismatch'):
+            self.sample(60)
+        self.op.plan.assert_not_called()
         self.f.service.assert_not_called()
 
     def test_interrupted_install_reuses_generation(self):
