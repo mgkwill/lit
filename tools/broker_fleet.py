@@ -7,6 +7,7 @@ import subprocess
 import time
 
 import broker_install
+from broker_issuance import digest
 from task_broker_failover import reachable
 from task_broker_quorum import EtcdStore
 from task_broker_quorum_backup import capture, decode_head
@@ -48,28 +49,83 @@ class Fleet:
         require(all(Path(row['path']).is_absolute() and not row['path'].startswith('/Users/')
                     for row in config['inventory'].values()), 'expected Linux inventory')
 
+        self.controller = config['controller']
+        self.controllers = set(config['controllers'])
+        require(len(self.controllers) == 2 and self.controller in self.controllers
+                and self.controllers.isdisjoint(self.members), 'expected two independent controllers')
+        self.sessions = {}
+        self.public = {}
+
+    def ssh(self, host):
+        return ['ssh', '-F', self.ssh_config, '-oBatchMode=yes',
+                '-oStrictHostKeyChecking=yes', '-oIdentitiesOnly=yes',
+                '-oConnectTimeout=6', '-oServerAliveInterval=10', '-oServerAliveCountMax=3',
+                '--', host, 'broker-maintenance']
+
     def remote(self, host, *args, payload=None):
-        body = json.dumps({'command': args, 'payload': payload}).encode()
-        return subprocess.run(['ssh', '-F', self.ssh_config, '-oBatchMode=yes',
-                               '-oStrictHostKeyChecking=yes', '-oIdentitiesOnly=yes',
-                               '-oConnectTimeout=6', '--', host, 'broker-maintenance'], input=body,
-                              check=True, stdout=subprocess.PIPE, timeout=120).stdout
+        if host in self.members:
+            return json.dumps(self.sessions[host].call(*args, payload=payload)).encode()
+        require(host == self.controller and args == ('inventory',), 'unexpected destination')
+        body = json.dumps({'command': args, 'payload': payload}).encode()+b'\n'
+        raw = subprocess.run(self.ssh(host), input=body, check=True,
+                             stdout=subprocess.PIPE, timeout=120).stdout
+        result = json.loads(raw)
+        require('result' in result, 'controller inventory rejected')
+        return json.dumps(result['result']).encode()
+
+    def local_files(self, rows, desired):
+        # Controller clients catch up from the replicated public generation.
+        # Their keys never leave the machine. Workers use the restricted helper.
+        def apply(batch):
+            if next(iter(batch.values())).get('owned'):
+                return broker_install.inventory(batch)
+            return json.loads(self.remote(self.controller, 'inventory', payload=batch))
+
+        for owned in (True, False):
+            batch = {k: dict(row) for k, row in rows.items() if bool(row.get('owned')) == owned}
+            if not batch:
+                continue
+            actual = apply(batch)
+            if any(actual[k] != desired[k] for k in batch):
+                for k, row in batch.items():
+                    require(row['kind'] in ('leaf', 'trust'), 'unexpected controller file')
+                    row.update(new=desired[k], sha256=digest(actual[k].encode()))
+                apply(batch)
+                actual = apply({k: rows[k] for k in batch})
+            require(all(actual[k] == desired[k] for k in batch), 'local catch-up failed')
+
+    def restore(self, state):
+        inv = self.cfg['inventory']
+        require(inv.keys() == state['hashes'].keys(), 'enrollment mismatch')
+        for k, row in inv.items():
+            row['sha256'] = state['hashes'][k]
+        self.cfg['expires'] = state['expires']
+        self.public = state['public']
+        require(all(digest(self.public[k].encode()) == v['sha256']
+                    for k, v in inv.items() if v['host'] in self.controllers), 'bad public cache')
+        pending = state['pending']
+        installing = pending and pending['phase'] == 'install'
+        self.local_files({k: v for k, v in inv.items() if v['host'] == self.controller},
+                         pending['updates'] if installing else self.public)
 
     def files(self, inventory, updates=None):
         batches = {}
         for name, item in inventory.items():
+            if item['host'] in self.controllers:
+                continue
             row = dict(item)
             if updates is not None:
                 row['new'] = updates[name]
             batches.setdefault(item['host'], {})[name] = row
 
         def visit(host):
-            rows = batches[host]
-            if host == 'local':
-                return broker_install.inventory(rows)
-            return json.loads(self.remote(host, 'inventory', payload=rows))
+            return json.loads(self.remote(host, 'inventory', payload=batches[host]))
 
-        return {k: v.encode() for batch in parallel(batches, visit) for k, v in batch.items()}
+        data = {k: v.encode() for batch in parallel(batches, visit) for k, v in batch.items()}
+        if updates is not None:
+            self.local_files({k: v for k, v in inventory.items() if v['host'] == self.controller}, updates)
+            self.public = {k: updates[k] for k, v in inventory.items() if v['host'] in self.controllers}
+        return data | {k: v.encode() for k, v in self.public.items()}
 
     def service(self, host, operation, *units):
         self.remote(host, 'systemctl', operation, *units)

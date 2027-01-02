@@ -1,4 +1,4 @@
-"""Periodic, single-operator hard cutover and quorum-fenced failback."""
+"""Periodic, paired-controller hard cutover and quorum-fenced failback."""
 import argparse
 import datetime as dt
 import json
@@ -12,7 +12,7 @@ import time
 from broker_fleet import Fleet, require, wait_for
 from broker_issuance import certificate, digest, replacements
 from task_broker import private_file
-from task_broker_failover import sync_json
+from broker_coordination import Journal, Busy
 from task_broker_quorum_backup import private_directory
 from task_ownership import state_lock
 
@@ -46,23 +46,23 @@ def transition(fleet, before, request):
 
 
 class Maintenance:
-    def __init__(self, path, fleet):
-        self.path = path
+    def __init__(self, journal, fleet):
+        self.journal = journal
         self.fleet = fleet
         self.cfg = fleet.cfg
-        self.pending = path.parent/'pending.json'
-        self.baseline = path.parent/'stable.json'
 
-    def phase(self, job, phase):
+    def clear_baseline(self):
+        if self.journal.state['stable']:
+            self.journal.save(stable=None)
+
+    def phase(self, job, phase, **changes):
         job['phase'] = phase
-        sync_json(self.pending, job, replace=True)
+        self.journal.save(pending=job, **changes)
         event(phase, epoch=job['head']['epoch'])
 
     def finish(self, job):
         receipt = {k: v for k, v in job.items() if k != 'updates'}
-        sync_json(self.path.parent/(job['id']+'.json'), receipt, replace=True)
-        self.pending.unlink()
-        self.baseline.unlink(missing_ok=True)
+        self.journal.save(pending=None, stable=None, receipt=receipt)
         event('superseded' if job['phase'] == 'superseded' else 'complete',
               operation=job['kind'], epoch=job['head']['epoch'])
 
@@ -113,8 +113,8 @@ class Maintenance:
             for name, item in inv.items():
                 item['sha256'] = digest(installed[name])
             self.cfg['expires'] = job['expires']
-            sync_json(self.path, self.cfg, replace=True)
-            self.phase(job, 'restart')
+            self.phase(job, 'restart', expires=job['expires'], public=f.public,
+                       hashes={k: v['sha256'] for k, v in inv.items()})
         if job['phase'] == 'restart':
             f.all('start', 'lit-broker-consensus')
             f.all('start', 'lit-task-replica')
@@ -172,21 +172,22 @@ class Maintenance:
             wait_for(lambda: f.healthy('standby'))
             self.phase(job, 'hold')
         require(job['phase'] == 'verify', 'failback paused for operator review')
+        f.backup(f.head())
         self.finish(job)
 
     def tick(self, command):
         f = self.fleet
-        if self.pending.exists():
+        if self.journal.state['pending']:
             require(command == 'tick', 'resume existing maintenance first')
-            job = json.loads(private_file(self.pending).read_bytes())
+            job = dict(self.journal.state['pending'])
         else:
             try:
                 head = f.head()
             except Exception:
-                self.baseline.unlink(missing_ok=True)
+                self.clear_baseline()
                 raise
             if head['holder'] == 'primary':
-                self.baseline.unlink(missing_ok=True)
+                self.clear_baseline()
                 if command == 'tick' and time.time() < self.cfg['expires']-86400*self.cfg['renew_before']:
                     return
                 require(f.healthy('primary'), 'primary unhealthy')
@@ -203,25 +204,25 @@ class Maintenance:
                     f.takeover(head['epoch'])
                     f.quiet(head)
                 except Exception:
-                    self.baseline.unlink(missing_ok=True)
+                    self.clear_baseline()
                     raise
                 now = time.time()
-                if self.baseline.exists():
-                    last = json.loads(private_file(self.baseline).read_bytes())
+                if self.journal.state['stable']:
+                    last = self.journal.state['stable']
                     if last['head'] == head and 0 <= now-last['at'] < 30:
                         return
                     if last['head'] == head and 30 <= now-last['at'] <= 150:
                         job = dict(id=secrets.token_hex(12), kind='failback', phase='return',
                                    before=head, head=head, request=next_request(head))
                     else:
-                        sync_json(self.baseline, dict(head=head, at=now), replace=True)
+                        self.journal.save(stable=dict(head=head, at=now))
                         return
                 else:
-                    sync_json(self.baseline, dict(head=head, at=now))
+                    self.journal.save(stable=dict(head=head, at=now))
                     event('standby_stable', epoch=head['epoch'])
                     return
             f.backup(head)
-            sync_json(self.pending, job)
+            self.journal.save(pending=job)
         if job['kind'] == 'issue':
             self.issue(job)
         elif job['kind'] == 'failback':
@@ -239,7 +240,14 @@ def main():
     private_directory(args.config.parent)
     with state_lock(args.config.parent, 'maintenance.lock', 'maintenance already active'):
         fleet = Fleet(json.loads(private_file(args.config).read_bytes()))
-        Maintenance(args.config, fleet).tick(args.command)
+        try:
+            with Journal(fleet) as journal:
+                fleet.restore(journal.state)
+                Maintenance(journal, fleet).tick(args.command)
+        except Busy:
+            if args.command != 'tick':
+                raise
+            event('peer_active')
 
 
 if __name__ == '__main__':
