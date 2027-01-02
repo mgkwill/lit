@@ -1,0 +1,23 @@
+[Unit]
+Description=OpenLit broker certificate renewal and quorum failback
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=lit-maintenance
+Group=lit-maintenance
+UMask=0077
+WorkingDirectory=/var/lib/lit-maintenance
+ExecStart=/opt/lit-maintenance/venv/bin/python3 -B /opt/lit-maintenance/broker_maintenance.py tick --config /var/lib/lit-maintenance/config.json
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/lit-maintenance
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

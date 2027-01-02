@@ -1,0 +1,17 @@
+[Unit]
+Description=Seal a local OpenLit quorum backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=lit-maintenance
+Group=lit-maintenance
+UMask=0077
+ExecStart=/opt/lit-maintenance/venv/bin/python3 -B /opt/lit-maintenance/task_broker_quorum_backup_job.py --config /var/lib/lit-maintenance/backup.json
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/lit-maintenance/vault
+PrivateTmp=yes
+PrivateDevices=yes
