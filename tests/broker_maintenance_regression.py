@@ -185,6 +185,126 @@ class NodeProtocol(unittest.TestCase):
             broker_fleet.Fleet(config)
 
 
+class VoterLoss(unittest.TestCase):
+    def test_scheduled_overlap_is_idle_but_explicit_issue_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'config.json'
+            with ops.state_lock(path.parent, 'maintenance.lock', 'busy'), patch.object(ops,'event') as event:
+                with patch.object(sys,'argv',['maintenance','tick','--config',str(path)]):
+                    ops.main()
+                event.assert_called_once_with('local_active')
+                with patch.object(sys,'argv',['maintenance','issue','--config',str(path)]):
+                    with self.assertRaises(ops.AuthorityBusy):
+                        ops.main()
+
+    def test_ssh_loss_alone_cannot_authorize_deferred_installation(self):
+        f = broker_fleet.Fleet.__new__(broker_fleet.Fleet)
+        f.third, f.sessions = 'c', {}
+        f.job = dict(manager=dict(url='https://c',alternates=[]),quorum=dict(urls=['https://c']))
+        with patch.object(broker_fleet.socket,'create_connection') as connect:
+            with self.assertRaisesRegex(RuntimeError,'still reachable'):
+                f.check_isolation()
+            connect.side_effect = TimeoutError
+            f.check_isolation()
+
+    def test_start_accepts_two_but_stop_requires_every_connected_member(self):
+        f = broker_fleet.Fleet.__new__(broker_fleet.Fleet)
+        f.sessions = dict.fromkeys('abc')
+        failed = {'a'}
+
+        def service(host, *args):
+            if host in failed:
+                raise RuntimeError('unit refused')
+
+        f.service = service
+        f.all('start', 'lit-task-replica')
+        with self.assertRaisesRegex(RuntimeError,'refused'):
+            f.all('stop', 'lit-task-replica')
+        failed.add('b')
+        with self.assertRaisesRegex(RuntimeError,'majority'):
+            f.all('start', 'lit-task-replica')
+
+    def test_two_distinct_voters_required_and_tls_errors_propagate(self):
+        s = Mock(urls=['a','b','c'])
+        def answer(url, body):
+            if url == 'a':
+                raise ConnectionRefusedError
+            return {'header':{'member_id':url}}
+        s.post.side_effect = answer
+        broker_fleet.check_voters(s)
+        s.urls = ['a','b','b']
+        with self.assertRaises(RuntimeError):
+            broker_fleet.check_voters(s)
+        s.urls = ['a','b','c']
+        s.post.side_effect = broker_fleet.URLError(broker_fleet.ssl.SSLError())
+        with self.assertRaises(broker_fleet.URLError):
+            broker_fleet.check_voters(s)
+
+    def test_two_matching_gateways_never_outvote_a_conflict(self):
+        manager = dict(url='https://a', alternates=['https://b','https://c'])
+        def client(cfg):
+            stub = Mock()
+            answer = replies[cfg['url'][-1]]
+            if isinstance(answer, Exception):
+                stub.call.side_effect = answer
+            else:
+                stub.call.return_value = answer
+            return stub
+        with patch.object(broker_fleet,'Client',client):
+            down = broker_fleet.EndpointUnavailable()
+            replies = dict(a=down,b=1,c=1)
+            head, live = broker_fleet.available_heads(manager)
+            self.assertEqual(head,1)
+            self.assertEqual(live,dict(url='https://b',alternates=['https://c']))
+            self.assertEqual(manager['url'],'https://a')
+            replies['a'] = 2
+            with self.assertRaisesRegex(RuntimeError,'disagreement'):
+                broker_fleet.available_heads(manager)
+            replies['a'] = replies['b'] = down
+            with self.assertRaisesRegex(RuntimeError,'majority'):
+                broker_fleet.available_heads(manager)
+            replies.update(a=None,b=1)
+            with self.assertRaisesRegex(RuntimeError,'empty gateway'):
+                broker_fleet.available_heads(manager)
+            replies.update(a=ValueError(),b=1)
+            with self.assertRaises(ValueError):
+                broker_fleet.available_heads(manager)
+
+    def test_third_node_replays_only_verified_ancestry(self):
+        fleet = Mock(cfg={},sessions={'a':Mock(),'b':Mock()})
+        j = coordination.Journal(fleet)
+        original = dict(seq=1,binding=coordination.binding({}))
+        j.reconcile([original,original])
+        for i in range(6):
+            j.save(count=i)
+        fleet.sessions['c']=Mock()
+        with self.assertRaisesRegex(RuntimeError,'divergent'):
+            j.reconcile([j.state,j.state,dict(original,other=True)])
+        fleet.rejoin.assert_not_called()
+        j.reconcile([j.state,j.state,original])
+        fleet.rejoin.assert_called_once_with(original,j.state)
+        fleet.sessions['c'].call.assert_called_once_with('catchup',payload=j.state)
+        with self.assertRaises(RuntimeError):
+            j.reconcile([j.state])
+        with self.assertRaises(RuntimeError):
+            j.reconcile([j.state,original,j.state])
+
+    def test_returning_node_drift_blocks_activation(self):
+        f=broker_fleet.Fleet.__new__(broker_fleet.Fleet)
+        f.third='c'
+        f.cfg={'inventory':{'key':{'host':'c'}}}
+        f.service=Mock()
+        f.remote=Mock(return_value=json.dumps({'key':'drift'}))
+        old = dict(hashes={'key':pki.digest(b'old')},pending=None)
+        new = dict(hashes={'key':pki.digest(b'new')},reserve={'key':'new'})
+        with self.assertRaisesRegex(RuntimeError,'unexpected returning file'):
+            f.rejoin(old,new)
+        self.assertEqual([x.args[1] for x in f.service.call_args_list],['stop','stop'])
+        f.remote.side_effect = [json.dumps({'key':'old'}),b'{}',json.dumps({'key':'new'})]
+        f.rejoin(old,new)
+        f.service.assert_called_with('c','start','lit-task-replica')
+
+
 class Coordination(unittest.TestCase):
     def setUp(self):
         self.cfg = {'controller':'x','controllers':['x','y']}
@@ -395,6 +515,7 @@ class Controller(unittest.TestCase):
     def test_interrupted_install_reuses_generation(self):
         self.f.head.return_value = self.after
         self.f.cfg['inventory'] = {'a':{}}
+        self.f.reserve = {}
         job = dict(kind='issue', id='example', head=self.after, phase='drain', expires=100,
                    updates={'a':'new'})
         self.f.files.side_effect = [OSError(), None, {'a':b'new'}]
@@ -408,7 +529,8 @@ class Controller(unittest.TestCase):
 
     def test_transient_writer_must_clear_before_handoff(self):
         self.f.job = {'manifest':self.head['binding']}
-        self.f.store.return_value.urls = []
+        self.f.store.return_value.urls = ['a','b','c']
+        self.f.store.return_value.post.side_effect = lambda url, body: {'header':{'member_id':url}}
         busy = {'head':self.head, 'recovery_blockers':['writer']}
         free = dict(busy, recovery_blockers=[])
         with patch.object(broker_fleet.time, 'sleep'), patch.object(broker_fleet, 'capture') as capture:

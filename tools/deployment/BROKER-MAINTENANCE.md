@@ -5,7 +5,10 @@ Python 3.12 or newer, cryptography 48.0.0, OpenSSL, OpenSSH and systemd.
 Install a pinned copy of the tools and its venv under /opt/lit-maintenance,
 owned by root. Create a dedicated lit-maintenance user and group with a
 private /var/lib/lit-maintenance state directory. Either timer can renew certificates
-and return authority to the primary. Both require all three voter hosts.
+and return authority to the primary. Maintenance requires two
+distinct consensus voters, two agreeing gateways and control of the
+primary and standby broker services. Either broker's co-located voter
+can be down. Losing a whole broker host prevents transfer back to it.
 The standby watcher runs independently of both controllers.
 
 ## Enroll the Linux fleet
@@ -108,13 +111,21 @@ following values from the reviewed enrollment.
 | expires | The enrollment expiration |
 | pending, stable | JSON null for both fields |
 
-Never reseed after a failure. Each controller opens three locked SSH
-sessions in member order. A competing tick exits with `peer_active`.
+Never reseed after a failure. Before enabling either timer run
+`check` with all hosts online. It enrolls the third host's public files
+and gateway configuration against their pinned hashes in the journal.
+Keep these records private. The third member's SSH destination must match
+the hostname in its gateway and consensus URLs.
+
+Each controller locks the primary and standby hosts in member order and
+attempts to lock the third member. A competing tick exits with `peer_active`.
 A node accepts voter operations only on the lock-owning connection. EOF
 releases that lock and a 150-second idle read deadline bounds a silent
-connection. A controller persists intent to all three before taking action.
-After an interrupted write, the next holder completes a single recorded
-step only when the older copies match the newer record's parent hash.
+connection. Both broker hosts must persist every intent before execution.
+After an interrupted write a broker replica can advance only one step,
+with a matching parent hash. The third replica can skip multiple writes
+only if its sequence and digest match the retained history. A busy lock
+always prevents entry.
 Stop and investigate any other disagreement. Preserve all copies privately.
 The records include pending configuration data and the latest receipt.
 
@@ -164,7 +175,7 @@ Keep all three journals intact and fix any unreachable voter or unexpected file
 change before retrying. Never restore a subset of a previous generation.
 
 Failover runs independently on the standby. For failback the controller
-requires the takeover journal to match quorum, three agreeing gateways,
+requires the takeover journal to match quorum, at least two agreeing gateways,
 healthy primary dependencies, a fresh standby controller cycle, a quiet
 checkpoint and two matching observations 30 to 150 seconds apart. It seals
 a backup and transfers authority through the quorum before restarting the
@@ -172,3 +183,21 @@ primary. The old epoch is fenced. If activation fails the controller
 attempts a fenced return to the standby and enters a hold. Resolve the
 cause, verify the actual holder and preserve the journal for operator
 review before resuming. Loss of quorum blocks authority changes.
+
+## Single voter outage
+
+When the third host cannot be locked, renewal requires both of its
+service endpoints to be unreachable. A reachable endpoint with broken SSH
+blocks the cutover. The controller uses the previously verified inventory
+to issue the absent member's replacement generation. Keep the absent host
+isolated until recovery. A single voter service outage on either broker
+host leaves the broker control path in use. All reachable gateways must
+agree. A conflicting third answer or an unexpected cluster ID blocks work.
+
+Restore SSH to the third host and let the next tick catch it up. The
+controller checks its journal ancestry, stops its gateway and voter if
+the generation changed, checks the old file hashes, installs and reads back
+the current files, and starts the voter before the gateway. Verify the
+three journal digests, all three voter IDs, all gateway heads, the watcher
+epoch and both backup receipts. Investigate any file drift before retrying.
+Never add an old trust anchor to reconnect a stale member.
