@@ -343,4 +343,4 @@ exit the disposable controller at selected points; they are not instructions to
 power off lab machines. See [testing](../../TESTING.md) and the historical reports
 in `tests/fixtures/github-merge-queue/`.
 
-See [scheduled certificate replacement and failback](BROKER-MAINTENANCE.md) for the operator job.
+See [scheduled certificate replacement and failback](BROKER-MAINTENANCE.md) for the Linux controller and systemd timers.

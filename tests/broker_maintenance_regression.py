@@ -80,6 +80,106 @@ class Issuance(unittest.TestCase):
                 broker_install.inventory(rows)
 
 
+class NodeProtocol(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / 'config.json'
+        self.original = {'manifest': {'repo': 'test'},
+                         'actors': {'a'*64: 'manager', 'b'*64: 'backup'}}
+        self.path.write_text(json.dumps(self.original))
+        self.spec = dict(host='member', path=str(self.path), kind='pins', map='actors')
+        self.policy = dict(units=['lit-task-replica'], inventory={'cfg': self.spec})
+        self.new = dict(self.original, actors={'c'*64: 'manager', 'd'*64: 'backup'})
+
+    def request(self, new, **kwargs):
+        row = dict(self.spec, sha256=pki.digest(self.path.read_bytes()), new=json.dumps(new))
+        row.update(kwargs)
+        return dict(command=['inventory'], payload={'cfg': row})
+
+    def test_replaces_once_then_replays_exact_generation(self):
+        request = self.request(self.new)
+        broker_install.dispatch(self.policy, request)
+        broker_install.dispatch(self.policy, request)
+        self.assertEqual(json.loads(self.path.read_text()), self.new)
+
+    def test_only_complete_disjoint_pin_replacement_is_allowed(self):
+        for bad in [dict(self.new, actors={'a'*64: 'manager', 'd'*64: 'backup'}),
+                    dict(self.new, actors={'c'*64: 'manager', 'd'*64: 'manager'}),
+                    dict(self.new, manifest={'repo': 'other'}),
+                    dict(self.new, actors={'invalid': 'manager', 'd'*64: 'backup'})]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                broker_install.dispatch(self.policy, self.request(bad))
+            self.assertEqual(json.loads(self.path.read_text()), self.original)
+
+    def test_partial_and_redirected_inventory_fail(self):
+        for request in [dict(command=['inventory'], payload={}),
+                        self.request(self.new, path=str(self.root/'other')),
+                        self.request(self.new, kind='trust')]:
+            with self.assertRaises(ValueError):
+                broker_install.dispatch(self.policy, request)
+
+    def test_node_rejects_mixed_install_and_read_batches(self):
+        self.policy['inventory']['other'] = dict(self.spec)
+        request = self.request(self.new)
+        request['payload']['other'] = dict(self.spec)
+        with self.assertRaises(ValueError):
+            broker_install.dispatch(self.policy, request)
+        self.assertEqual(json.loads(self.path.read_text()), self.original)
+
+    def test_node_requires_parseable_certificate(self):
+        with self.assertRaises((ValueError, OSError)):
+            broker_install.validate_update(dict(kind='leaf'),
+                '-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n')
+
+    @patch.object(broker_install.subprocess, 'run')
+    def test_node_accepts_only_assigned_service_operations(self, run):
+        for args in [['systemctl','restart','lit-task-broker'], ['systemctl','enable','lit-task-replica'],
+                     ['watch'], ['doctor'], ['arm', 3], ['other']]:
+            with self.assertRaises(ValueError):
+                broker_install.dispatch(self.policy, {'command': args})
+        run.assert_not_called()
+        broker_install.dispatch(self.policy, {'command': ['systemctl','start','lit-task-replica']})
+        self.assertEqual(run.call_args.args[0], ['/usr/bin/systemctl','start','lit-task-replica'])
+
+    def test_rearm_rejects_used_or_invalid_epochs(self):
+        watch = self.root/'watch.json'
+        journal = self.root/'takeover-epoch-9.json'
+        watch.write_text(json.dumps(dict(journal=str(journal))))
+        journal.touch()
+        self.policy['units'].append('lit-broker-watch')
+        with patch.object(broker_install, 'WATCH', watch):
+            for invalid in [True, 0, -1, 9, '10']:
+                with self.assertRaises((RuntimeError,ValueError)):
+                    broker_install.dispatch(self.policy, {'command':['arm',invalid]})
+            broker_install.dispatch(self.policy, {'command':['arm',10]})
+            self.assertEqual(Path(json.loads(watch.read_text())['journal']).name,
+                             'takeover-epoch-10.json')
+
+    def test_dedicated_transport_and_both_observers(self):
+        fleet = broker_fleet.Fleet.__new__(broker_fleet.Fleet)
+        fleet.primary, fleet.standby, fleet.ssh_config = 'a','b','/etc/ssh-test'
+        with patch.object(broker_fleet.subprocess,'run') as run:
+            fleet.observers('start')
+            self.assertEqual({call.args[0][-2] for call in run.call_args_list}, {'a','b'})
+            for call in run.call_args_list:
+                self.assertEqual(call.args[0][-1], 'broker-maintenance')
+                self.assertIn('-oStrictHostKeyChecking=yes',call.args[0])
+                self.assertEqual(json.loads(call.kwargs['input'])['command'],
+                                 ['systemctl','start','lit-broker-policy-alt'])
+
+    def test_linux_maintenance_rejects_desktop_configuration(self):
+        config = dict(backup=str(self.path), ssh_config='/etc/maintenance/ssh_config',
+                      members=['a','b','c'], inventory={}, observer_restart=['desktop'])
+        with self.assertRaises(RuntimeError):
+            broker_fleet.Fleet(config)
+        del config['observer_restart']
+        config['inventory'] = {'client': {'host':'local','path':'relative/client.crt'}}
+        with self.assertRaises(RuntimeError):
+            broker_fleet.Fleet(config)
+
+
 class Controller(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -153,6 +253,15 @@ class Controller(unittest.TestCase):
             self.sample(200)
         self.assertEqual(self.f.promote.call_count,2)
 
+    def test_checkpoint_advancement_before_drain_does_not_block_future_ticks(self):
+        job = dict(kind='issue', id='pending',head=self.after, phase='drain', expires=100,
+                   updates={'a':'new'})
+        ops.sync_json(self.op.pending,job)
+        self.f.head.return_value = dict(self.after,revision=10,sha256='b'*64)
+        self.sample(50)
+        self.assertFalse(self.op.pending.exists())
+        self.f.service.assert_not_called()
+
     def test_interrupted_install_reuses_generation(self):
         self.f.head.return_value = self.after
         self.f.cfg['inventory'] = {'a':{}}
@@ -165,6 +274,7 @@ class Controller(unittest.TestCase):
         self.sample(100)
         self.assertEqual(self.f.files.call_args_list[1].args[1],job['updates'])
         self.f.arm.assert_called_once_with(6)
+        self.assertEqual([x.args[0] for x in self.f.observers.call_args_list], ['stop','stop','start'])
 
     def test_transient_writer_must_clear_before_handoff(self):
         self.f.job = {'manifest':self.head['binding']}

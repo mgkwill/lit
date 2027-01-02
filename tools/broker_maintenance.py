@@ -81,7 +81,14 @@ class Maintenance:
         f = self.fleet
         head = job['head']
         if job['phase'] == 'drain':
-            require(f.head() == head and head['holder'] == 'primary', 'authority changed')
+            current = f.head()
+            if (current['epoch'] > head['epoch'] or
+                    (current['epoch'] == head['epoch'] and current['revision'] > head['revision'])):
+                # Nothing was installed. A fresh tick must plan against the new holder.
+                job['phase'] = 'superseded'
+                self.finish(job)
+                return
+            require(current == head and head['holder'] == 'primary', 'authority changed')
             f.service(f.standby, 'stop', 'lit-broker-watch')
             try:
                 f.service(f.standby, 'stop', 'lit-task-broker')
@@ -95,7 +102,8 @@ class Maintenance:
         if job['phase'] == 'install':
             # Repeat the stops on recovery in case a member rebooted mid-cutover.
             f.service(f.standby, 'stop', 'lit-broker-watch', 'lit-task-broker')
-            f.service(f.primary, 'stop', 'lit-broker-policy-alt', 'lit-task-broker')
+            f.service(f.primary, 'stop', 'lit-task-broker')
+            f.observers('stop')
             f.all('stop', 'lit-task-replica')
             f.all('stop', 'lit-broker-consensus')
             inv = self.cfg['inventory']
@@ -112,8 +120,7 @@ class Maintenance:
             f.all('start', 'lit-task-replica')
             wait_for(lambda: f.head() == head)
             f.quiet(head)
-            f.refresh_observer()
-            f.service(f.primary, 'start', 'lit-broker-policy-alt')
+            f.observers('start')
             self.phase(job, 'activate')
         if job['phase'] == 'activate':
             require(f.head()['epoch'] == head['epoch'], 'epoch changed during maintenance')

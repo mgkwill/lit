@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
-import shlex
 import ssl
 import subprocess
 import time
@@ -44,13 +43,17 @@ class Fleet:
         self.job = json.loads(Path(config['backup']).read_bytes())
         self.primary, self.standby, self.third = self.members = config['members']
         require(len(set(self.members)) == 3, 'expected three hosts')
-        self.watch = '/etc/lit-broker-watch/watch.json'
+        self.ssh_config = config['ssh_config']
+        require('observer_restart' not in config, 'desktop observer configuration is unsupported')
+        require(all(Path(row['path']).is_absolute() and not row['path'].startswith('/Users/')
+                    for row in config['inventory'].values()), 'expected Linux inventory')
 
     def remote(self, host, *args, payload=None):
-        command = shlex.join(['sudo', '-n', *args])
-        return subprocess.run(['ssh', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
-                               '-oConnectTimeout=6', '--', host, command], input=payload,
-                              check=True, stdout=subprocess.PIPE, timeout=70).stdout
+        body = json.dumps({'command': args, 'payload': payload}).encode()
+        return subprocess.run(['ssh', '-F', self.ssh_config, '-oBatchMode=yes',
+                               '-oStrictHostKeyChecking=yes', '-oIdentitiesOnly=yes',
+                               '-oConnectTimeout=6', '--', host, 'broker-maintenance'], input=body,
+                              check=True, stdout=subprocess.PIPE, timeout=120).stdout
 
     def files(self, inventory, updates=None):
         batches = {}
@@ -64,9 +67,7 @@ class Fleet:
             rows = batches[host]
             if host == 'local':
                 return broker_install.inventory(rows)
-            script = Path(broker_install.__file__).read_text()
-            return json.loads(self.remote(host, '/usr/bin/python3', '-I', '-c', script,
-                                          payload=json.dumps(rows).encode()))
+            return json.loads(self.remote(host, 'inventory', payload=rows))
 
         return {k: v.encode() for batch in parallel(batches, visit) for k, v in batch.items()}
 
@@ -117,18 +118,17 @@ class Fleet:
 
     def preflight(self):
         self.service(self.primary, 'is-active', 'lit-broker-policy-alt')
-        report = json.loads(self.remote(self.primary, '/usr/bin/python3', '-B',
-                                        '/opt/lit-task-broker/broker_cli.py', 'doctor',
-                                        '--config', '/etc/lit-task-broker/config.json'))
+        self.service(self.standby, 'is-active', 'lit-broker-policy-alt')
+        report = json.loads(self.remote(self.primary, 'doctor'))
         require(report['ok'], 'primary doctor failed')
-        watch = json.loads(self.remote(self.standby, 'cat', self.watch))
+        watch = json.loads(self.remote(self.standby, 'watch'))
         for actor in ('primary', 'standby'):
             require(watch[actor]['url'] == self.cfg['probe'][actor], 'watch endpoint changed')
         return watch
 
     def takeover(self, epoch):
         watch = self.preflight()
-        intent = json.loads(self.remote(self.standby, 'cat', watch['journal']))
+        intent = json.loads(self.remote(self.standby, 'intent'))
         req = intent['request']
         require(intent['mode'] == 'replica' and req['epoch'] == epoch-1
                 and req['from'] == 'primary' and req['to'] == 'standby'
@@ -142,17 +142,17 @@ class Fleet:
         watch = self.preflight()
         journal = str(Path(watch['journal']).with_name(f'takeover-epoch-{epoch}.json'))
         if watch['journal'] != journal:
-            self.remote(self.standby, '/usr/bin/python3', '-I', '-c',
-                        Path(broker_install.__file__).read_text(), self.watch, str(epoch))
+            self.remote(self.standby, 'arm', epoch)
         self.service(self.standby, 'start', 'lit-broker-watch')
 
         def armed():
-            raw = self.remote(self.standby, 'cat', journal+'.armed')
+            raw = self.remote(self.standby, 'armed')
             self.service(self.standby, 'is-active', 'lit-broker-watch')
             head = self.head()
             return (json.loads(raw)['epoch'] == epoch == head['epoch']
                     and head['holder'] == 'primary')
         wait_for(armed, 30)
 
-    def refresh_observer(self):
-        subprocess.run(self.cfg['observer_restart'], check=True, timeout=30)
+    def observers(self, operation):
+        parallel([self.primary, self.standby],
+                 lambda host: self.service(host, operation, 'lit-broker-policy-alt'))

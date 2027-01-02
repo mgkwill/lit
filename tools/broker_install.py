@@ -3,8 +3,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -58,14 +60,76 @@ def inventory(rows):
     return result
 
 
-if __name__ == '__main__':
-    if len(sys.argv) == 1:
-        print(json.dumps(inventory(json.load(sys.stdin))))
+WATCH = Path('/etc/lit-broker-watch/watch.json')
+POLICY = Path('/etc/lit-maintenance/node.json')
+
+
+def validate_update(item, new):
+    if item['kind'] == 'pins':
+        old = json.loads(Path(item['path']).read_bytes())
+        updated = json.loads(new)
+        field = item['map']
+        before, after = old.pop(field), updated.pop(field)
+
+        def roles(entries):
+            return sorted(json.dumps(v, sort_keys=True) for v in entries.values())
+
+        if (old != updated or roles(before) != roles(after)
+                or (before != after and before.keys() & after.keys())
+                or not all(re.fullmatch('[0-9a-f]{64}', k) for k in after)):
+            raise ValueError('only replacement fingerprints may change')
     else:
-        path = Path(sys.argv[1])
-        watch = json.loads(path.read_bytes())
-        journal = Path(watch['journal']).with_name(f'takeover-epoch-{int(sys.argv[2])}.json')
-        if os.path.lexists(journal):
+        if not re.fullmatch(r'-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*', new):
+            raise ValueError('expected one public certificate')
+        # An envelope and valid base64 alone do not establish an X.509 certificate.
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=new)
+
+
+def dispatch(policy, request):
+    """Only accept fixed operations for this host. Never execute supplied source."""
+    args = request['command']
+    if args == ['inventory']:
+        rows = request['payload']
+        if rows.keys() != policy['inventory'].keys():
+            raise ValueError('wrong inventory')
+        if len({'new' in row for row in rows.values()}) != 1:
+            raise ValueError('expected a complete read or replacement')
+        for name, row in rows.items():
+            spec = {k: v for k, v in row.items() if k not in ('sha256', 'new')}
+            if spec != policy['inventory'][name]:
+                raise ValueError('unregistered file')
+            if 'new' in row:
+                validate_update(spec, row['new'])
+        return inventory(rows)
+    units = policy['units']
+    if (len(args) >= 3 and args[0] == 'systemctl'
+            and args[1] in ('is-active', 'start', 'stop', 'restart')
+            and set(args[2:]) <= set(units)):
+        subprocess.run(['/usr/bin/systemctl', *args[1:]], check=True, stdout=subprocess.DEVNULL)
+        return {}
+    if args == ['doctor'] and 'lit-task-broker' in units:
+        return json.loads(subprocess.check_output(['/usr/bin/python3', '-B',
+            '/opt/lit-task-broker/broker_cli.py', 'doctor', '--config', '/etc/lit-task-broker/config.json']))
+    if 'lit-broker-watch' not in units:
+        raise ValueError('operation not permitted')
+    watch = json.loads(WATCH.read_bytes())
+    journal = Path(watch['journal'])
+    if args == ['watch']:
+        return watch
+    if args == ['intent']:
+        return json.loads(journal.read_bytes())
+    if args == ['armed']:
+        return json.loads(Path(str(journal)+'.armed').read_bytes())
+    if len(args) == 2 and args[0] == 'arm' and type(args[1]) is int and args[1] > 0:
+        target = journal.with_name(f'takeover-epoch-{args[1]}.json')
+        if os.path.lexists(target):
             raise RuntimeError('target handoff journal already used')
-        watch['journal'] = str(journal)
-        replace(path, json.dumps(watch).encode())
+        watch['journal'] = str(target)
+        replace(WATCH, json.dumps(watch).encode())
+        return {}
+    raise ValueError('operation not permitted')
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    print(json.dumps(dispatch(json.loads(POLICY.read_bytes()), json.load(sys.stdin))))
