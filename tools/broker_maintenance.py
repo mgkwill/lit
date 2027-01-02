@@ -81,8 +81,9 @@ class Maintenance:
     def issue(self, job):
         f = self.fleet
         head = job['head']
-        if job['phase'] in ('drain', 'install'):
-            f.check_isolation()
+        actor = head['holder']
+        require(actor in ('primary','standby'), 'unknown authority')
+        owner = getattr(f, actor)
         if job['phase'] == 'drain':
             current = f.head()
             if (current['epoch'] > head['epoch'] or
@@ -91,21 +92,29 @@ class Maintenance:
                 job['phase'] = 'superseded'
                 self.finish(job)
                 return
-            require(current == head and head['holder'] == 'primary', 'authority changed')
-            f.service(f.standby, 'stop', 'lit-broker-watch')
+            require(current == head, 'authority changed')
+        require(owner in f.sessions, 'holder control path unavailable')
+        if job['phase'] in ('drain', 'install'):
+            f.check_isolation()
+        if job['phase'] == 'drain':
+            if f.standby in f.sessions:
+                f.service(f.standby, 'stop', 'lit-broker-watch')
             try:
-                f.service(f.standby, 'stop', 'lit-task-broker')
-                f.service(f.primary, 'stop', 'lit-task-broker')
+                for host in f.brokers():
+                    f.service(host, 'stop', 'lit-task-broker')
                 f.quiet(head)
                 self.phase(job, 'install')
             except Exception:
-                f.service(f.primary, 'start', 'lit-task-broker')
-                f.service(f.standby, 'start', 'lit-broker-watch')
+                f.service(owner, 'start', 'lit-task-broker')
+                if actor == 'primary' and f.standby in f.sessions:
+                    f.service(f.standby, 'start', 'lit-broker-watch')
                 raise
         if job['phase'] == 'install':
-            # Repeat the stops on recovery in case a member rebooted mid-cutover.
-            f.service(f.standby, 'stop', 'lit-broker-watch', 'lit-task-broker')
-            f.service(f.primary, 'stop', 'lit-task-broker')
+            # Repeat stops if a member rebooted mid-cutover.
+            if f.standby in f.sessions:
+                f.service(f.standby, 'stop', 'lit-broker-watch')
+            for host in f.brokers():
+                f.service(host, 'stop', 'lit-task-broker')
             f.observers('stop')
             f.all('stop', 'lit-task-replica')
             f.all('stop', 'lit-broker-consensus')
@@ -126,17 +135,22 @@ class Maintenance:
             f.observers('start')
             self.phase(job, 'activate')
         if job['phase'] == 'activate':
-            require(f.head()['epoch'] == head['epoch'], 'epoch changed during maintenance')
-            f.service(f.primary, 'start', 'lit-task-broker')
-            wait_for(lambda: f.healthy('primary'))
-            f.arm(head['epoch'])
-            self.phase(job, 'verify')
+            current = f.head()
+            require(current['epoch'] == head['epoch'] and current['holder'] == actor,
+                    'authority changed during maintenance')
+            f.service(owner, 'start', 'lit-task-broker')
+            wait_for(lambda: f.healthy(actor))
+            if actor == 'primary' and f.standby in f.sessions:
+                f.arm(head['epoch'])
+            self.phase(job, 'verify', watch_due=actor == 'primary' and f.standby not in f.sessions)
         require(job['phase'] == 'verify', 'invalid issuance phase')
         f.backup(f.head())
         self.finish(job)
 
     def failback(self, job):
         f = self.fleet
+        require(f.primary in f.sessions and f.standby in f.sessions,
+                'both broker hosts required for failback')
         if job['phase'] == 'return':
             current = f.head()
             before = job['before']
@@ -189,19 +203,30 @@ class Maintenance:
             except Exception:
                 self.clear_baseline()
                 raise
-            if head['holder'] == 'primary':
+            actor = head['holder']
+            require(actor in ('primary','standby'), 'unknown authority')
+            due = time.time() >= self.cfg['expires']-86400*self.cfg['renew_before']
+            if self.journal.state.get('watch_due') and f.standby in f.sessions and actor == 'primary':
+                require(f.healthy(actor), 'primary unhealthy')
+                f.arm(head['epoch'])
+                self.journal.save(watch_due=False)
+            if actor == 'primary' or command != 'tick' or due or f.primary not in f.sessions:
                 self.clear_baseline()
-                if command == 'tick' and time.time() < self.cfg['expires']-86400*self.cfg['renew_before']:
+                if command == 'tick' and not due:
                     return
-                require(f.healthy('primary'), 'primary unhealthy')
-                f.preflight()
+                require(getattr(f, actor) in f.sessions, 'holder control path unavailable')
+                f.check_isolation()
+                require(f.healthy(actor), 'holder unhealthy')
+                if actor == 'standby':
+                    f.takeover(head['epoch'])
+                else:
+                    f.preflight()
                 f.quiet(head)
                 job = self.plan(head)
                 if command == 'check':
                     event('validated', files=len(job['updates']), epoch=head['epoch'])
                     return
             else:
-                require(command == 'tick', 'issuance requires primary')
                 try:
                     require(f.healthy('standby'), 'standby not ready')
                     f.takeover(head['epoch'])
@@ -253,15 +278,15 @@ def main():
         try:
             with Journal(fleet) as journal:
                 fleet.restore(journal.state)
-                if 'reserve' not in journal.state:
+                rows = fleet.member_rows(fleet.members)
+                if fleet.reserve.keys() != rows.keys():
                     require(len(fleet.sessions) == 3 and not journal.state['pending'],
-                            'enroll voter cache with all hosts available')
-                    rows = fleet.third_rows()
-                    reserve = json.loads(fleet.remote(fleet.third, 'inventory', payload=rows))
-                    require(all(digest(reserve[k].encode()) == v['sha256'] for k,v in rows.items()),
-                            'voter inventory changed')
-                    journal.save(reserve=reserve)
-                    fleet.reserve = reserve
+                            'enroll member inventory with all hosts available')
+                    data = fleet.files(rows)
+                    require(all(digest(data[k]) == v['sha256'] for k,v in rows.items()),
+                            'member inventory changed')
+                    fleet.reserve = {k: data[k].decode() for k in rows}
+                    journal.save(reserve=fleet.reserve)
                 Maintenance(journal, fleet).tick(args.command)
         except Busy:
             if args.command != 'tick':

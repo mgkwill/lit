@@ -57,10 +57,7 @@ class Journal:
                 try:
                     record = session.call('lock')
                 except (ConnectionError, BrokenPipeError):
-                    # Both broker hosts participate in every transfer. The
-                    # third, voter-only host can rejoin after a missed cutover.
-                    if host != self.fleet.third or len(records) != 2:
-                        raise
+                    # Any two locked voters intersect every other majority.
                     continue
                 if record is None:
                     raise Busy
@@ -76,26 +73,25 @@ class Journal:
         self.stack.close()
 
     def reconcile(self, records):
-        # Writes always start at the primary broker host. Both broker hosts
-        # must agree before acting. The last replica can lag by many ticks.
+        # Repair only a documented ancestor. Equal sequence conflicts
+        # cannot be resolved by the order hosts happened to reconnect.
         if len(records) < 2:
             raise RuntimeError('maintenance majority unavailable')
         current = max(records, key=lambda r: r['seq'])
         if current['binding'] != binding(self.fleet.cfg):
             raise RuntimeError('different maintenance enrollment')
-        for index, record in enumerate(records):
+        for record in records:
             if record == current:
                 continue
             distance = current['seq'] - record['seq']
             parent = distance == 1 and current.get('parent') == fingerprint(record)
-            lagging = (index == 2 and distance > 1 and
+            lagging = (distance > 1 and
                        current.get('missed', {}).get(str(record['seq'])) == fingerprint(record))
             if record['binding'] != current['binding'] or not (parent or lagging):
                 raise RuntimeError('divergent maintenance journals')
-        for index, (session, record) in enumerate(zip(self.fleet.sessions.values(), records, strict=True)):
+        for (host, session), record in zip(self.fleet.sessions.items(), records, strict=True):
             if record != current:
-                if index == 2:
-                    self.fleet.rejoin(record, current)
+                self.fleet.rejoin(host, record, current)
                 op = 'persist' if record['seq']+1 == current['seq'] else 'catchup'
                 session.call(op, payload=current)
         self.state = current

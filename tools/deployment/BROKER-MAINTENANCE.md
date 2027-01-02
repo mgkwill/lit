@@ -6,9 +6,9 @@ Install a pinned copy of the tools and its venv under /opt/lit-maintenance,
 owned by root. Create a dedicated lit-maintenance user and group with a
 private /var/lib/lit-maintenance state directory. Either timer can renew certificates
 and return authority to the primary. Maintenance requires two
-distinct consensus voters, two agreeing gateways and control of the
-primary and standby broker services. Either broker's co-located voter
-can be down. Losing a whole broker host prevents transfer back to it.
+distinct consensus voters and two agreeing gateways. Renewal requires
+control of the healthy current holder. Failback requires both broker
+hosts. Losing either broker leaves the other without a failover target.
 The standby watcher runs independently of both controllers.
 
 ## Enroll the Linux fleet
@@ -112,20 +112,18 @@ following values from the reviewed enrollment.
 | pending, stable | JSON null for both fields |
 
 Never reseed after a failure. Before enabling either timer run
-`check` with all hosts online. It enrolls the third host's public files
-and gateway configuration against their pinned hashes in the journal.
-Keep these records private. The third member's SSH destination must match
-the hostname in its gateway and consensus URLs.
+`check` with all hosts online and no pending operation. This enrolls the
+complete voter and broker inventory against the pinned hashes in the private
+journal. Each member's SSH destination must match its gateway and consensus
+hostname. Both controllers need verified SSH keys for all three hosts.
 
-Each controller locks the primary and standby hosts in member order and
-attempts to lock the third member. A competing tick exits with `peer_active`.
-A node accepts voter operations only on the lock-owning connection. EOF
-releases that lock and a 150-second idle read deadline bounds a silent
-connection. Both broker hosts must persist every intent before execution.
-After an interrupted write a broker replica can advance only one step,
-with a matching parent hash. The third replica can skip multiple writes
-only if its sequence and digest match the retained history. A busy lock
-always prevents entry.
+Each controller attempts the three locks in member order. Any two form a
+majority. An occupied lock ends the competing tick with `peer_active`.
+Each node accepts operations only on its lock-owning connection. EOF or
+150 seconds of idle reading releases the lock. Each intent must persist
+on all locked hosts before execution. An interrupted write can advance a
+replica by one step with a matching parent hash. For a longer absence the
+returning sequence and digest must match the retained history.
 Stop and investigate any other disagreement. Preserve all copies privately.
 The records include pending configuration data and the latest receipt.
 
@@ -164,14 +162,15 @@ bootstrap a new cluster or rotate endpoint private keys.
 Replacement causes a planned service interruption. After checking the
 checkpoint and sealing a backup, the job stops the watcher, brokers,
 gateways and voters. It replaces and reads back the voter files and its
-own files. It records the peer's replacement public files on all voters.
+own files. It records the peer's replacement public files and deferred
+host inventory on the locked voters.
 The peer's old credentials stop working immediately. Its next successful
 lock acquisition reconciles its local files before any TLS operation.
 A returning host needs its original private keys and SSH access only.
 Only the new generation is trusted. It restarts the quorum, checks the
-checkpoint, restarts observers and the primary, rearms the watcher and
+checkpoint, restarts available observers and the current holder and
 seals another backup. A pending operation resumes on the next tick.
-Keep all three journals intact and fix any unreachable voter or unexpected file
+Keep all journals intact and investigate any unexpected file
 change before retrying. Never restore a subset of a previous generation.
 
 Failover runs independently on the standby. For failback the controller
@@ -184,20 +183,26 @@ attempts a fenced return to the standby and enters a hold. Resolve the
 cause, verify the actual holder and preserve the journal for operator
 review before resuming. Loss of quorum blocks authority changes.
 
-## Single voter outage
+## Single host outage
 
-When the third host cannot be locked, renewal requires both of its
-service endpoints to be unreachable. A reachable endpoint with broken SSH
-blocks the cutover. The controller uses the previously verified inventory
-to issue the absent member's replacement generation. Keep the absent host
-isolated until recovery. A single voter service outage on either broker
-host leaves the broker control path in use. All reachable gateways must
-agree. A conflicting third answer or an unexpected cluster ID blocks work.
+When a host cannot be locked, renewal checks that its gateway, consensus
+and applicable broker endpoints are unreachable. An SSH failure with an
+endpoint still serving blocks renewal. Keep the absent host isolated until
+it can reconcile. All responding gateways must agree. A conflicting answer
+or unexpected cluster ID blocks work.
 
-Restore SSH to the third host and let the next tick catch it up. The
-controller checks its journal ancestry, stops its gateway and voter if
-the generation changed, checks the old file hashes, installs and reads back
-the current files, and starts the voter before the gateway. Verify the
-three journal digests, all three voter IDs, all gateway heads, the watcher
-epoch and both backup receipts. Investigate any file drift before retrying.
-Never add an old trust anchor to reconnect a stale member.
+For primary loss, wait for the watcher to promote the standby. Renewal
+on the standby checks its takeover request against quorum and leaves
+authority there. For standby loss, the primary renews and records that the
+watcher needs rearming. Both paths use the same due timer and immediate
+issuance command. A service restart on a single remaining broker entails
+downtime.
+
+Restore SSH and allow the next tick to validate journal ancestry and
+reconcile the returning host. For a missed generation it stops local
+services, verifies old hashes, installs and reads back the current files,
+then starts consensus, gateway and policy services. The watcher is armed
+only for a healthy primary. Automatic failback waits for the normal stable
+observations. Verify matching journals, all three voters and gateways,
+both observers, the watcher epoch and backup receipts. Investigate drift
+before retrying. Never add an old trust anchor to reconnect a stale member.
