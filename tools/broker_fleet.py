@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import ssl
+import socket
 import subprocess
 import time
 
@@ -12,7 +13,9 @@ from task_broker_failover import reachable
 from task_broker_quorum import EtcdStore
 from task_broker_quorum_backup import capture, decode_head
 from task_broker_quorum_backup_job import run_backup
-from task_broker_replica import Client
+from task_broker_replica import Client, EndpointUnavailable
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 
 
 def require(condition, message):
@@ -38,6 +41,46 @@ def wait_for(check, seconds=60):
         time.sleep(2)
 
 
+def available_heads(manager):
+    urls = [manager['url'], *manager['alternates']]
+    require(len({urlsplit(u).hostname for u in urls}) == len(urls) == 3, 'expected three gateways')
+
+    def read(url):
+        try:
+            reply = Client(dict(manager, url=url, alternates=[])).call('/head', probe=True)
+            require(reply is not None, 'empty gateway response')
+            return reply
+        except EndpointUnavailable:
+            return None
+
+    replies = parallel(urls, read)
+    answers = [h for h in replies if h is not None]
+    require(len(answers) >= 2, 'gateway majority unavailable')
+    require(all(h == answers[0] for h in answers), 'gateway disagreement')
+    # A promotion can block for 45 seconds on each unreachable endpoint.
+    # Keep the enrollment unchanged so the next read probes all three again.
+    live = [url for url, answer in zip(urls, replies) if answer is not None]
+    return answers[0], dict(manager, url=live[0], alternates=live[1:])
+
+
+def check_voters(store):
+    def probe(url):
+        try:
+            return store.post(url, b'{"compare":[],"success":[]}')['header']['member_id']
+        except HTTPError as error:
+            if error.code not in (502, 503, 504):
+                raise
+        except URLError as error:
+            if isinstance(error.reason, ssl.SSLError):
+                raise
+        except (TimeoutError, ConnectionError):
+            pass
+        return None
+
+    ids = parallel(store.urls, probe)
+    require(len(ids) == 3 and len({i for i in ids if i}) >= 2, 'voter majority unavailable')
+
+
 class Fleet:
     def __init__(self, config):
         self.cfg = config
@@ -55,6 +98,7 @@ class Fleet:
                 and self.controllers.isdisjoint(self.members), 'expected two independent controllers')
         self.sessions = {}
         self.public = {}
+        self.reserve = {}
 
     def ssh(self, host):
         return ['ssh', '-F', self.ssh_config, '-oBatchMode=yes',
@@ -108,10 +152,53 @@ class Fleet:
         self.local_files({k: v for k, v in inv.items() if v['host'] == self.controller},
                          pending['updates'] if installing else self.public)
 
+        self.reserve = state.get('reserve', {})
+
+    def check_isolation(self):
+        if self.third in self.sessions:
+            return
+        # A broken SSH path alone is not evidence of a lost voter. Never
+        # knowingly leave a serving gateway on the previous trust generation.
+        manager = self.job['manager']
+        for urls in ([manager['url'], *manager['alternates']], self.job['quorum']['urls']):
+            target, = [urlsplit(url) for url in urls if urlsplit(url).hostname == self.third]
+            try:
+                with socket.create_connection((target.hostname, target.port or 443), timeout=2):
+                    raise RuntimeError('unlocked voter endpoint still reachable')
+            except OSError:
+                pass
+
+    def third_rows(self):
+        return {k: v for k, v in self.cfg['inventory'].items() if v['host'] == self.third}
+
+    def rejoin(self, prior, current):
+        rows = self.third_rows()
+        if all(prior['hashes'][k] == current['hashes'][k] for k in rows):
+            return
+        desired = current['reserve']
+        require(all(digest(desired[k].encode()) == current['hashes'][k] for k in rows),
+                'bad voter cache')
+        self.service(self.third, 'stop', 'lit-task-replica')
+        self.service(self.third, 'stop', 'lit-broker-consensus')
+        actual = json.loads(self.remote(self.third, 'inventory', payload=rows))
+        batch = {}
+        for k, row in rows.items():
+            old = digest(actual[k].encode())
+            pending = prior['pending'] or {}
+            require(old in (prior['hashes'][k], current['hashes'][k])
+                    or actual[k] == pending.get('updates', {}).get(k), 'unexpected returning file')
+            batch[k] = dict(row, new=desired[k], sha256=old)
+        self.remote(self.third, 'inventory', payload=batch)
+        require(json.loads(self.remote(self.third, 'inventory', payload=rows)) == desired,
+                'returning voter readback differs')
+        self.service(self.third, 'start', 'lit-broker-consensus')
+        self.service(self.third, 'start', 'lit-task-replica')
+
     def files(self, inventory, updates=None):
         batches = {}
+        deferred = self.third not in self.sessions
         for name, item in inventory.items():
-            if item['host'] in self.controllers:
+            if item['host'] in self.controllers or (deferred and item['host'] == self.third):
                 continue
             row = dict(item)
             if updates is not None:
@@ -125,21 +212,32 @@ class Fleet:
         if updates is not None:
             self.local_files({k: v for k, v in inventory.items() if v['host'] == self.controller}, updates)
             self.public = {k: updates[k] for k, v in inventory.items() if v['host'] in self.controllers}
+            self.reserve = {k: updates[k] for k in self.third_rows()}
+        if deferred:
+            require(self.reserve.keys() == self.third_rows().keys(), 'missing voter cache')
+            data.update({k: v.encode() for k, v in self.reserve.items()})
         return data | {k: v.encode() for k, v in self.public.items()}
 
     def service(self, host, operation, *units):
         self.remote(host, 'systemctl', operation, *units)
 
     def all(self, operation, unit):
-        parallel(self.members, lambda host: self.service(host, operation, unit))
+        def apply(host):
+            try:
+                self.service(host, operation, unit)
+                return True
+            except RuntimeError:
+                if operation != 'start':
+                    raise
+                return False
+
+        require(sum(parallel(self.sessions, apply)) >= 2, 'service majority unavailable')
 
     def head(self):
-        m = self.job['manager']
-        urls = [m['url'], *m['alternates']]
-        require(len(set(urls)) == len(urls) == 3, 'expected three gateways')
-        heads = parallel(urls, lambda url: Client(dict(m, url=url, alternates=[])).call('/head'))
-        require(heads[0] == heads[1] == heads[2], 'gateway disagreement')
-        return decode_head(heads[0], self.job['manifest'])
+        raw, manager = available_heads(self.job['manager'])
+        head = decode_head(raw, self.job['manifest'])
+        self.confirmed_manager = manager
+        return head
 
     def store(self):
         j = self.job
@@ -147,7 +245,7 @@ class Fleet:
 
     def quiet(self, expected):
         store = self.store()
-        parallel(store.urls, lambda url: store.post(url, b'{"compare":[],"success":[]}'))
+        check_voters(store)
         for delay in (0.25, 0.5, 1, 0):
             report, _ = capture(store, self.job['manifest'])
             require(report['head'] == expected, 'quorum checkpoint changed')
@@ -162,7 +260,7 @@ class Fleet:
                 and not report['recovery_blockers'], 'backup differs or is busy')
 
     def promote(self, request):
-        return Client(self.job['manager']).call('/promote', request)
+        return Client(self.confirmed_manager).call('/promote', request)
 
     def healthy(self, actor):
         probe = self.cfg['probe']

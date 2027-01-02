@@ -159,9 +159,15 @@ def serve(policy, source, output):
                 print(json.dumps({'result': None}), file=output, flush=True)
                 return
             state = result = json.loads(JOURNAL.read_bytes())
-        elif voter and args == ['persist']:
+        elif voter and args in (['persist'], ['catchup']):
             new = request['payload']
-            if new['seq'] != state['seq']+1 or new['binding'] != state['binding']:
+            previous = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+            if args == ['catchup']:
+                valid = ('lit-task-broker' not in policy['units'] and new['seq'] > state['seq']
+                         and new['missed'].get(str(state['seq'])) == previous)
+            else:
+                valid = new['seq'] == state['seq']+1 and new['parent'] == previous
+            if not valid or new['binding'] != state['binding']:
                 raise ValueError('invalid maintenance sequence')
             replace(JOURNAL, json.dumps(new).encode())
             state = new

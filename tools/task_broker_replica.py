@@ -36,6 +36,10 @@ class ReplicaUnavailable(OSError):
     """Authority could not be confirmed. Do not start an external effect."""
 
 
+class EndpointUnavailable(ReplicaUnavailable):
+    """No endpoint answered a retryable request."""
+
+
 class Rejected(ValueError):
     pass
 
@@ -253,7 +257,7 @@ class Client:
         ctx.load_cert_chain(config['cert'],config['key'])
         self.opener = build_opener(queue.NoRedirect(),HTTPSHandler(context=ctx))
 
-    def call(self, route, data=None, epoch=None, revision=None, binary=False):
+    def call(self, route, data=None, epoch=None, revision=None, binary=False, *, probe=False):
         if isinstance(data,dict):
             data = queue.encoded(data).encode()
         headers = {}
@@ -261,7 +265,7 @@ class Client:
             headers = {'X-Lit-Epoch':str(epoch),'X-Lit-Revision':str(revision)}
         retryable = route in ('/head','/snapshot','/backup','/reader','/broker-reader','/checkpoint','/promote')
         for url in dict.fromkeys([self.active_url,*self.urls]):
-            timeout = 45 if len(self.urls)==1 or route in ('/provider','/promote') else 3
+            timeout = 45 if not probe and (len(self.urls)==1 or route in ('/provider','/promote')) else 3
             try:
                 with self.opener.open(Request(url+route,data,headers),timeout=timeout) as response:
                     raw_reply = response.read(MAX_SNAPSHOT+1)
@@ -286,7 +290,7 @@ class Client:
                 raise ReplicaUnavailable('invalid authority response') from None
             self.active_url = url
             return result
-        raise ReplicaUnavailable('independent authority response unavailable')
+        raise EndpointUnavailable('independent authority response unavailable')
 
 
 class BrokerReplica:

@@ -1,5 +1,6 @@
 """Periodic, paired-controller hard cutover and quorum-fenced failback."""
 import argparse
+from contextlib import ExitStack
 import datetime as dt
 import json
 import os
@@ -14,7 +15,7 @@ from broker_issuance import certificate, digest, replacements
 from task_broker import private_file
 from broker_coordination import Journal, Busy
 from task_broker_quorum_backup import private_directory
-from task_ownership import state_lock
+from task_ownership import AuthorityBusy, state_lock
 
 
 def event(name, **data):
@@ -80,6 +81,8 @@ class Maintenance:
     def issue(self, job):
         f = self.fleet
         head = job['head']
+        if job['phase'] in ('drain', 'install'):
+            f.check_isolation()
         if job['phase'] == 'drain':
             current = f.head()
             if (current['epoch'] > head['epoch'] or
@@ -113,7 +116,7 @@ class Maintenance:
             for name, item in inv.items():
                 item['sha256'] = digest(installed[name])
             self.cfg['expires'] = job['expires']
-            self.phase(job, 'restart', expires=job['expires'], public=f.public,
+            self.phase(job, 'restart', expires=job['expires'], public=f.public, reserve=f.reserve,
                        hashes={k: v['sha256'] for k, v in inv.items()})
         if job['phase'] == 'restart':
             f.all('start', 'lit-broker-consensus')
@@ -238,11 +241,27 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     private_directory(args.config.parent)
-    with state_lock(args.config.parent, 'maintenance.lock', 'maintenance already active'):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(state_lock(args.config.parent, 'maintenance.lock', 'maintenance already active'))
+        except AuthorityBusy:
+            if args.command != 'tick':
+                raise
+            event('local_active')
+            return
         fleet = Fleet(json.loads(private_file(args.config).read_bytes()))
         try:
             with Journal(fleet) as journal:
                 fleet.restore(journal.state)
+                if 'reserve' not in journal.state:
+                    require(len(fleet.sessions) == 3 and not journal.state['pending'],
+                            'enroll voter cache with all hosts available')
+                    rows = fleet.third_rows()
+                    reserve = json.loads(fleet.remote(fleet.third, 'inventory', payload=rows))
+                    require(all(digest(reserve[k].encode()) == v['sha256'] for k,v in rows.items()),
+                            'voter inventory changed')
+                    journal.save(reserve=reserve)
+                    fleet.reserve = reserve
                 Maintenance(journal, fleet).tick(args.command)
         except Busy:
             if args.command != 'tick':
